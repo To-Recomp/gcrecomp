@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //
-// DVD status and asynchronous read HLE.
+// DVD status, asynchronous read and disc change HLE.
 //
 // The SDK's DVD driver is a state machine driven by DI interrupts. With no DI hardware, recompiled
 // driver code never advances. These replacements report an idle drive with a disc inserted, and
@@ -19,6 +19,9 @@ namespace gcrecomp {
 namespace {
 
 constexpr uint32_t kStateEnd = 0;  // DVD_STATE_END: idle, last command finished
+constexpr uint32_t kDiskIdAddr = 0x80000000;  // the current disc's DVDDiskID, at the start of RAM
+constexpr uint32_t kDiskIdBytes = 0x20;       // sizeof(DVDDiskID)
+constexpr uint32_t kBlockState = 0x0C;        // DVDCommandBlock.state
 
 // DVDGetDriveStatus(void) -> DVD_STATE_END
 // Games spin on it (the disc error handler loop), so it is a point where other threads may run.
@@ -75,6 +78,26 @@ void read_async(PPCContext* ctx, Memory* mem, uint32_t prio) {
     ctx->r[3] = 1;  // the request was accepted
 }
 
+// DVDChangeDiskAsync(DVDCommandBlock* block, DVDDiskID* id, DVDCBCallback cb) -> TRUE
+// The game asks for the other disc of a two-disc game (a save made on disc 2 loaded from disc 1, or the story's disc
+// change). Every disc file is in one merged game folder, so there is nothing to swap: the "new disc" is in the drive at
+// once. The recompiled driver would queue the command and wait for a drive interrupt, and its queue (initialised by
+// DVDInit, which is replaced) is zeroed: pushing on it stores through a null pointer into the first bytes of RAM, which
+// holds the disc ID the game then reads back. What the real drive does on success is read the new disc's ID into those
+// bytes (the id passed in is the current one with the disc number changed), end the command and run the callback.
+void dvd_change_disk_async(PPCContext* ctx, Memory* mem) {
+    const uint32_t block = ctx->r[3], id = ctx->r[4], callback = ctx->r[5];
+    if (id) {
+        for (uint32_t i = 0; i < kDiskIdBytes; ++i) mem->write8(kDiskIdAddr + i, mem->read8(id + i));
+    }
+    mem->write32(block + kBlockState, kStateEnd);
+    if (callback) {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_pending.push_back({callback, 0, block});  // DVDCBCallback(s32 result, DVDCommandBlock* block): 0 = DVD_RESULT_GOOD
+    }
+    ctx->r[3] = 1;
+}
+
 void dvd_read_async_prio(PPCContext* ctx, Memory* mem) { read_async(ctx, mem, ctx->r[8]); }
 void dvd_read_async(PPCContext* ctx, Memory* mem) { read_async(ctx, mem, 2); }
 
@@ -87,6 +110,7 @@ const Entry kTable[] = {
     {"DVDGetDriveStatus", dvd_get_drive_status},
     {"DVDGetCommandBlockStatus", dvd_get_command_block_status},
     {"DVDCheckDisk", dvd_check_disk},
+    {"DVDChangeDiskAsync", dvd_change_disk_async},
     {"DVDReadAsync", dvd_read_async},
     {"DVDReadAsyncPrio", dvd_read_async_prio},
     {nullptr, nullptr},

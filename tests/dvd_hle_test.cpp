@@ -112,6 +112,28 @@ int main() {
     CHECK_EQ(g_cb_result, -1);
     call("DVDClose", {kInfo});
 
+    // Disc change: the ID in low RAM becomes the requested one (disc number 2), the command block ends, and the
+    // callback runs afterwards with the block.
+    {
+        const uint32_t kBlock = 0x80600400, kId = 0x80600500;
+        const char* name = "GQSFAF";
+        for (int i = 0; i < 6; ++i) g_mem.write8(0x80000000 + i, (uint8_t)name[i]);
+        g_mem.write8(0x80000006, 0);
+        for (int i = 0; i < 6; ++i) g_mem.write8(kId + i, (uint8_t)name[i]);
+        g_mem.write8(kId + 6, 1);  // disc 2
+        g_mem.write32(kBlock + 0x0C, 2);
+        const int calls_before = g_cb_calls;
+        CHECK_EQ(call("DVDChangeDiskAsync", {kBlock, kId, kCb}), 1);
+        CHECK_EQ(g_cb_calls, calls_before);  // not inside the call
+        CHECK_EQ(g_mem.read8(0x80000006), 1);
+        CHECK(std::memcmp(g_mem.translate(0x80000000), "GQSFAF", 6) == 0);
+        CHECK_EQ(g_mem.read32(kBlock + 0x0C), 0);  // DVD_STATE_END
+        CHECK_EQ(call("DVDGetDriveStatus", {}), 0);
+        CHECK_EQ(g_cb_calls, calls_before + 1);
+        CHECK_EQ(g_cb_result, 0);
+        CHECK_EQ(g_cb_file, kBlock);
+    }
+
     CHECK_EQ(call("DVDFastOpen", {0, kInfo2}), 0);        // the root directory is not a file
     CHECK_EQ(call("DVDFastOpen", {999, kInfo2}), 0);      // no such entry
 
