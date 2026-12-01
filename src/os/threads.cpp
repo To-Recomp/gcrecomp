@@ -983,9 +983,12 @@ void arm_alarm(Memory* mem, uint32_t alarm, uint64_t fire, uint64_t period, uint
 }
 }  // namespace
 
+// OSCreateAlarm(alarm): the SDK only clears `handler` and `tag` (`li r0,0; stw r0,0(r3); stw r0,4(r3)`). The rest of the
+// structure (fire time, queue links, period, start) is left as it is, so creating an alarm that is still armed does not
+// disturb it; zeroing the whole structure, as this function once did, rewrote the fields of a live alarm.
 void os_create_alarm(PPCContext* ctx, Memory* mem) {
-    if (uint8_t* p = mem->translate(ctx->r[3])) std::memset(p, 0, OSAlarm::SIZE);
-    mem->mark_written(ctx->r[3], OSAlarm::SIZE);
+    mem->write32(ctx->r[3] + alarm_off::HANDLER, 0);
+    mem->write32(ctx->r[3] + alarm_off::TAG, 0);
 }
 
 // OSSetAlarm(alarm, tick, handler): `tick` (r4:r5) is relative to now.

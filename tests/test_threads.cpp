@@ -401,6 +401,18 @@ void test_alarm_wakes_thread_which_wakes_main() {
     CHECK(log_is({"S1", "alarm", "S2", "M1"}));
 }
 
+// OSCreateAlarm only clears the handler and the tag: the other fields of the structure (fire time, queue links, period,
+// start) keep their values, as in the SDK (`li r0,0; stw r0,0(r3); stw r0,4(r3)`).
+void test_create_alarm_clears_only_handler_and_tag() {
+    setup();
+    PPCContext* c = &g_main_ctx;
+    for (uint32_t off = 0; off < OSAlarm::SIZE; off += 4) g_mem.write32(kAlarm + off, 0xA5A50000u + off);
+    call(c, sched::os_create_alarm, kAlarm);
+    CHECK(g_mem.read32(kAlarm + alarm_off::HANDLER) == 0);
+    CHECK(g_mem.read32(kAlarm + alarm_off::TAG) == 0);
+    for (uint32_t off = alarm_off::FIRE; off < OSAlarm::SIZE; off += 4) CHECK(g_mem.read32(kAlarm + off) == 0xA5A50000u + off);
+}
+
 void test_alarm_cancel_and_periodic() {
     setup();
     g_alarm_calls = 0;
@@ -761,6 +773,7 @@ int main() {
         {"condition_variable", test_condition_variable},
         {"message_queue", test_message_queue},
         {"alarm_wakes_sleeper", test_alarm_wakes_sleeper},
+        {"create_alarm_clears_only_handler_and_tag", test_create_alarm_clears_only_handler_and_tag},
         {"alarm_wakes_thread_which_wakes_main", test_alarm_wakes_thread_which_wakes_main},
         {"alarm_cancel_and_periodic", test_alarm_cancel_and_periodic},
         {"alarm_waits_for_interrupts", test_alarm_waits_for_interrupts},
