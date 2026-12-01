@@ -538,6 +538,18 @@ std::string rel_describe(uint32_t gc_addr);
 // Forgets every activation, keeping the registered modules (tests that relink a module).
 void rel_reset_active();
 
+// The DVD layer reports every ".rel" file the guest opens (the last few are named when a module has no recompiled code).
+void rel_note_open(const char* path);
+
+// Text added to the failure of rel_fail_if_unregistered(): what to do about it in this project (for example "add the
+// file to symbols/XXXX.rels.txt"). The string must outlive the program.
+void rel_set_missing_hint(const char* hint);
+
+// If gc_addr is inside a module the guest has linked and no registered module has that signature, the module was not
+// recompiled (not given to the recompiler with --rel): stops the run through fatal_stop() naming the .rel files the guest
+// opened most recently. Returns otherwise. Called by FuncTable::call for an address nothing serves.
+void rel_fail_if_unregistered(uint32_t gc_addr);
+
 // -----------------------------------------------------------------------------
 // Loud failures (src/runtime/diagnostics.cpp, docs/DEBUGGING.md)
 // -----------------------------------------------------------------------------

@@ -263,6 +263,7 @@ void FuncTable::call(uint32_t gc_addr, PPCContext* ctx, Memory* mem) const {
         // Code of a REL module the guest linked (docs/REL_MODULES.md).
         rel_func(ctx, mem);
     } else {
+        rel_fail_if_unregistered(gc_addr);
         // Rate-limit unresolved call warnings
         static int unresolved_count = 0;
         static std::unordered_map<uint32_t, int> seen;

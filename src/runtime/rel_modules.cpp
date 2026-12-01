@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -163,7 +164,68 @@ void erase_active_of(Registry& r, const RelModuleDesc* d) {
                    r.active.end());
 }
 
+constexpr size_t kRecentRels = 4;
+
+struct RecentRels {
+    std::mutex                lock;
+    std::vector<std::string>  names;   // oldest first, at most kRecentRels
+    const char*               hint = "";
+};
+
+RecentRels& recent() {
+    static RecentRels r;
+    return r;
+}
+
 }  // namespace
+
+void rel_note_open(const char* path) {
+    if (!path) return;
+    const std::string p = path;
+    if (p.size() < 4 || p.compare(p.size() - 4, 4, ".rel") != 0) return;
+    RecentRels& r = recent();
+    std::lock_guard<std::mutex> g(r.lock);
+    r.names.erase(std::remove(r.names.begin(), r.names.end(), p), r.names.end());
+    r.names.push_back(p);
+    if (r.names.size() > kRecentRels) r.names.erase(r.names.begin());
+}
+
+void rel_set_missing_hint(const char* hint) {
+    RecentRels& r = recent();
+    std::lock_guard<std::mutex> g(r.lock);
+    r.hint = hint ? hint : "";
+}
+
+void rel_fail_if_unregistered(uint32_t gc_addr) {
+    std::string msg;
+    {
+        Registry& r = registry();
+        std::lock_guard<std::mutex> g(r.lock);
+        NodeView node;
+        uint32_t sec = 0;
+        if (!find_node_containing(gc_addr, node, &sec)) return;
+        for (const RelModuleDesc* d : r.descs) {
+            if (signature_matches(*d, node)) return;
+        }
+        char buf[256];
+        std::snprintf(buf, sizeof buf,
+                      "the game runs code of a REL module that has no recompiled code: call to 0x%08X inside module id %u "
+                      "(%u sections, section %u +0x%X). It opened these .rel files most recently (oldest first):",
+                      gc_addr, node.id, node.num_sections, sec, gc_addr - section_base(node, sec));
+        msg = buf;
+    }
+    {
+        RecentRels& r = recent();
+        std::lock_guard<std::mutex> g(r.lock);
+        if (r.names.empty()) msg += " (none)";
+        for (const std::string& n : r.names) msg += " " + n;
+        msg += ". Give the one the module comes from to the recompiler with --rel and rebuild";
+        if (*r.hint) msg += std::string(" (") + r.hint + ")";
+        msg += ".";
+    }
+    rel_dump_state();
+    fatal_stop(msg.c_str());
+}
 
 void register_rel_module(const RelModuleDesc* desc) {
     Registry& r = registry();

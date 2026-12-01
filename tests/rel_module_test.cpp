@@ -18,7 +18,11 @@ using namespace gcrecomp;
 // The runtime's fatal stop, replaced by an exception the test can catch.
 struct FatalStop {};
 static bool g_threw = false;
-static void fatal_throws(const char*) { throw FatalStop(); }
+static std::string g_fatal_reason;
+static void fatal_throws(const char* reason) {
+    g_fatal_reason = reason;
+    throw FatalStop();
+}
 
 static int g_failures = 0;
 #define CHECK(cond)                                                                \
@@ -233,6 +237,25 @@ int main() {
         append_node(info);
         CHECK(rel_lookup(0x80511010) == nullptr);
         CHECK(rel_describe(0x80511010).find("no recompiled module") != std::string::npos);
+        // A call into it stops the run and names the .rel files the guest opened.
+        rel_note_open("FR_m_Other.rel");
+        rel_note_open("data/notarel.bin");
+        rel_set_missing_hint("add it to the list");
+        g_threw = false;
+        g_fatal_reason.clear();
+        set_fatal_handler(fatal_throws);
+        try {
+            rel_fail_if_unregistered(0x80511010);
+        } catch (const FatalStop&) {
+            g_threw = true;
+        }
+        set_fatal_handler(nullptr);
+        CHECK(g_threw);
+        CHECK(g_fatal_reason.find("FR_m_Other.rel") != std::string::npos);
+        CHECK(g_fatal_reason.find("notarel") == std::string::npos);
+        CHECK(g_fatal_reason.find("add it to the list") != std::string::npos);
+        // An address outside every linked module, or inside a recognised one, does not stop.
+        rel_fail_if_unregistered(0x80700000);
         remove_node(info);
     }
 
