@@ -78,6 +78,7 @@ shot next
 * `tools/input-scripts/tos-title-music.txt`: the intro movie for 40 s, then the title screen's music (audio checks; needs a formatted card, `--card-in`).
 * `tools/guest-stacks.sh PID [DEPTH]`: gdb backtraces of the guest threads of a running harness (guest call chain as `func_XXXXXXXX`).
 * `tools/card-check.py CARD [--files]`: independent validator of a card image (checksums, directory, block map, chains); `docs/GAMEPLAY_FINDINGS.md` records what the game writes.
+* `tools/save-to-gci.py FILE... [-o DIR]`: converts GameShark `.gcs` and MaxDrive `.sav` saves to `.gci` (`--info` describes them), the input of `card_gci`.
 * `card_gci CARD import FILE.gci [--game-code XXXX]` / `card_gci CARD list` (built with the tests, `tools/card_gci.cpp`): puts a `.gci` save into a card image (created and formatted when missing). `--game-code` rewrites the game code of the entry, so a save of another region is visible to the game (a test aid; the game decides whether it accepts the data). The existing `tos-load-save.txt` then loads it from the title menu.
 * `tools/run-scripted.sh --script A --script B`: segments run in order; `--card-in FILE` starts from a given card image.
 * `tools/input-scripts/tos-load-save.txt` (load a save from the title menu; the save to load is chosen by uncommenting the `NEXT-SAVE` line once per save to skip) and `tos-village-to-field.txt` (from a save in the village of Isélia to the world map; chain them with two `--script` and `--card-in`).
