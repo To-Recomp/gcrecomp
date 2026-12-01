@@ -53,6 +53,17 @@ void write_beam(uint8_t* regs, RetraceTimer::Beam beam) {
     store16(regs + kRegVertCount + 2, beam.hcount);
 }
 
+bool note_register_write(const uint8_t* block, uint32_t addr, uint32_t len) {
+    if (addr + len <= kRegBase + kRegDispConfig || addr >= kRegBase + kRegDispConfig + 2) return false;
+    const uint8_t* r = block + kRegDispConfig;
+    const uint16_t config = uint16_t((r[0] << 8) | r[1]);
+    const auto period = field_period(config);
+    RetraceTimer& t = retrace_timer();
+    if (t.period() == period) return false;
+    t.set_period(period);
+    return true;
+}
+
 void refresh_beam(uint8_t* block) {
     RetraceTimer& t = retrace_timer();
     auto now = RetraceTimer::Clock::now();

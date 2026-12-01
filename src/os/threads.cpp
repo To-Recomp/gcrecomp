@@ -582,6 +582,11 @@ void retrace_arm() {
     update_deadline();
 }
 
+void retrace_period_changed() {
+    Lock lk(S().m);
+    update_deadline();
+}
+
 uint64_t retrace_count() { return vi::retrace_timer().count(); }
 uint64_t idle_ns() { return g_idle_ns.load(std::memory_order_relaxed); }
 
