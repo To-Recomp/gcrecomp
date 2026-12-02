@@ -142,6 +142,41 @@ int main() {
     CHECK_EQ(g_mem.read32(kInfo2 + 0x34), 9);
     call("DVDClose", {kInfo2});
 
+    // Renamed files (an extraction folder with paths.tsv next to files/): the game asks for the disc name.
+    // "Case.bin" and "case.bin" are different disc files; the host holds them as Case.bin and case~1.bin, so
+    // opening root/case.bin on a case-sensitive host would find the wrong one.
+    {
+        const fs::path game = fs::temp_directory_path() / "gcrecomp_dvd_hle_paths_test";
+        fs::remove_all(game);
+        fs::create_directories(game / "files" / "%61ux");
+        std::ofstream(game / "files" / "%43ON", std::ios::binary) << "device";
+        std::ofstream(game / "files" / "Case.bin", std::ios::binary) << "upper";
+        std::ofstream(game / "files" / "case~1.bin", std::ios::binary) << "lower!";
+        std::ofstream(game / "files" / "%61ux" / "q%3F.bin", std::ios::binary) << "question";
+        std::ofstream(game / "paths.tsv", std::ios::binary)
+            << "CON\t%43ON\nCase.bin\tCase.bin\naux/q?.bin\t%61ux/q%3F.bin\ncase.bin\tcase~1.bin\n";
+        set_game_root((game / "files").string());
+
+        auto length_of = [&](const char* name) -> int {
+            put_string(kPath, name);
+            if (call("DVDOpen", {kPath, kInfo2}) != 1) return -1;
+            const int len = (int)g_mem.read32(kInfo2 + 0x34);
+            call("DVDClose", {kInfo2});
+            return len;
+        };
+        CHECK_EQ(length_of("CON"), 6);
+        CHECK_EQ(length_of("con"), 6);            // the disc is case-insensitive
+        CHECK_EQ(length_of("aux\\q?.bin"), 8);     // backslashes and unsafe characters
+        CHECK_EQ(length_of("Case.bin"), 5);       // exact names win over case folding
+        CHECK_EQ(length_of("case.bin"), 6);
+        CHECK_EQ(length_of("CASE.BIN"), 5);
+        put_string(kPath, "q?.bin");
+        CHECK_EQ(call("DVDConvertPathToEntrynum", {kPath}), -1);
+        put_string(kPath, "con");
+        CHECK(call("DVDConvertPathToEntrynum", {kPath}) > 0);
+        fs::remove_all(game);
+    }
+
     fs::remove_all(root);
     if (g_failures) std::printf("%d failure(s)\n", g_failures);
     else std::printf("dvd_hle: all checks passed\n");

@@ -40,6 +40,7 @@
 #include <cmath>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <thread>
 #include <string>
@@ -679,6 +680,37 @@ struct DVDFileEntry {
 };
 
 static std::string g_game_root;  // Root directory of extracted game files
+// disc path -> host path below g_game_root, from `<game root>/../paths.tsv` (written by the disc extractor
+// when it has to rename a file that a host cannot hold, e.g. "con" or "a?b" on Windows). Empty when the file
+// is missing: the disc names are then the host names.
+static std::unordered_map<std::string, std::string> g_path_map;        // exact disc path
+static std::unordered_map<std::string, std::string> g_path_map_folded;  // ASCII-lower-cased disc path (first wins)
+
+static std::string disc_key(const std::string& path, bool fold) {
+    std::string k;
+    for (char c : path) {
+        if (c == '\\') c = '/';
+        if (fold) c = (char)std::tolower((unsigned char)c);
+        if (c == '/' && (k.empty() || k.back() == '/')) continue;  // leading and doubled separators
+        k.push_back(c);
+    }
+    return k;
+}
+
+static void load_path_map(const std::string& root) {
+    g_path_map.clear();
+    g_path_map_folded.clear();
+    std::ifstream in(std::filesystem::path(root).parent_path() / "paths.tsv", std::ios::binary);
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const size_t tab = line.find('\t');
+        if (tab == std::string::npos) continue;
+        const std::string disc = line.substr(0, tab), host = line.substr(tab + 1);
+        g_path_map.emplace(disc_key(disc, false), host);
+        g_path_map_folded.emplace(disc_key(disc, true), host);  // keeps the first of names that differ only by case
+    }
+}
 static std::unordered_map<uint32_t, FILE*> g_open_dvd_files;  // fileinfo addr -> FILE*
 static std::mutex g_opened_mu;
 static std::vector<std::string> g_opened_files;  // paths opened since take_opened_disc_files
@@ -694,6 +726,13 @@ void take_opened_disc_files(std::vector<std::string>& out) {
 // ignoring case, or an empty string when there is no such file.
 static std::string resolve_disc_path(const std::string& root, const std::string& path) {
     namespace fs = std::filesystem;
+    if (!g_path_map.empty()) {  // renamed files: the map is authoritative, an exact disc name wins over a case-folded one
+        auto it = g_path_map.find(disc_key(path, false));
+        if (it != g_path_map.end()) return (fs::path(root) / it->second).string();
+        it = g_path_map_folded.find(disc_key(path, true));
+        if (it != g_path_map_folded.end()) return (fs::path(root) / it->second).string();
+        // not a file of the map (a directory, or no such file): fall through to the plain lookup
+    }
     fs::path current = root;
     size_t pos = 0;
     while (pos < path.size()) {
@@ -724,17 +763,15 @@ static std::string resolve_disc_path(const std::string& root, const std::string&
 
 // Opens the disc file `path` for the DVDFileInfo at `info_addr`. Returns false when it does not exist.
 static bool open_disc_file(const char* path, uint32_t info_addr, Memory* mem) {
-    // Convert game path to host path
+    // Convert game path to host path. Never open root/path first: with renamed files it can be another file
+    // (disc "case.bin" and "Case.bin" are told apart by paths.tsv, not by the host).
     std::string host_path = g_game_root + "/" + path;
     for (char& c : host_path) {
         if (c == '\\') c = '/';
     }
-
-    FILE* fp = fopen(host_path.c_str(), "rb");
-    if (!fp) {
-        const std::string resolved = resolve_disc_path(g_game_root, path);
-        if (!resolved.empty()) fp = fopen(resolved.c_str(), "rb");
-    }
+    FILE* fp = nullptr;
+    const std::string resolved = resolve_disc_path(g_game_root, path);
+    if (!resolved.empty()) fp = fopen(resolved.c_str(), "rb");
     if (!fp) {
         printf("[DVD] Open failed: %s (host: %s)\n", path, host_path.c_str());
         return false;
@@ -1318,6 +1355,7 @@ RecompiledFunc lookup_os_func(const char* name) {
 // Set the root directory for game file access (DVD HLE)
 void set_game_root(const std::string& path) {
     g_game_root = path;
+    load_path_map(path);
     printf("[OS] Game root set to: %s\n", path.c_str());
 }
 
