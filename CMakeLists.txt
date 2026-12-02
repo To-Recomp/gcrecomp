@@ -422,6 +422,7 @@ if(GCRECOMP_BUILD_TESTS)
     find_package(Python3 COMPONENTS Interpreter)
     if(Python3_FOUND)
         add_test(NAME card_gci COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/card_gci_test.py $<TARGET_FILE:card_gci> ${CMAKE_SOURCE_DIR}/tools/card-check.py)
+        add_test(NAME save_to_gci COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/save_to_gci_test.py ${CMAKE_SOURCE_DIR}/tools/save-to-gci.py)
     endif()
     if(GCRECOMP_BUILD_RUNTIME)
         # Parser and vertex decoder against a recording renderer: no SDL, GL or disc.
