@@ -752,6 +752,7 @@ static bool open_disc_file(const char* path, uint32_t info_addr, Memory* mem) {
     if (it != g_open_dvd_files.end()) fclose(it->second);
     g_open_dvd_files[info_addr] = fp;
 
+    rel_note_open(path);
     printf("[DVD] Open: %s (%u bytes)\n", path, file_size);
     {   // GCRECOMP_TRACE_HEAP=1 (summary) or 2 (with the biggest blocks): the game's heaps at every file open
         // (docs/DEBUGGING.md, "Failing loudly")
