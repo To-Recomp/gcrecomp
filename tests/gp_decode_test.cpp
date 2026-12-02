@@ -291,6 +291,65 @@ static void test_indirect_detection() {
     CHECK(indirect_tev_stages(bp) == 0);
 }
 
+// The indirect lookup arithmetic: the register layouts, the format cut, the bias, the matrix and its scale, the wrap.
+static void test_indirect_math() {
+    // Matrix 0 = [0.5 -0.25 0; 0 0.5 0.125] x 2^2 (scale field 19 = 0b010011: bits 0-1 in MTXA, 2-3 in MTXB, 4-5 in MTXC).
+    uint32_t bp[256] = {};
+    const uint32_t field = 19;
+    bp[0x06] = 512u | (0u << 11) | ((field & 3) << 22);
+    bp[0x07] = ((uint32_t(-256) & 0x7FF)) | (512u << 11) | (((field >> 2) & 3) << 22);
+    bp[0x08] = 0u | (128u << 11) | (((field >> 4) & 3) << 22);
+    const IndirectMatrix m = decode_indirect_matrix(bp, 0);
+    CHECK(m.m[0][0] == 0.5f && m.m[0][1] == -0.25f && m.m[0][2] == 0.0f);
+    CHECK(m.m[1][0] == 0.0f && m.m[1][1] == 0.5f && m.m[1][2] == 0.125f);
+    CHECK(m.scale_exp == 2);
+    // The register the game writes for GXSetTevIndirect(stage, ind0, ITF_8, ITB_STU, ITM_0, no wrap, no previous, no bump alpha).
+    bp[0x10] = 0x270;
+    bp[0x00] = 1u << 16;
+    bp[0x27] = 3u | (2u << 3) | (5u << 6) | (4u << 9);  // indirect stage 0: map 3, coord 2; stage 1: map 5, coord 4
+    bp[0x25] = 2u | (1u << 4) | (3u << 8) | (4u << 12);
+    const IndirectStage st = decode_indirect_stage(bp, 0);
+    CHECK(st.active && st.ind_stage == 0 && st.format == 0 && st.bias == 7 && st.bump_alpha == 0 && st.matrix == 1);
+    CHECK(st.wrap_s == 0 && st.wrap_t == 0 && !st.add_previous && !st.unmodified_lod);
+    const IndirectOrder o0 = decode_indirect_order(bp, 0), o1 = decode_indirect_order(bp, 1);
+    CHECK(o0.map == 3 && o0.coord == 2 && o0.scale_s == 2 && o0.scale_t == 1);
+    CHECK(o1.map == 5 && o1.coord == 4 && o1.scale_s == 3 && o1.scale_t == 4);
+    CHECK(indirect_unsupported(bp) == 0);
+
+    // ITF_8 with the bias on all three: (S, T, U) = (192, 128, 0) -> (64, 0, -128); offset = M * that * 4.
+    const int stu[3] = {192, 128, 0};
+    float off[2];
+    indirect_offset(st, m, stu, off);
+    CHECK(std::fabs(off[0] - (0.5f * 64 + 0.0f + 0.0f) * 4) < 1e-4f);
+    CHECK(std::fabs(off[1] - (0.5f * 0 + 0.125f * -128) * 4) < 1e-4f);
+    // No bias: the raw bytes.
+    IndirectStage nb = st;
+    nb.bias = 0;
+    indirect_offset(nb, m, stu, off);
+    CHECK(std::fabs(off[0] - (0.5f * 192 - 0.25f * 128) * 4) < 1e-4f);
+    // ITF_5 keeps the low five bits and biases by +1: 0xFF -> 31 + 1.
+    IndirectStage f5 = st;
+    f5.format = 1;
+    const int hi[3] = {0xFF, 0xE0, 0x00};
+    indirect_offset(f5, m, hi, off);
+    CHECK(std::fabs(off[0] - (0.5f * 32 - 0.25f * 1) * 4) < 1e-4f);
+    // A matrix selector of 0 (or the S / T types, not implemented) adds nothing.
+    IndirectStage none = st;
+    none.matrix = 0;
+    indirect_offset(none, m, stu, off);
+    CHECK(off[0] == 0.0f && off[1] == 0.0f);
+    bp[0x10] = 0x270 | (5u << 9);  // an S-type matrix is reported
+    CHECK(indirect_unsupported(bp) == 2);
+    bp[0x10] = 0x270 | (1u << 7);  // bump alpha S
+    CHECK(indirect_unsupported(bp) == 1);
+
+    CHECK(indirect_wrap(0, 300.5f) == 300.5f);
+    CHECK(indirect_wrap(1, 300.0f) == 44.0f);   // 256
+    CHECK(indirect_wrap(3, -1.0f) == 63.0f);    // 64, negative coordinates wrap upwards
+    CHECK(indirect_wrap(5, 17.25f) == 1.25f);   // 16
+    CHECK(indirect_wrap(6, 17.25f) == 0.0f);    // the coordinate is zeroed
+}
+
 static uint32_t alpha_cmp(uint32_t c0, uint32_t ref0, uint32_t c1, uint32_t ref1, uint32_t logic) {
     return ref0 | (ref1 << 8) | (c0 << 16) | (c1 << 19) | (logic << 22);
 }
@@ -363,6 +422,7 @@ int main() {
     test_fog_types();
     test_fog_orthographic();
     test_indirect_detection();
+    test_indirect_math();
     test_alpha_test_can_reject();
     test_early_z();
     test_blend_decode();

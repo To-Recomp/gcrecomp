@@ -13,10 +13,12 @@
 #include <string>
 #include <vector>
 
+#include "gcrecomp/runtime.h"
 #include "gl_loader.h"
 #include "test_env.h"
 #include "gp_internal.h"
 
+using namespace gcrecomp;
 using namespace gcrecomp::gp;
 
 static State s;
@@ -47,6 +49,7 @@ static void clear() {
 }
 
 static void draw() {
+    ++s.gen;  // the parser does this on every BP / XF write: the renderer re-applies the state only then
     const DrawCall call{kTriangles, 3, verts};
     renderer::draw(call, s);
 }
@@ -84,8 +87,111 @@ static void expect_presented(const std::filesystem::path& dir, const char* what,
     if (!ok) ++g_failures;
 }
 
+// Writes an I8 texture (8x4 texels per tile, one byte per texel) into guest RAM at `addr`.
+template <typename F>
+static void put_i8(uint32_t addr, uint32_t w, uint32_t h, F value) {
+    uint8_t* ram = g_mem.translate(addr | Memory::MAIN_RAM_BASE);
+    const uint32_t tiles_x = (w + 7) / 8;
+    for (uint32_t y = 0; y < h; ++y)
+        for (uint32_t x = 0; x < w; ++x)
+            ram[((y / 4) * tiles_x + x / 8) * 32 + (y % 4) * 8 + (x % 8)] = uint8_t(value(x, y));
+}
+
+// Writes an IA8 texture (4x4 texels per tile, alpha then intensity) whose alpha and intensity are both `value(x, y)`.
+template <typename F>
+static void put_ia8(uint32_t addr, uint32_t w, uint32_t h, F value) {
+    uint8_t* ram = g_mem.translate(addr | Memory::MAIN_RAM_BASE);
+    const uint32_t tiles_x = (w + 3) / 4;
+    for (uint32_t y = 0; y < h; ++y)
+        for (uint32_t x = 0; x < w; ++x) {
+            uint8_t* t = ram + ((y / 4) * tiles_x + x / 4) * 32 + (y % 4) * 8 + (x % 4) * 2;
+            t[0] = t[1] = uint8_t(value(x, y));
+        }
+}
+
+// Binds a texture of format `fmt` to map `m` (nearest filtering, clamped).
+static void bind_map(int m, uint32_t addr, uint32_t w, uint32_t h, uint32_t fmt) {
+    s.bp[0x80 + m] = 0;
+    s.bp[0x88 + m] = (w - 1) | ((h - 1) << 10) | (fmt << 20);
+    s.bp[0x94 + m] = addr >> 5;
+}
+
+static void set_uv(float u, float v) {
+    for (int i = 0; i < 3; ++i) {
+        float* t = &verts[i * kVertexFloats + 12];
+        t[0] = u; t[1] = v; t[2] = 0;
+    }
+}
+
+// Indirect texturing (docs: gp_decode.h). Map 0 is a 16x8 horizontal ramp (texel x holds 16 * x), map 1 an 8x4 texture that
+// is flat IA8 (alpha = intensity = the value, which is S, T and U of the lookup; the I8 decoder gives alpha 255). The direct coordinate is the centre of texel (4, 2).
+static void check_indirect() {
+    const uint32_t kDirect = 0x10000, kInd = 0x20000;
+    put_i8(kDirect, 16, 8, [](uint32_t x, uint32_t) { return x * 16; });
+    bind_map(0, kDirect, 16, 8, 1);
+    bind_map(1, kInd, 8, 4, 3);
+    s.bp[0xC0] = 8;                  // color d = texture color
+    s.bp[0xC1] = 4u << 4;            // alpha d = texture alpha
+    s.bp[0x28] = 0 | (0 << 3) | (1 << 6) | (7 << 7);  // stage 0: map 0, coordinate 0, enabled, no rasterized color
+    s.bp[0x41] = (8 | 0x10) | (3u << 12);
+    s.bp[0x40] = 0;
+    s.bp[0xF3] = (7 << 16) | (7 << 19);
+    set_color(1, 1, 1, 1);
+    set_uv(4.5f / 16.0f, 2.5f / 8.0f);
+    // Matrix 0 = [0.5 0 0; 0 0 0] x 2^1: the offset in s is S, in t nothing.
+    s.bp[0x06] = 512u | (2u << 22);
+    s.bp[0x07] = 0;
+    s.bp[0x08] = 1u << 22;
+    s.bp[0x27] = 1u | (0u << 3);     // indirect stage 0 reads map 1 with coordinate 0
+    s.bp[0x25] = 0;
+    const uint32_t kBiasS = 1u << 4, kMatrix0 = 1u << 9;
+
+    s.bp[0x00] &= ~(7u << 16);       // no indirect stage
+    s.bp[0x10] = 0;
+    draw();
+    expect("direct lookup: texel 4", 64, 64, 64, 255);
+
+    s.bp[0x00] |= 1u << 16;          // one indirect stage
+    put_ia8(kInd, 8, 4, [](uint32_t, uint32_t) { return 136; });
+    s.bp[0x10] = kBiasS | kMatrix0;  // ITF_8, bias S: 136 - 128 = +8 texels
+    draw();
+    expect("indirect +8 texels", 192, 192, 192, 255);
+
+    put_ia8(kInd, 8, 4, [](uint32_t, uint32_t) { return 120; });
+    draw();
+    expect("indirect -8 texels clamps to texel 0", 0, 0, 0, 255);
+
+    put_ia8(kInd, 8, 4, [](uint32_t, uint32_t) { return 3; });
+    s.bp[0x10] = kMatrix0;           // no bias: S = 3
+    draw();
+    expect("indirect, no bias: +3 texels", 112, 112, 112, 255);
+
+    s.bp[0x10] = kBiasS;             // matrix 0 selected off: no offset
+    put_ia8(kInd, 8, 4, [](uint32_t, uint32_t) { return 200; });
+    draw();
+    expect("indirect, no matrix: unchanged", 64, 64, 64, 255);
+
+    s.bp[0x10] = (1u << 2) | kBiasS | kMatrix0;  // ITF_5: low five bits of 200 (= 8), bias +1
+    draw();
+    expect("indirect ITF_5: (8 + 1) texels", 208, 208, 208, 255);
+
+    s.bp[0x10] = kBiasS | kMatrix0 | (6u << 13);  // wrap s: the coordinate is zeroed before the offset: texel 0 + (200 - 128 = 72) clamps
+    draw();
+    expect("indirect, wrap s zero + 72: clamp", 240, 240, 240, 255);
+
+    put_ia8(kInd, 8, 4, [](uint32_t, uint32_t) { return 136; });
+    s.bp[0x10] = kBiasS | kMatrix0 | (6u << 13);
+    draw();
+    expect("indirect, wrap s zero + 8", 128, 128, 128, 255);
+
+    s.bp[0x00] &= ~(7u << 16);
+    s.bp[0x10] = 0;
+}
+
 int main() {
+    if (!g_mem.init()) return 2;
     set_env("GP_COPY_FILTER", "on");  // off by default
+    set_env("GP_DRAW_MERGE", "0");    // each draw is read back at once: no batching
     const std::filesystem::path shots = std::filesystem::temp_directory_path() / "gp_render_check_frames";
     std::filesystem::remove_all(shots);
     std::filesystem::create_directories(shots);
@@ -268,6 +374,8 @@ int main() {
     present(32u << 12, 0, 3);  // a single tap of 32/64 on the line itself: the whole copy fades to half
     expect_presented(shots, "fade taps: white halves", 200, 128);
     expect_presented(shots, "fade taps: black stays", 400, 0);
+
+    check_indirect();
 
     renderer::shutdown();
     std::error_code ec;

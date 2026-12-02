@@ -122,9 +122,18 @@ static void test_features() {
 
     // Indirect texturing: GENMODE declares indirect stages and stage 0 has a command.
     r.bp[0x00] = (1u << 16);
-    r.bp[0x10] = 0x000123;
+    r.bp[0x10] = 0x000270;
     note_draw_features(b, r.bp, r.xf);
-    CHECK(b.features.count("indirect texturing") && !b.features["indirect texturing"].implemented);
+    CHECK(b.features.count("indirect texturing") && b.features["indirect texturing"].implemented);
+    CHECK(!b.features.count("indirect bump alpha") && !b.features.count("indirect S/T-type matrix"));
+    // Bump alpha and the S / T-type matrices are what the renderer does not do.
+    r.bp[0x10] = 1u << 7;
+    note_draw_features(b, r.bp, r.xf);
+    CHECK(b.features.count("indirect bump alpha") && !b.features["indirect bump alpha"].implemented);
+    r.bp[0x10] = 6u << 9;
+    note_draw_features(b, r.bp, r.xf);
+    CHECK(b.features.count("indirect S/T-type matrix") && !b.features["indirect S/T-type matrix"].implemented);
+    r.bp[0x10] = 0x000270;
 
     // Fog with the range adjustment enabled: the fog is ours, the range adjustment is not.
     r.bp[0xF1] = 2u << 21;  // linear

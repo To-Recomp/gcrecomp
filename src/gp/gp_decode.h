@@ -90,13 +90,61 @@ float fog_factor(const FogParams& p, uint32_t z24);
 
 // ---- Indirect texturing -----------------------------------------------------------------------
 //
-// BP 0x06-0x0E (indirect matrices), 0x0F (mask), 0x10-0x1F (IND_CMD of TEV stage 0..15), 0x25-0x27
-// (indirect texture scale and order). A draw is indirect when GENMODE (BP 0x00 bits 16-18) declares
+// BP 0x06-0x0E (three indirect matrices, three registers each), 0x0F (mask), 0x10-0x1F (IND_CMD of TEV
+// stage 0..15), 0x25-0x26 (RAS1_SS0/1: scale of the indirect coordinates), 0x27 (RAS1_IREF: texture map and
+// coordinate of each indirect stage). A draw is indirect when GENMODE (BP 0x00 bits 16-18) declares
 // indirect stages and a TEV stage in use has a non-zero IND_CMD (GXSetTevDirect writes zero).
-// Not implemented: only detected, so the log tells which game needs it.
+//
+// A TEV stage with an IND_CMD looks up an "indirect" texture first (map and coordinate of its indirect stage
+// `bt`, coordinates scaled down by 2^ss, 2^ts), takes its alpha, blue and green bytes as S, T, U, cuts them to
+// the format (ITF_8 all 8 bits, ITF_5/4/3 the low 5/4/3 bits), adds the bias (-128 for ITF_8, +1 otherwise) to
+// the selected components, multiplies by the 2x3 matrix (11-bit S1.10 elements, times 2^scale_exp, scale_exp =
+// field - 17) and adds the result, in texels of the stage's own texture, to that stage's coordinates; before
+// that the coordinates are optionally wrapped (modulo 256..16 texels, or zeroed) and optionally the previous
+// stage's final coordinates are added. Implemented: the format, bias, full matrices (types 1-3), wrap, the
+// previous-stage addition and the scales. NOT implemented (reported by indirect_unsupported): bump alpha and
+// the S / T-type matrices.
+
+struct IndirectMatrix {
+    float m[2][3] = {};  // offset s = m[0] . (S, T, U), offset t = m[1] . (S, T, U); elements are raw / 1024
+    int scale_exp = 0;   // the product is multiplied by 2^scale_exp
+};
+
+// Matrix n (0..2) from BP 0x06 + 3n .. 0x08 + 3n.
+IndirectMatrix decode_indirect_matrix(const uint32_t* bp, int n);
+
+struct IndirectStage {      // IND_CMD of one TEV stage
+    bool active = false;    // the register is not zero
+    uint32_t ind_stage = 0; // which indirect stage (0..3) supplies S, T, U
+    uint32_t format = 0;    // 0 ITF_8, 1 ITF_5, 2 ITF_4, 3 ITF_3
+    uint32_t bias = 0;      // bit 0 S, bit 1 T, bit 2 U
+    uint32_t bump_alpha = 0;  // 0 off, 1 S, 2 T, 3 U
+    uint32_t matrix = 0;    // 0 off, 1-3 matrix 0-2, 5-7 S-type, 9-11 T-type
+    uint32_t wrap_s = 0, wrap_t = 0;  // 0 off, 1..5 wrap at 256, 128, 64, 32, 16 texels, 6 zero the coordinate
+    bool unmodified_lod = false, add_previous = false;
+};
+
+IndirectStage decode_indirect_stage(const uint32_t* bp, int tev_stage);
+
+struct IndirectOrder {  // one indirect stage: BP 0x27 and 0x25 / 0x26
+    uint32_t map = 0, coord = 0;
+    uint32_t scale_s = 0, scale_t = 0;  // the coordinates are divided by 2^scale
+};
+
+IndirectOrder decode_indirect_order(const uint32_t* bp, int ind_stage);
+
+// What the indirect stage `st` adds to the coordinates (in texels of the stage's texture), from the three
+// bytes (S, T, U = alpha, blue, green of the indirect texel). Mirrors the fragment shader.
+void indirect_offset(const IndirectStage& st, const IndirectMatrix& mtx, const int stu[3], float out[2]);
+
+// A wrap field applied to a coordinate in texels: `coord` modulo 256..16, zero for 6, unchanged for 0.
+float indirect_wrap(uint32_t field, float coord);
 
 // Bit i is set when TEV stage i of the current draw does an indirect lookup (0 when none does).
 uint32_t indirect_tev_stages(const uint32_t* bp);
+
+// The part of the indirect state of the draw that the renderer does not implement (bit 0 bump alpha, bit 1 an S or T-type matrix).
+uint32_t indirect_unsupported(const uint32_t* bp);
 
 // ---- Z compare location -------------------------------------------------------------------------
 //
