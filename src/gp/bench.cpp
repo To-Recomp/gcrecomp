@@ -2,6 +2,7 @@
 //
 // GCRECOMP_BENCH reporter: see include/gcrecomp/bench.h and docs/BENCHMARK.md.
 #include "gcrecomp/bench.h"
+#include "gcrecomp/vi.h"
 
 #include <chrono>
 #include <cstdio>
@@ -100,6 +101,9 @@ std::string human(double v) {
     return b;
 }
 
+// The field rate the guest programmed into the VI (what retrace= should read, up to host scheduling).
+double vi_hz() { return 1e9 / double(vi::retrace_timer().period().count()); }
+
 void report(const Sample& a, const Sample& b) {
     const double dt = b.t - a.t;
     if (dt <= 0) return;
@@ -117,12 +121,12 @@ void report(const Sample& a, const Sample& b) {
     }
     const double idle = double(b.idle_ns - a.idle_ns) * 1e-9;
     std::fprintf(stderr,
-                 "[bench] t=%.1f fps=%.2f retrace=%.2f presented=%llu retraces=%llu dispatch=%s/s memops=%s/s draws=%llu verts=%llu "
+                 "[bench] t=%.1f fps=%.2f retrace=%.2f vi_hz=%.2f presented=%llu retraces=%llu dispatch=%s/s memops=%s/s draws=%llu verts=%llu "
                  "texdec=%llu texdec_indexed=%llu textexels=%llu texhash=%llu texhash_bytes=%s efbmem=%llu efbmem_px=%s efbgpu=%llu efbgpu_hits=%llu efbflush=%llu efbguard=%llu "
                  "gldraws=%llu batches=%llu batched=%llu direct=%llu replayed=%llu earlyprog=%llu flush_state=%llu flush_tex=%llu flush_prog=%llu flush_size=%llu flush_overlap=%llu flush_direct=%llu flush_other=%llu "
                  "ez_late=%llu ez_notest=%llu ez_nowrite=%llu ez_noreject=%llu apply_ms=%.0f add_ms=%.0f flush_ms=%.0f "
                  "parse_ms=%.0f draw_ms=%.0f readback_ms=%.0f swap_ms=%.0f cpu=%.0f%% idle=%.0f%% threads=%s\n",
-                 b.t, double(b.presented - a.presented) / dt, double(b.retraces - a.retraces) / dt, (unsigned long long)b.presented,
+                 b.t, double(b.presented - a.presented) / dt, double(b.retraces - a.retraces) / dt, vi_hz(), (unsigned long long)b.presented,
                  (unsigned long long)b.retraces, human(double(b.dispatch - a.dispatch) / dt).c_str(),
                  human(double(b.memops - a.memops) / dt).c_str(), (unsigned long long)(b.draws - a.draws),
                  (unsigned long long)(b.verts - a.verts), (unsigned long long)(b.render.tex_decodes - a.render.tex_decodes),

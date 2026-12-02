@@ -341,6 +341,14 @@ static constexpr uint32_t EXI_CH_SIZE = 0x14;
 //   +0x0C = CR (Control Register) — bit 0 = TSTART
 //   +0x10 = DATA (Immediate data)
 
+// A store to VI_DISP_CONFIG changes the video mode, hence the retrace period.
+static void vi_mode_write(Memory* mem, uint32_t addr, uint32_t len) {
+    if (!vi::note_register_write(mem->hw_regs + (vi::kRegBase - Memory::HW_REG_BASE), addr, len)) return;
+    sched::retrace_period_changed();
+    printf("[vi] video mode programmed: %.2f Hz fields\n", 1e9 / double(vi::retrace_timer().period().count()));
+    fflush(stdout);
+}
+
 static void hw_write32_hle(Memory* mem, uint32_t addr, uint32_t val) {
     // Log HW register accesses (rate-limited)
     static std::unordered_map<uint32_t, int> hw_access_count;
@@ -379,6 +387,7 @@ static void hw_write32_hle(Memory* mem, uint32_t addr, uint32_t val) {
     p[1] = (uint8_t)(val >> 16);
     p[2] = (uint8_t)(val >> 8);
     p[3] = (uint8_t)val;
+    vi_mode_write(mem, addr, 4);
 }
 
 // 16-bit HW register stores: the DSP block has a device; the rest is plain storage.
@@ -394,6 +403,7 @@ static void hw_write16_hle(Memory* mem, uint32_t addr, uint16_t val) {
     uint8_t* p = mem->hw_regs + (addr - Memory::HW_REG_BASE);
     p[0] = (uint8_t)(val >> 8);
     p[1] = (uint8_t)val;
+    vi_mode_write(mem, addr, 2);
 }
 
 // Big-endian writes

@@ -44,6 +44,8 @@ bool interrupts_enabled();
 // Starts delivering the VI retrace interrupt: called when the guest registers its handler for OS interrupt 24
 // (__OSSetInterruptHandler). The field clock starts here, unless a read of the beam position started it.
 void retrace_arm();
+// The retrace clock changed its field period (the guest programmed another video mode): recompute the next deadline.
+void retrace_period_changed();
 
 // Retraces taken so far (the clock ticks; whether a handler ran depends on the guest's interrupt masks).
 uint64_t retrace_count();

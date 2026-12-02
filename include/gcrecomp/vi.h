@@ -20,6 +20,7 @@
 // and stay untouched.
 // =============================================================================
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 
@@ -37,9 +38,23 @@ constexpr uint32_t kPiCauseVi = 0x100;        // PI_INTERRUPT_CAUSE bit
 constexpr uint32_t kPiRegCause = 0xCC003000;
 constexpr uint32_t kPiRegMask = 0xCC003004;
 
-// NTSC field rate: 60000/1001 Hz.
-constexpr std::chrono::nanoseconds kFieldPeriod{16683333};
-constexpr uint32_t kLinesPerField = 263;
+// Field periods. The VI runs from the 27 MHz video clock: NTSC (and EURGB60, the PAL console's 60 Hz mode) has 525
+// lines of 858 clocks per frame, two fields: 60000/1001 Hz; PAL has 625 lines of 864 clocks: 50 Hz.
+constexpr std::chrono::nanoseconds kFieldPeriodNtsc{16683333};
+constexpr std::chrono::nanoseconds kFieldPeriodPal{20000000};
+constexpr uint32_t kDispConfigFormatShift = 8;  // VI_DISP_CONFIG bits 8-9
+constexpr uint32_t kDispConfigFormatMask = 3;
+constexpr uint32_t kFormatPal = 1;
+
+// The field period of the mode programmed in VI_DISP_CONFIG (the 16-bit register at kRegDispConfig). The SDK writes
+// the format field from the VIConfigure mode: 0 for NTSC and EURGB60 (the 60 Hz timings), 1 for PAL (50 Hz), 2 for MPAL
+// (60 Hz timings). A disabled VI keeps the last period.
+constexpr std::chrono::nanoseconds field_period(uint16_t disp_config) {
+    return ((disp_config >> kDispConfigFormatShift) & kDispConfigFormatMask) == kFormatPal ? kFieldPeriodPal
+                                                                                            : kFieldPeriodNtsc;
+}
+constexpr uint32_t kLinesPerField = 263;     // NTSC: 262.5
+constexpr uint32_t kLinesPerFieldPal = 313;  // 312.5
 constexpr uint32_t kHalfLinesPerLine = 858;  // the horizontal counter runs 1..858 per line
 
 // The wall-clock source of the retrace. It free-runs from start(); each period boundary is one retrace.
@@ -47,7 +62,11 @@ class RetraceTimer {
 public:
     using Clock = std::chrono::steady_clock;
 
-    explicit RetraceTimer(std::chrono::nanoseconds period = kFieldPeriod) : period_(period) {}
+    explicit RetraceTimer(std::chrono::nanoseconds period = kFieldPeriodNtsc) : period_(period.count()) {}
+
+    std::chrono::nanoseconds period() const { return std::chrono::nanoseconds(period_.load(std::memory_order_relaxed)); }
+    // Changes the field length from the current field on (the field in progress keeps its start).
+    void set_period(std::chrono::nanoseconds p) { period_.store(p.count(), std::memory_order_relaxed); }
 
     // Begins the first field at `now` (the first retrace is one period later). Idempotent.
     void start(Clock::time_point now) {
@@ -56,18 +75,23 @@ public:
         field_start_ = now;
     }
     bool started() const { return started_; }
-    void reset() { *this = RetraceTimer(period_); }
+    void reset() {
+        started_ = false;
+        field_start_ = {};
+        count_ = 0;
+    }
 
     // When the next retrace happens (meaningful once started).
-    Clock::time_point next() const { return field_start_ + period_; }
+    Clock::time_point next() const { return field_start_ + period(); }
     bool due(Clock::time_point now) const { return started_ && now >= next(); }
 
     // Consumes the retrace that is due. Returns false if none is. A host that fell behind loses the retraces it
     // missed, as the hardware cannot queue them: the field restarts on the period boundary before `now`.
     bool take(Clock::time_point now) {
         if (!due(now)) return false;
-        auto behind = (now - field_start_) / period_;  // whole periods elapsed (>= 1)
-        field_start_ += period_ * behind;
+        const auto p = period();
+        auto behind = (now - field_start_) / p;  // whole periods elapsed (>= 1)
+        field_start_ += p * behind;
         ++count_;
         return true;
     }
@@ -81,16 +105,17 @@ public:
     };
     Beam beam(Clock::time_point now) const {
         if (!started_ || now < field_start_) return {1, 1};
-        double phase = std::chrono::duration<double>(now - field_start_) / period_;
+        double phase = std::chrono::duration<double>(now - field_start_) / period();
         if (phase >= 1.0) phase = 0.999999;
-        double line = phase * kLinesPerField;
+        const double lines = period() == kFieldPeriodPal ? kLinesPerFieldPal : kLinesPerField;
+        double line = phase * lines;
         uint32_t v = 1 + uint32_t(line);
         uint32_t h = 1 + uint32_t((line - uint32_t(line)) * kHalfLinesPerLine);
         return {uint16_t(v), uint16_t(h)};
     }
 
 private:
-    std::chrono::nanoseconds period_;
+    std::atomic<int64_t> period_;  // ns
     bool started_ = false;
     Clock::time_point field_start_{};
     uint64_t count_ = 0;
@@ -110,6 +135,10 @@ bool display_interrupt_pending(const uint8_t* regs);
 
 // Writes the beam position into VI_VERT_COUNT / VI_HORIZ_COUNT.
 void write_beam(uint8_t* regs, RetraceTimer::Beam beam);
+
+// To call after the guest stored `len` bytes at `addr` in the VI block: a write to VI_DISP_CONFIG switches the retrace
+// clock to the programmed mode's field period. `block` is the host address of 0xCC002000. Returns true if the period changed.
+bool note_register_write(const uint8_t* block, uint32_t addr, uint32_t len);
 
 // Refreshes the position registers from the retrace clock. `block` is the host address of 0xCC002000. Called on
 // reads of those registers.

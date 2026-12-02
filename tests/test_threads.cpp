@@ -4,6 +4,7 @@
 // replacement functions the recompiled SDK code reaches; only one guest thread runs at a time, so the
 // event log needs no locking and its order is deterministic.
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -647,9 +648,47 @@ void test_retrace_interrupts_spinning_thread() {
 
 // ---- The retrace clock and the display interrupt registers (no scheduler, no display) --------------------------
 
+// The field period follows the video format VIConfigure programs: PAL is 50 Hz, NTSC, EURGB60 and MPAL 60000/1001 Hz.
+void test_retrace_period_selection() {
+    using std::chrono::nanoseconds;
+    auto hz = [](nanoseconds p) { return 1e9 / double(p.count()); };
+    CHECK(hz(vi::field_period(1 | (1 << 8))) == 50.0);                                    // PAL, enabled
+    CHECK(hz(vi::field_period(1 | (1 << 8) | 4)) == 50.0);                                // PAL non-interlaced bit set
+    CHECK(std::abs(hz(vi::field_period(1)) - 60000.0 / 1001.0) < 0.001);                  // NTSC (also EURGB60)
+    CHECK(std::abs(hz(vi::field_period(1 | (2 << 8))) - 60000.0 / 1001.0) < 0.001);       // MPAL
+    CHECK(vi::field_period(0) == vi::kFieldPeriodNtsc);
+
+    // The timer follows a register write to VI_DISP_CONFIG, and only that register.
+    alignas(4) uint8_t block[0x80] = {};
+    vi::retrace_timer().reset();
+    vi::retrace_timer().set_period(vi::kFieldPeriodNtsc);
+    block[vi::kRegDispConfig] = 0x01;  // PAL, enabled (big-endian 0x0101)
+    block[vi::kRegDispConfig + 1] = 0x01;
+    CHECK(!vi::note_register_write(block, vi::kRegBase + vi::kRegDispInt0, 4));
+    CHECK(vi::retrace_timer().period() == vi::kFieldPeriodNtsc);
+    CHECK(vi::note_register_write(block, vi::kRegBase + vi::kRegDispConfig, 2));
+    CHECK(vi::retrace_timer().period() == vi::kFieldPeriodPal);
+    CHECK(!vi::note_register_write(block, vi::kRegBase, 4));  // a word write covering the register, unchanged
+    block[vi::kRegDispConfig] = 0x00;                         // EURGB60 / NTSC again
+    CHECK(vi::note_register_write(block, vi::kRegBase, 4));
+    CHECK(vi::retrace_timer().period() == vi::kFieldPeriodNtsc);
+
+    // In PAL the retraces come 50 times per second of host time.
+    using Clock = vi::RetraceTimer::Clock;
+    vi::RetraceTimer t(vi::kFieldPeriodPal);
+    auto t0 = Clock::now();
+    t.start(t0);
+    int n = 0;
+    for (int ms = 0; ms <= 1000; ++ms)
+        if (t.take(t0 + std::chrono::milliseconds(ms))) ++n;
+    CHECK(n == 50);
+    auto be = t.beam(t.next() - nanoseconds(1000));
+    CHECK(be.vcount > vi::kLinesPerField);  // 313 lines in a PAL field
+}
+
 void test_retrace_timer_model() {
     using Clock = vi::RetraceTimer::Clock;
-    const auto p = vi::kFieldPeriod;
+    const auto p = vi::kFieldPeriodNtsc;
     CHECK(std::chrono::duration<double>(p).count() > 1.0 / 59.95 && std::chrono::duration<double>(p).count() < 1.0 / 59.93);
     vi::RetraceTimer t;
     auto t0 = Clock::now();
@@ -781,6 +820,7 @@ int main() {
         {"alarm_interrupts_spinning_thread", test_alarm_interrupts_spinning_thread},
         {"alarm_interrupts_memory_loop", test_alarm_interrupts_memory_loop},
         {"retrace_timer_model", test_retrace_timer_model},
+        {"retrace_period_selection", test_retrace_period_selection},
         {"display_interrupt_registers", test_display_interrupt_registers},
         {"retrace_interrupt_wakes_waiter", test_retrace_interrupt_wakes_waiter},
         {"retrace_masked_or_unregistered", test_retrace_masked_or_unregistered},
