@@ -1,0 +1,21 @@
+# Tales of Symphonia (GQSF): a short walk after tos-survey-loading.txt (or tos-load-save.txt), for tools/feature-survey.sh. Inputs only, no game data.
+#
+# Takes a diagnostic bundle of the scene of the save, then walks in a square (a field or a world map triggers
+# encounters; a town or a dungeon shows its rooms), pressing A now and then for dialogues and diagnosing every few
+# seconds. Where the game asks for a decision the walk simply goes on: it is a survey of what is drawn, not a play-through.
+diag survey-0
+press A; wait 120
+stick up hold=240; wait 240; diag survey-1
+press A; wait 60
+stick left hold=240; wait 240; diag survey-2
+press A; wait 60
+stick down hold=240; wait 240; diag survey-3
+press A; wait 60
+stick right hold=240; wait 240; diag survey-4
+press A; wait 60
+stick up hold=360; wait 360; diag survey-5
+press A; wait 60
+stick left hold=360; wait 360; diag survey-6
+press A; wait 60
+stick down hold=360; wait 360; diag survey-7
+wait 60
