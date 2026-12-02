@@ -137,7 +137,9 @@ Tests must build on MSVC (a CI job builds them on Windows). Set environment vari
   To compare a recompiled function with the real CPU, dump its inputs and outputs from gdb
   (`dump binary memory`) and replay them with `tools/ppc-diff/replay.py` (Unicorn, from the DOL).
 * `tools/wav-channels.py A.wav [B.wav ...]`: per-channel RMS, L-R and the share of identical samples per time bin
-  of a stereo WAV (`GCRECOMP_DUMP_AUDIO` or Dolphin's dumps), with a verdict mono / left only / right only / stereo.
+  of a stereo WAV (`GCRECOMP_DUMP_AUDIO` or Dolphin's dumps), with a verdict mono / left only / right only / stereo. `--from S --to S` selects a window; to find a scene in a
+  capture made with `tools/run-scripted.sh`, read its time in `DIR/script-clock.log` (the sink plays in real time, so
+  wall seconds are WAV seconds: the song file the game opens, `s/bgm_*.song`, marks the music).
 
 ## Reference frames from Dolphin
 
