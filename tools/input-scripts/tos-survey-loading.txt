@@ -1,0 +1,66 @@
+# Tales of Symphonia (GQSF): after tos-load-save.txt's 'Oui' (run it first, without its trailing wait-file / wait / shot lines:
+# this file replaces them; tools/feature-survey.sh does that), a diagnostic bundle every other frame while the scene of the save loads: the transitions and effects that last a few
+# frames (a warp, a fade, a loading overlay) are over before the survey's first bundle. Inputs only, no game data.
+wait-file d.d timeout=120
+diag ld-00; wait 2
+diag ld-01; wait 2
+diag ld-02; wait 2
+diag ld-03; wait 2
+diag ld-04; wait 2
+diag ld-05; wait 2
+diag ld-06; wait 2
+diag ld-07; wait 2
+diag ld-08; wait 2
+diag ld-09; wait 2
+diag ld-10; wait 2
+diag ld-11; wait 2
+diag ld-12; wait 2
+diag ld-13; wait 2
+diag ld-14; wait 2
+diag ld-15; wait 2
+diag ld-16; wait 2
+diag ld-17; wait 2
+diag ld-18; wait 2
+diag ld-19; wait 2
+diag ld-20; wait 2
+diag ld-21; wait 2
+diag ld-22; wait 2
+diag ld-23; wait 2
+diag ld-24; wait 2
+diag ld-25; wait 2
+diag ld-26; wait 2
+diag ld-27; wait 2
+diag ld-28; wait 2
+diag ld-29; wait 2
+diag ld-30; wait 2
+diag ld-31; wait 2
+diag ld-32; wait 2
+diag ld-33; wait 2
+diag ld-34; wait 2
+diag ld-35; wait 2
+diag ld-36; wait 2
+diag ld-37; wait 2
+diag ld-38; wait 2
+diag ld-39; wait 2
+diag ld-40; wait 2
+diag ld-41; wait 2
+diag ld-42; wait 2
+diag ld-43; wait 2
+diag ld-44; wait 2
+diag ld-45; wait 2
+diag ld-46; wait 2
+diag ld-47; wait 2
+diag ld-48; wait 2
+diag ld-49; wait 2
+diag ld-50; wait 2
+diag ld-51; wait 2
+diag ld-52; wait 2
+diag ld-53; wait 2
+diag ld-54; wait 2
+diag ld-55; wait 2
+diag ld-56; wait 2
+diag ld-57; wait 2
+diag ld-58; wait 2
+diag ld-59; wait 2
+wait 900
+shot loaded

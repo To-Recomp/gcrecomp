@@ -623,9 +623,27 @@ private:
         appendf(t, "[STATE] fog=%06X/%06X/%06X/%06X colour=%06X range=%06X/%06X ind=%06X genmode_ind=%u\n", s.bp[0xEE], s.bp[0xEF], s.bp[0xF0], s.bp[0xF1],
                 s.bp[0xF2], s.bp[0xE8], s.bp[0xE9], s.bp[0x10], (s.bp[0] >> 16) & 7);
         const bool range_adjust = (s.bp[0xE8] >> 10) & 1;
-        const uint32_t indirect = indirect_tev_stages(s.bp);
+        const uint32_t indirect = indirect_tev_stages(s.bp), unsupported = indirect_unsupported(s.bp);
         appendf(t, "[STATE]   fog type=%u%s ortho=%u | range adjust %s (centre %u)%s | indirect TEV stages mask=%X%s\n", fog.type, fog.type == kFogOff ? " (off)" : "", fog.ortho,
-                range_adjust ? "ON" : "off", s.bp[0xE8] & 0x3FF, range_adjust ? " NOT IMPLEMENTED" : "", indirect, indirect ? " NOT IMPLEMENTED" : "");
+                range_adjust ? "ON" : "off", s.bp[0xE8] & 0x3FF, range_adjust ? " NOT IMPLEMENTED" : "", indirect,
+                unsupported ? (unsupported & 1 ? (unsupported & 2 ? " bump alpha + S/T matrix NOT IMPLEMENTED" : " bump alpha NOT IMPLEMENTED") : " S/T matrix NOT IMPLEMENTED") : "");
+        if (indirect) {
+            appendf(t, "[STATE]   indirect: stages=%u iref=%06X ras1_ss=%06X/%06X\n", (s.bp[0] >> 16) & 7, s.bp[0x27], s.bp[0x25], s.bp[0x26]);
+            for (int n = 0; n < 3; ++n) {
+                const IndirectMatrix m = decode_indirect_matrix(s.bp, n);
+                appendf(t, "[STATE]   indirect matrix %d: [%g %g %g; %g %g %g] x 2^%d (regs %06X %06X %06X)\n", n, m.m[0][0], m.m[0][1], m.m[0][2], m.m[1][0], m.m[1][1],
+                        m.m[1][2], m.scale_exp, s.bp[0x06 + 3 * n], s.bp[0x07 + 3 * n], s.bp[0x08 + 3 * n]);
+            }
+            for (int i = 0; i < 16; ++i) {
+                if (!((indirect >> i) & 1)) continue;
+                const IndirectStage st = decode_indirect_stage(s.bp, i);
+                const IndirectOrder o = decode_indirect_order(s.bp, int(st.ind_stage));
+                appendf(t, "[STATE]   indirect TEV stage %d (IND_CMD %06X): ind stage %u map%u coord%u scale 1/2^%u,1/2^%u | format ITF_%s bias %c%c%c bump alpha %u matrix sel %u wrap %u/%u%s%s\n", i,
+                        s.bp[0x10 + i] & 0x1FFFFF, st.ind_stage, o.map, o.coord, o.scale_s, o.scale_t, st.format == 0 ? "8" : st.format == 1 ? "5" : st.format == 2 ? "4" : "3",
+                        (st.bias & 1) ? 'S' : '-', (st.bias & 2) ? 'T' : '-', (st.bias & 4) ? 'U' : '-', st.bump_alpha, st.matrix, st.wrap_s, st.wrap_t,
+                        st.add_previous ? " +previous" : "", st.unmodified_lod ? " lod-unmodified" : "");
+            }
+        }
         return t;
     }
 

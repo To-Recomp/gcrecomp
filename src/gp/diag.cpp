@@ -133,7 +133,9 @@ std::string bundle_dir_name(int n, int64_t unix_seconds, const std::string& name
 // ---- Features ------------------------------------------------------------------------------------
 
 void note_draw_features(Bundle& b, const uint32_t* bp, const uint32_t* xf) {
-    if (indirect_tev_stages(bp)) b.feature("indirect texturing", false);
+    if (indirect_tev_stages(bp)) b.feature("indirect texturing", true);
+    if (indirect_unsupported(bp) & 1) b.feature("indirect bump alpha", false);
+    if (indirect_unsupported(bp) & 2) b.feature("indirect S/T-type matrix", false);
     const FogParams fog = decode_fog(bp);
     if (fog.type != kFogOff) {
         b.feature("fog", true);

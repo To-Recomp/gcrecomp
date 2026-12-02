@@ -222,6 +222,81 @@ uint32_t indirect_tev_stages(const uint32_t* bp) {
     return mask;
 }
 
+static int sign_extend11(uint32_t v) { return int(v & 0x7FF) - int(v & 0x400) * 2; }
+
+IndirectMatrix decode_indirect_matrix(const uint32_t* bp, int n) {
+    const uint32_t a = bp[0x06 + 3 * n], b = bp[0x07 + 3 * n], c = bp[0x08 + 3 * n];
+    IndirectMatrix r;
+    r.m[0][0] = float(sign_extend11(a)) / 1024.0f;
+    r.m[1][0] = float(sign_extend11(a >> 11)) / 1024.0f;
+    r.m[0][1] = float(sign_extend11(b)) / 1024.0f;
+    r.m[1][1] = float(sign_extend11(b >> 11)) / 1024.0f;
+    r.m[0][2] = float(sign_extend11(c)) / 1024.0f;
+    r.m[1][2] = float(sign_extend11(c >> 11)) / 1024.0f;
+    r.scale_exp = int(((a >> 22) & 3) | (((b >> 22) & 3) << 2) | (((c >> 22) & 3) << 4)) - 17;
+    return r;
+}
+
+IndirectStage decode_indirect_stage(const uint32_t* bp, int tev_stage) {
+    const uint32_t v = bp[0x10 + tev_stage] & 0x1FFFFF;
+    IndirectStage s;
+    s.active = v != 0;
+    s.ind_stage = v & 3;
+    s.format = (v >> 2) & 3;
+    s.bias = (v >> 4) & 7;
+    s.bump_alpha = (v >> 7) & 3;
+    s.matrix = (v >> 9) & 15;
+    s.wrap_s = (v >> 13) & 7;
+    s.wrap_t = (v >> 16) & 7;
+    s.unmodified_lod = (v >> 19) & 1;
+    s.add_previous = (v >> 20) & 1;
+    return s;
+}
+
+IndirectOrder decode_indirect_order(const uint32_t* bp, int ind_stage) {
+    IndirectOrder o;
+    const uint32_t iref = bp[0x27], ss = bp[0x25 + ind_stage / 2];
+    o.map = (iref >> (6 * ind_stage)) & 7;
+    o.coord = (iref >> (6 * ind_stage + 3)) & 7;
+    const int sh = (ind_stage & 1) * 8;
+    o.scale_s = (ss >> sh) & 15;
+    o.scale_t = (ss >> (sh + 4)) & 15;
+    return o;
+}
+
+float indirect_wrap(uint32_t field, float coord) {
+    if (field == 0) return coord;
+    if (field >= 6) return 0.0f;
+    const float size = float(256u >> (field - 1));
+    return coord - size * std::floor(coord / size);
+}
+
+void indirect_offset(const IndirectStage& st, const IndirectMatrix& mtx, const int stu_in[3], float out[2]) {
+    static const int kMask[4] = {255, 31, 15, 7};
+    int v[3];
+    for (int i = 0; i < 3; ++i) {
+        v[i] = stu_in[i] & kMask[st.format];
+        if ((st.bias >> i) & 1) v[i] += st.format == 0 ? -128 : 1;
+    }
+    out[0] = out[1] = 0.0f;
+    if (st.matrix < 1 || st.matrix > 3) return;
+    const float scale = std::ldexp(1.0f, mtx.scale_exp);
+    for (int r = 0; r < 2; ++r)
+        out[r] = (mtx.m[r][0] * float(v[0]) + mtx.m[r][1] * float(v[1]) + mtx.m[r][2] * float(v[2])) * scale;
+}
+
+uint32_t indirect_unsupported(const uint32_t* bp) {
+    uint32_t r = 0;
+    const uint32_t mask = indirect_tev_stages(bp);
+    for (int i = 0; i < 16; ++i) {
+        if (!((mask >> i) & 1)) continue;
+        const IndirectStage s = decode_indirect_stage(bp, i);
+        if (s.bump_alpha) r |= 1;
+        if (s.matrix >= 5) r |= 2;
+    }
+    return r;
+}
+
 namespace {
 enum class Tri { Never, Always, Unknown };
 

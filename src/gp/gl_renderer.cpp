@@ -104,7 +104,7 @@ bool g_efb_bound = false;  // GL_FRAMEBUFFER is the EFB framebuffer (draw() bind
 uint64_t g_indirect_draws = 0;
 // How often the game used the features that are only visible on screen, reported at shutdown.
 struct FeatureUse {
-    uint64_t c14x2_textures = 0, mip_textures = 0, fog_draws = 0, const_alpha_draws = 0, logic_op_draws = 0, early_z_passes = 0, tev_compare_draws = 0, filtered_copies = 0;
+    uint64_t c14x2_textures = 0, mip_textures = 0, fog_draws = 0, const_alpha_draws = 0, logic_op_draws = 0, early_z_passes = 0, tev_compare_draws = 0, filtered_copies = 0, fog_range_draws = 0, indirect_draws = 0;
 } g_use;
 
 const char* kVertexShader = R"(#version 330 core
@@ -143,6 +143,8 @@ uniform sampler2D u_tex4; uniform sampler2D u_tex5; uniform sampler2D u_tex6; un
 uniform int u_nstages;
 uniform uvec4 u_stage[16];   // color env, alpha env, tref (map | coord << 3 | enable << 6 | chan << 7), ksel
 uniform ivec4 u_swap[4];     // component selectors r, g, b, a of each swap table
+uniform uvec4 u_ind_stage[16]; // per TEV stage: x IND_CMD (0 = direct), y indirect map | coord << 3 | scale s << 6 | scale t << 10
+uniform vec4 u_ind_mtx[6];   // per indirect matrix n: [2n] row S (m00 m01 m02, 2^scale_exp), [2n+1] row T (m10 m11 m12, 0)
 uniform vec4 u_reg[4];       // PREV, C0, C1, C2
 uniform vec4 u_konst[4];
 uniform vec4 u_fog_f;        // x: A, y: C
@@ -160,6 +162,48 @@ vec4 sample_map(int map, vec2 uv) {
     if (map == 5) return texture(u_tex5, uv);
     if (map == 6) return texture(u_tex6, uv);
     return texture(u_tex7, uv);
+}
+
+vec2 map_size(int map) {
+    if (map == 0) return vec2(textureSize(u_tex0, 0));
+    if (map == 1) return vec2(textureSize(u_tex1, 0));
+    if (map == 2) return vec2(textureSize(u_tex2, 0));
+    if (map == 3) return vec2(textureSize(u_tex3, 0));
+    if (map == 4) return vec2(textureSize(u_tex4, 0));
+    if (map == 5) return vec2(textureSize(u_tex5, 0));
+    if (map == 6) return vec2(textureSize(u_tex6, 0));
+    return vec2(textureSize(u_tex7, 0));
+}
+
+// Mirrors indirect_wrap in gp_decode.cpp.
+float ind_wrap(uint field, float c) {
+    if (field == 0u) return c;
+    if (field >= 6u) return 0.0;
+    float size = float(256u >> (field - 1u));
+    return c - size * floor(c / size);
+}
+
+// The offset, in texels, that the indirect stage of TEV stage i adds to its coordinates. Mirrors indirect_offset in gp_decode.cpp.
+vec2 ind_offset(int i) {
+    uint ic = u_ind_stage[i].x, io = u_ind_stage[i].y;
+    vec3 iuv = v_uv[(io >> 3) & 7u];
+    vec2 ist = iuv.z != 0.0 ? iuv.xy / iuv.z : iuv.xy;
+    ist *= vec2(exp2(-float((io >> 6) & 15u)), exp2(-float((io >> 10) & 15u)));
+    vec4 it = sample_map(int(io & 7u), ist);
+    ivec3 stu = ivec3(floor(vec3(it.a, it.b, it.g) * 255.0 + 0.5));
+    uint fmt = (ic >> 2) & 3u;
+    int masks[4] = int[4](255, 31, 15, 7);
+    stu &= masks[fmt];
+    uint bias = (ic >> 4) & 7u;
+    int add = fmt == 0u ? -128 : 1;
+    if ((bias & 1u) != 0u) stu.x += add;
+    if ((bias & 2u) != 0u) stu.y += add;
+    if ((bias & 4u) != 0u) stu.z += add;
+    uint msel = (ic >> 9) & 15u;
+    if (msel < 1u || msel > 3u) return vec2(0.0);
+    vec3 v = vec3(stu);
+    int n = int(msel) - 1;
+    return vec2(dot(u_ind_mtx[2 * n].xyz, v), dot(u_ind_mtx[2 * n + 1].xyz, v)) * u_ind_mtx[2 * n].w;
 }
 
 vec4 swizzle(vec4 v, int table) {
@@ -252,6 +296,7 @@ float tev_compare_alpha(float a, float b, float c, float d, bool eq) {
 
 void main() {
     vec4 reg[4] = vec4[4](u_reg[0], u_reg[1], u_reg[2], u_reg[3]);
+    vec2 prev_tc = vec2(0.0);   // the previous TEV stage's final coordinates, in texels, for an indirect stage that adds them
     for (int i = 0; i < u_nstages; ++i) {
         uint ce = u_stage[i].x, ae = u_stage[i].y, tr = u_stage[i].z, ks = u_stage[i].w;
         int texmap = int(tr & 7u);
@@ -263,6 +308,16 @@ void main() {
         if (texen) {
             vec3 uv = v_uv[texcoord];
             vec2 st = uv.z != 0.0 ? uv.xy / uv.z : uv.xy;
+            uint ic = u_ind_stage[i].x;
+            if (ic != 0u) {
+                vec2 size = map_size(texmap);
+                vec2 tc = st * size;
+                tc = vec2(ind_wrap((ic >> 13) & 7u, tc.x), ind_wrap((ic >> 16) & 7u, tc.y));
+                if (((ic >> 20) & 1u) != 0u) tc += prev_tc;
+                tc += ind_offset(i);
+                prev_tc = tc;
+                st = tc / size;
+            }
             tex = swizzle(sample_map(texmap, st), int((ae >> 2) & 3u));
         }
         vec4 ras = vec4(0.0);
@@ -785,7 +840,7 @@ GLenum compare_func(uint32_t f) {
 
 // Uniform locations, looked up once after the link (glGetUniformLocation by name per draw was a large share of a frame).
 struct UniformLocations {
-    GLint nstages = -1, stage = -1, swap = -1, reg = -1, konst = -1, alpha_cmp = -1, fog_f = -1, fog_i = -1, fog_color = -1,
+    GLint nstages = -1, stage = -1, ind_stage = -1, ind_mtx = -1, swap = -1, reg = -1, konst = -1, alpha_cmp = -1, fog_f = -1, fog_i = -1, fog_color = -1,
           const_alpha = -1;
 } g_loc;  // the locations in the program in use (g_active)
 UniformLocations g_locs[2];  // [0] g_program, [1] g_program_early
@@ -819,7 +874,8 @@ struct Shadow {
     GLenum logic_op = 0;
     int color_mask = -1;
     UniformShadow<1> const_alpha, nstages;
-    UniformShadow<64> stage;
+    UniformShadow<64> stage, ind_stage;
+    UniformShadow<24> ind_mtx;
     UniformShadow<16> swap, reg, konst;
     UniformShadow<2> alpha_cmp;
     UniformShadow<4> fog_f, fog_i;
@@ -872,7 +928,7 @@ void apply_register_state(const State& s) {
             glUseProgram(want);
             g_loc = g_locs[early ? 1 : 0];
             // The new program holds none of the uniform values sent to the other one.
-            g_sh.const_alpha.valid = g_sh.nstages.valid = g_sh.stage.valid = g_sh.swap.valid = g_sh.reg.valid = g_sh.konst.valid = false;
+            g_sh.const_alpha.valid = g_sh.nstages.valid = g_sh.stage.valid = g_sh.ind_stage.valid = g_sh.ind_mtx.valid = g_sh.swap.valid = g_sh.reg.valid = g_sh.konst.valid = false;
             g_sh.alpha_cmp.valid = g_sh.fog_f.valid = g_sh.fog_i.valid = g_sh.fog_color.valid = false;
         }
     }
@@ -1023,6 +1079,30 @@ void apply_register_state(const State& s) {
     if (g_sh.nstages.changed(&nstages)) glUniform1i(g_loc.nstages, nstages);
     if (g_sh.stage.changed(stage)) glUniform4uiv(g_loc.stage, 16, &stage[0][0]);
 
+    // Indirect stages: the register of every TEV stage that looks up an indirect texture, with the map, coordinate and scale of the
+    // indirect stage it names; the matrices only when some stage uses one.
+    uint32_t ind_stage[16][4] = {};
+    float ind_mtx[6][4] = {};
+    const uint32_t ind_mask = indirect_tev_stages(s.bp);
+    for (int i = 0; i < nstages; ++i) {
+        if (!((ind_mask >> i) & 1)) continue;
+        const IndirectStage st = decode_indirect_stage(s.bp, i);
+        const IndirectOrder o = decode_indirect_order(s.bp, int(st.ind_stage));
+        ind_stage[i][0] = s.bp[0x10 + i] & 0x1FFFFF;
+        ind_stage[i][1] = o.map | (o.coord << 3) | (o.scale_s << 6) | (o.scale_t << 10);
+    }
+    if (ind_mask) {
+        if (g_use.indirect_draws++ == 0) std::fprintf(stderr, "[GL] indirect texturing used (TEV stages 0x%04X)\n", ind_mask);
+        for (int n = 0; n < 3; ++n) {
+            const IndirectMatrix m = decode_indirect_matrix(s.bp, n);
+            for (int r = 0; r < 2; ++r)
+                for (int c = 0; c < 3; ++c) ind_mtx[2 * n + r][c] = m.m[r][c];
+            ind_mtx[2 * n][3] = std::ldexp(1.0f, m.scale_exp);
+        }
+    }
+    if (g_sh.ind_stage.changed(ind_stage)) glUniform4uiv(g_loc.ind_stage, 16, &ind_stage[0][0]);
+    if (g_sh.ind_mtx.changed(ind_mtx)) glUniform4fv(g_loc.ind_mtx, 6, &ind_mtx[0][0]);
+
     int swap[4][4];
     for (int t = 0; t < 4; ++t) {
         const uint32_t lo = s.bp[0xF6 + 2 * t], hi = s.bp[0xF7 + 2 * t];
@@ -1041,7 +1121,11 @@ void apply_register_state(const State& s) {
     if (g_sh.alpha_cmp.changed(alpha_cmp)) glUniform2ui(g_loc.alpha_cmp, alpha_cmp[0], alpha_cmp[1]);
 
     const FogParams fog = decode_fog(s.bp);
-    if (fog.type != kFogOff) ++g_use.fog_draws;
+    if (fog.type != kFogOff) {
+        ++g_use.fog_draws;
+        if ((s.bp[0xE8] >> 10) & 1 && g_use.fog_range_draws++ == 0)
+            std::fprintf(stderr, "[GL] fog range adjustment enabled (not implemented, drawn as plain fog)\n");
+    }
     const float fog_f[4] = {fog.a, fog.c, 0.0f, 0.0f};
     if (g_sh.fog_f.changed(fog_f)) glUniform4f(g_loc.fog_f, fog_f[0], fog_f[1], fog_f[2], fog_f[3]);
     const int fog_i[4] = {GLint(fog.b_mag), GLint(fog.b_shift), fog.ortho ? 1 : 0, GLint(fog.type)};
@@ -1050,16 +1134,20 @@ void apply_register_state(const State& s) {
 
     for (int m = 0; m < 8; ++m) g_used_maps[m] = false;
     for (int i = 0; i < nstages; ++i)
-        if ((stage[i][2] >> 6) & 1) g_used_maps[stage[i][2] & 7] = true;
+        if ((stage[i][2] >> 6) & 1) {
+            g_used_maps[stage[i][2] & 7] = true;
+            if (ind_stage[i][0]) g_used_maps[ind_stage[i][1] & 7] = true;  // the indirect texture
+        }
     g_applied_gen = s.gen;
 }
 
 void print_feature_use() {
     if (g_use.filtered_copies) std::fprintf(stderr, "[GL] %llu EFB copies went through the vertical copy filter (GP_COPY_FILTER=on)\n", (unsigned long long)g_use.filtered_copies);
-    std::fprintf(stderr, "[GL] feature use: C14X2 textures %llu, mipmapped textures %llu, fog draws %llu, constant-alpha draws %llu, logic-op draws %llu, early-Z passes %llu, TEV compare-mode draws %llu\n",
+    std::fprintf(stderr, "[GL] feature use: C14X2 textures %llu, mipmapped textures %llu, fog draws %llu, indirect draws %llu, constant-alpha draws %llu, logic-op draws %llu, early-Z passes %llu, TEV compare-mode draws %llu\n",
                  (unsigned long long)g_use.c14x2_textures, (unsigned long long)g_use.mip_textures, (unsigned long long)g_use.fog_draws,
-                 (unsigned long long)g_use.const_alpha_draws, (unsigned long long)g_use.logic_op_draws, (unsigned long long)g_use.early_z_passes, (unsigned long long)g_use.tev_compare_draws);
-    if (g_indirect_draws) std::fprintf(stderr, "[GL] %llu draw(s) used indirect texturing (not implemented)\n", (unsigned long long)g_indirect_draws);
+                 (unsigned long long)g_use.indirect_draws, (unsigned long long)g_use.const_alpha_draws, (unsigned long long)g_use.logic_op_draws, (unsigned long long)g_use.early_z_passes, (unsigned long long)g_use.tev_compare_draws);
+    if (g_use.fog_range_draws) std::fprintf(stderr, "[GL] %llu fogged draw(s) enabled fog range adjustment (not implemented)\n", (unsigned long long)g_use.fog_range_draws);
+    if (g_indirect_draws) std::fprintf(stderr, "[GL] %llu draw(s) used indirect texturing features that are not implemented\n", (unsigned long long)g_indirect_draws);
 }
 
 // Reads the window back (the blit that precedes leaves the EFB bound for reading: read the window).
@@ -1240,6 +1328,8 @@ bool init(int window_w, int window_h, const char* screenshot_dir, int max_screen
         l.nstages = glGetUniformLocation(prog, "u_nstages");
         l.stage = glGetUniformLocation(prog, "u_stage");
         l.swap = glGetUniformLocation(prog, "u_swap");
+        l.ind_stage = glGetUniformLocation(prog, "u_ind_stage");
+        l.ind_mtx = glGetUniformLocation(prog, "u_ind_mtx");
         l.reg = glGetUniformLocation(prog, "u_reg");
         l.konst = glGetUniformLocation(prog, "u_konst");
         l.alpha_cmp = glGetUniformLocation(prog, "u_alpha_cmp");
@@ -1683,19 +1773,14 @@ void draw(const DrawCall& call, const State& s) {
         }
         std::fprintf(stderr, "[GL]   tex0 img0=%06X img3=%06X mode0=%06X\n", s.bp[0x88], s.bp[0x94], s.bp[0x80]);
     }
-    if (const uint32_t ind = indirect_tev_stages(s.bp)) {
-        // Indirect texturing is not implemented: the draw is rendered as if the stages were direct.
-        // Say which games need it, once per distinct configuration.
+    if (const uint32_t unsupported = indirect_unsupported(s.bp)) {
+        // Bump alpha and the S / T-type matrices of the indirect stages are not implemented: say which games need them, once.
         ++g_indirect_draws;
-        static uint32_t seen[8];
-        static int nseen = 0;
-        const uint32_t sig = ind ^ (((s.bp[0x00] >> 16) & 7) << 16);
-        bool known = false;
-        for (int i = 0; i < nseen; ++i) known |= seen[i] == sig;
-        if (!known && nseen < 8) {
-            seen[nseen++] = sig;
-            std::fprintf(stderr, "[GL] indirect texturing used (draw #%llu): %u indirect stage(s), TEV stages 0x%04X; not implemented, drawn as direct\n",
-                         (unsigned long long)calls, (s.bp[0x00] >> 16) & 7, ind);
+        static bool said = false;
+        if (!said) {
+            said = true;
+            std::fprintf(stderr, "[GL] indirect texturing with %s used (draw #%llu): not implemented, that part is ignored\n",
+                         unsupported == 1 ? "bump alpha" : unsupported == 2 ? "an S/T-type matrix" : "bump alpha and an S/T-type matrix", (unsigned long long)calls);
         }
     }
     if (!g_efb_bound) {

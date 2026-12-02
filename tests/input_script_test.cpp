@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Unit tests for the scripted input engine (src/gp/input_script.*): no window, no device, no disc.
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 
 #include "input.h"
@@ -297,7 +300,25 @@ static void test_signature() {
     CHECK(frame_signature(px, 1, 1).size() == size_t(kSigW) * kSigH);
 }
 
-int main() {
+// Every script shipped in tools/input-scripts must parse (a typo would only show in the middle of a long game run).
+static void test_shipped_scripts(const char* dir) {
+    int n = 0;
+    for (const auto& e : std::filesystem::directory_iterator(dir)) {
+        if (e.path().extension() != ".txt") continue;
+        std::ifstream f(e.path());
+        const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        Script script;
+        std::string error;
+        const bool ok = script.parse(text.c_str(), error);
+        if (!ok) std::fprintf(stderr, "%s: %s\n", e.path().string().c_str(), error.c_str());
+        CHECK(ok);
+        ++n;
+    }
+    CHECK(n > 0);
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1) test_shipped_scripts(argv[1]);
     test_parse();
     test_press_and_wait();
     test_at_and_seconds();
