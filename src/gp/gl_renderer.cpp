@@ -2084,8 +2084,11 @@ void copy_efb(const CopyRequest& r, const State& s) {
 static void apply_settings() {
     const settings::Values v = g_store->values();
     if (!g_applied_valid || v.video.fullscreen != g_applied.video.fullscreen) SDL_SetWindowFullscreen(g_window, v.video.fullscreen);
-    // A benchmark run (GCRECOMP_BENCH) measures the renderer, not the display: it never waits for the refresh.
-    if (!g_applied_valid || v.video.vsync != g_applied.video.vsync) SDL_GL_SetSwapInterval(v.video.vsync && !bench::g_timing ? 1 : 0);
+    // A benchmark run (GCRECOMP_BENCH) measures the renderer, not the display: it never waits for the refresh, unless
+    // GCRECOMP_BENCH_VSYNC=1 asks for the player's setting (a frame that misses a refresh then costs a whole one).
+    static const bool bench_vsync = std::getenv("GCRECOMP_BENCH_VSYNC") != nullptr;
+    if (!g_applied_valid || v.video.vsync != g_applied.video.vsync)
+        SDL_GL_SetSwapInterval(v.video.vsync && (!bench::g_timing || bench_vsync) ? 1 : 0);
     g_aspect = v.video.aspect;
     input::set_stick_deadzone(v.input.stick_deadzone);
     audio::AudioSink* sink = ai_hle_sink();

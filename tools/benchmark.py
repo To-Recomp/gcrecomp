@@ -21,13 +21,21 @@ save screens, movie = the 64 s movie before the opening, field = the opening cut
 accessors, GP parser, GL renderer, GL driver, ...); needs `perf` and kernel.perf_event_paranoid <= 2.
 
 The game is run at the lowest CPU and IO priority (`--no-nice` to disable) so a developer's machine stays usable.
+
+`--game` runs the game executable of a prepared instance (`bin/tos_game`, which takes only `<main.dol> <files>` and plays
+until closed) instead of the harness: the run ends after `--seconds`. `--wrap COMMAND` puts a command in front, for
+example `gamescope --backend headless -W 1280 -H 960 --prefer-vk-device VENDOR:DEVICE --` to give the game a window on a
+chosen GPU without showing it on the desktop (the offscreen video driver renders on whatever GPU EGL picks first). A
+benchmark run never waits for the display's refresh; `--env GCRECOMP_BENCH_VSYNC=1` keeps the vsync setting of the player.
 """
 import argparse
 import json
 import os
 import re
 import resource
+import shlex
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
@@ -108,6 +116,31 @@ def seg_hit(seg, kind, text):
     return kind == "file" and sub in text
 
 
+def find_process(root_pid, exe):
+    """The pid of the process named `exe` among `root_pid` and its descendants (the game under a wrapper such as gamescope)."""
+    children = {}
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/stat") as f:
+                stat = f.read()
+            ppid = int(stat[stat.rindex(")") + 2:].split()[1])
+            with open(f"/proc/{entry}/cmdline", "rb") as f:
+                argv0 = f.read().split(b"\0")[0].decode(errors="replace")
+        except (OSError, ValueError):
+            continue
+        children.setdefault(ppid, []).append((int(entry), argv0))
+    todo = [root_pid]
+    while todo:
+        pid = todo.pop()
+        for child, argv0 in children.get(pid, []):
+            if os.path.realpath(argv0) == exe:
+                return child
+            todo.append(child)
+    return root_pid
+
+
 def run_perf(pid, seconds, out_dir, name):
     data = os.path.join(out_dir, f"perf-{name}.data")
     cmd = ["perf", "record", "-F", "249", "-p", str(pid), "-o", data, "--", "sleep", str(seconds)]
@@ -143,6 +176,8 @@ def main():
     ap.add_argument("--no-nice", action="store_true")
     ap.add_argument("--audio", action="store_true", help="keep the real audio sink (default: GCRECOMP_AUDIO=null)")
     ap.add_argument("--env", action="append", default=[], help="KEY=VALUE for the game")
+    ap.add_argument("--game", action="store_true", help="--bin is a game executable (<main.dol> <files>, no run length): stop it after --seconds")
+    ap.add_argument("--wrap", default="", help="command put in front of the game, split like a shell line (for example gamescope ... --)")
     ap.add_argument("--keep", action="store_true", help="keep the output directory (default: delete it, it holds a card image)")
     args = ap.parse_args()
 
@@ -179,7 +214,11 @@ def main():
     if args.card_in:
         shutil.copyfile(args.card_in, out + ".card")
 
-    cmd = [os.path.abspath(args.bin), os.path.abspath(args.dol), os.path.abspath(args.files), str(args.seconds)]
+    exe = os.path.abspath(args.bin)
+    cmd = [exe, os.path.abspath(args.dol), os.path.abspath(args.files)]
+    if not args.game:
+        cmd.append(str(args.seconds))
+    cmd = shlex.split(args.wrap) + cmd
     if not args.no_nice:
         cmd = ["nice", "-n", "19"] + (["ionice", "-c3"] if shutil.which("ionice") else []) + cmd
     log_path = os.path.join(out, "run.log")
@@ -190,7 +229,7 @@ def main():
     load0 = os.getloadavg()[0]
     logf = open(log_path, "w")
     t_start = time.time()
-    proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, env=env, preexec_fn=unlimited_stack)
+    proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, env=env, preexec_fn=unlimited_stack, start_new_session=True)
 
     # Follow the log: markers start segments; a perf run starts 4 s into the requested segment.
     seg_index = 0
@@ -200,7 +239,7 @@ def main():
     pos = 0
     pending_perf = None  # (name, wall time at which to start)
     carry = ""
-    deadline = t_start + args.seconds + 60
+    deadline = t_start + args.seconds + (0 if args.game else 60)
     while proc.poll() is None and time.time() < deadline:
         time.sleep(0.5)
         with open(log_path, "r", errors="replace") as f:
@@ -224,10 +263,18 @@ def main():
         if pending_perf and time.time() >= pending_perf[1]:
             name = pending_perf[0]
             pending_perf = None
-            rows, err = run_perf(proc.pid, perf_req[name], out, name)
+            rows, err = run_perf(find_process(proc.pid, os.path.realpath(exe)), perf_req[name], out, name)
             perf_results[name] = (rows, err)
-    if proc.poll() is None:
-        proc.kill()
+    # The game may run under a wrapper: stop the whole process group this run started.
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        for _ in range(50):
+            if proc.poll() is not None:
+                break
+            time.sleep(0.1)
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
     proc.wait()
     logf.close()
     wall = time.time() - t_start

@@ -306,3 +306,36 @@ write of pixels the alpha test rejects). That second draw was 5.5 of the 7 ms th
 Replay of the boss recording on the iGPU box (parse = decode plus renderer, per frame): 13.1 ms, parse 11.8 (renderer 7.0) before; **8.9 ms, parse 5.4 (renderer 1.2)** after;
 GL draw calls per frame 21 000 to 96. The 40 presented frames compare byte for byte with those of `GP_DRAW_MERGE=0 GP_EARLY_TESTS=0`. In the game (`tos-vidarr.txt`, boss segment, one run
 each): fps 57.8 (min 45) to **59.8 (min 58)**, main thread CPU 77% to 56%, `parse_ms` 444 to 318 and `draw_ms` 234 to 104 a second.
+
+## A late-game battle (the Tower of Salvation save of the owner's card; `tools/input-scripts/tos-battle-late.txt`)
+
+The owner's game.log (USA build, prepared by rc.11) has no timing; the scene that is slow was found by playing his card with the
+script above (`tools/benchmark.py --game ... --wrap 'gamescope --backend headless ... --prefer-vk-device 1002:747e --'`: the game
+gets a window on the RX 7800 XT without showing it on the desktop; Ryzen 9800X3D, nice 19, the machine otherwise idle to lightly
+loaded, load average 2 to 6). The save is Lv 99, 4 characters in the party; the Tower rooms run at 60 fps (240 000 draws a second,
+30% of a core). A battle submits ~12 000 draws and 107 000 vertices a frame, and the results screen ~10 000 draws:
+
+| prebuilt `tos_game` (rc.11) | fps (mean / min) | idle | main thread | texture decodes a second | texels decoded a second |
+| --- | --- | --- | --- | --- | --- |
+| battle | 33.5 / 30 (exactly 30 for 24 s) | 38% | 61% | 723 | 169 M |
+| results screen | 51.8 / 12 | 17% | 79% | 642 | 168 M |
+
+The 30 is the game's own frame skipping: a frame that costs more than 16.7 ms of the host's single main thread (parse, GL calls,
+guest code) misses its retrace and the game then runs at half rate. What the frame spends (perf, battle): the vertex decode and
+lighting of `Parser::draw` / `light_component` 27%, palette-texture decoding 5% (more with the upload), the software `fma` of
+Zig's compiler-rt 4.8% (the generated code calls `std::fma` for every `fmadds`; the prebuilt target is baseline x86-64), `ldexp`
+3.3% (`psq_scale`), the clock reads of `GCRECOMP_BENCH` itself 4.5% (not there in a normal run).
+
+**Palette textures.** `GP_TRACE_TEX=1` over 800 frames of the battle: 17 878 decodes, 99.7% "palette changed", of only 58
+different (texture, palette) pairs: the battle samples two 512x512 C4 effect textures with 12 and 15 palettes. The cache kept one
+decode per texture, so every change of palette decoded and uploaded 262 144 texels again (22 a frame). Now a texture keeps up to 16
+pictures, one per (guest bytes, palette).
+
+Same machine, same script, native clang build of the same code (battle segment, 55 s): decodes 1 125 -> 4 a second, `draw_ms`
+227 -> 140 a second, fps 57.2 (min 43, p10 50) -> 59.2 (min 49, p10 59). With the release's Zig toolchain (the owner's build; this
+change plus `psq_scale` from bits): battle 33.5 -> 43.2 fps, results screen 51.8 -> 59.8 fps, decodes 723 -> 11 a second.
+
+Not done (measured leads): `fmadds` through software `fma` (4.4% still), `ldexp` in the texgen/indirect matrix scale, the vertex
+decode and lighting (21% + 13%), `memmove`/`memcpy` of the parser's buffers (10%). With the display at 144 Hz and vsync on (the
+owner's setting) the swap may cost more than here: `GCRECOMP_BENCH_VSYNC=1` keeps vsync in a benchmark run; not measured on his
+compositor.
