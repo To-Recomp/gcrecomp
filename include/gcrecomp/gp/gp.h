@@ -65,6 +65,12 @@ struct Stats {
 };
 const Stats& stats();
 
+// Checksum of the vertices handed to the renderer (clip position, colors, texcoords: the bits of every float, per draw), for
+// comparing two builds on a recording (tools/gp_replay --hash). Off by default; on it costs a pass over the vertices of each draw.
+// reset() clears the checksum.
+void enable_vertex_hash(bool on);
+uint64_t vertex_hash();
+
 // What the renderer did with the draws (counters only, for GCRECOMP_BENCH and profiling; all zero without graphics).
 struct RenderStats {
     uint64_t tex_validations = 0;      // texture uses that read the guest bytes again to see whether they changed

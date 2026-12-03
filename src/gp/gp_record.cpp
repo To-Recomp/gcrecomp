@@ -118,7 +118,7 @@ void on_feed_done(bool idle) {
     std::fprintf(stderr, "[record] recording %d frames to %s\n", g_rec.frames, g_rec.path.c_str());
 }
 
-bool replay(const char* path, int loops) {
+bool replay(const char* path, int loops, bool hash) {
     std::FILE* f = std::fopen(path, "rb");
     if (!f) {
         std::fprintf(stderr, "cannot open %s\n", path);
@@ -155,6 +155,7 @@ bool replay(const char* path, int loops) {
         return false;
     }
     bench::g_timing = true;
+    enable_vertex_hash(hash);
     for (int loop = 0; loop < loops; ++loop) {
         reset();
         std::memcpy(g_mem.ram, ram.data(), ram.size());
@@ -186,6 +187,7 @@ bool replay(const char* path, int loops) {
                     double(after.add_ns - before.add_ns) * 1e-6 / fr, double(after.flush_ns - before.flush_ns) * 1e-6 / fr,
                     double(after.readback_ns - before.readback_ns) * 1e-6 / fr, double(stats().vertices) / fr);
         auto per = [&](uint64_t RenderStats::*m) { return double(after.*m - before.*m) / fr; };
+        if (hash) std::printf("        vertex hash %016llx\n", (unsigned long long)vertex_hash());
         std::printf("        per frame: %.0f GL draw calls, %.0f batches (%.0f draws batched, %.0f direct, %.0f replayed, %.0f on the early-fragment-test program); batches ended by state %.0f, texture %.0f, program %.0f, size %.0f, overlap %.0f, direct draw %.0f, other %.0f\n",
                     per(&RenderStats::gl_draws), per(&RenderStats::batches), per(&RenderStats::draws_batched), per(&RenderStats::draws_direct),
                     per(&RenderStats::draws_replayed), per(&RenderStats::draws_early_program), double(after.flush_why[0] - before.flush_why[0]) / fr,

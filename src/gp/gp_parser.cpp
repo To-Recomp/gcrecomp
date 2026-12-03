@@ -42,6 +42,20 @@ bool g_graphics = false;
 
 namespace {
 
+bool g_hash_vertices = false;
+uint64_t g_vertex_hash = 0xcbf29ce484222325ull;
+
+// FNV-1a over 32-bit words: what a draw handed to the renderer, folded into g_vertex_hash. Any NaN counts as one value (which
+// payload a NaN keeps depends on the operand order the compiler picked).
+void hash_draw(Primitive prim, uint32_t count, const float* vertices) {
+    uint64_t h = g_vertex_hash;
+    h = (h ^ uint32_t(prim)) * 0x100000001b3ull;
+    h = (h ^ count) * 0x100000001b3ull;
+    const uint32_t* w = reinterpret_cast<const uint32_t*>(vertices);
+    for (size_t i = 0, n = size_t(count) * kVertexFloats; i < n; ++i) h = (h ^ (vertices[i] != vertices[i] ? 0x7FC00000u : w[i])) * 0x100000001b3ull;
+    g_vertex_hash = h;
+}
+
 // GP_TRACE: asked once, not per command (getenv is a linear scan of the environment).
 bool gp_trace_enabled() {
     static const bool on = std::getenv("GP_TRACE") != nullptr;
@@ -960,6 +974,7 @@ private:
             }
         }
         DrawCall call{prim, count, vertices_.data()};
+        if (g_hash_vertices) hash_draw(prim, count, call.vertices);
         renderer::draw(call, g_state);
     }
 };
@@ -974,7 +989,11 @@ void reset() {
     g_stats = Stats{};
     g_frames = 0;
     g_parser = Parser{};
+    g_vertex_hash = 0xcbf29ce484222325ull;
 }
+
+void enable_vertex_hash(bool on) { g_hash_vertices = on; }
+uint64_t vertex_hash() { return g_vertex_hash; }
 
 void feed(const uint8_t* data, size_t n) {
     record::on_feed(data, n);
