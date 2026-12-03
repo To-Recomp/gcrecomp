@@ -1,0 +1,49 @@
+# Tales of Symphonia (GQSE, USA; the menu text is English): a late-game battle, for tools/benchmark.py. Inputs only, no game data.
+#
+# Needs a memory card image with a save made on a save point where random encounters follow within a minute of walking (give
+# it with tools/benchmark.py --card-in or tools/run-scripted.sh --card-in; the harness works on a copy). The script was written
+# for the save "Start at the Tower of Salvation" of the MaxDrive series (Lv 99 party, 397 h of play time), the 17th entry of
+# the load list: SAVE-SLOT below is the number of `press D` that move the cursor from the first entry to it (16 here).
+# Another save: change the number of `press D` lines; check the `slot` screenshot (the list shows the party of the save).
+#
+# Flow: boot, skip the intro movie, title 'Load Game' -> slot A -> the save -> 'Yes', the party stands on the save point;
+# walk in a square until the game loads a battle (BTL/BTLlloyd.cab is opened by the battle's load) and fight with A until the
+# victory music s/bgm_b010.song is opened, then stay on the results screen for 600 frames. About 150 s of wall time in all
+# (`--seconds 170`). Segments (the results screen draws ten thousand objects a frame too):
+#   tools/benchmark.py ... --script tools/input-scripts/tos-battle-late.txt --card-in CARD.raw --seconds 170 \
+#       --segment load='cmd:shot slot' --segment tower='cmd:shot loaded' --segment battle=BTL/BTLlloyd.cab \
+#       --segment results=s/bgm_b010.song
+wait-file mov/op.h4m timeout=120
+press S                                           # START skips the opening movie
+wait-file title.tpl timeout=30
+wait 500
+press D; wait 30                                  # New Game / Load Game / Continue: the second entry
+press A; wait 150                                 # 'Load Game'
+press A; wait 100                                 # slot A: the list of saves
+press D; wait 12                                  # SAVE-SLOT: one `press D` per entry to skip (16 lines: the 17th save)
+press D; wait 12
+press D; wait 12
+press D; wait 12
+press D; wait 12
+press D; wait 12
+press D; wait 12
+press D; wait 12
+press D; wait 12
+press D; wait 12
+press D; wait 12
+press D; wait 12
+press D; wait 12
+press D; wait 12
+press D; wait 12
+press D; wait 12
+shot slot
+press A; wait 100                                 # 'Load the game data from the memory card?'
+press A                                           # Yes
+wait 600                                          # the scene loads; the party stands on the save point
+shot loaded
+stick-until-file BTL/BTLlloyd.cab up left down right every=150 timeout=200
+wait 200
+shot battle
+press-until-file s/bgm_b010.song A every=20 hold=6 timeout=150
+wait 600
+shot results
