@@ -287,6 +287,14 @@ private:
     std::vector<float> vertices_;
     int dl_depth_ = 0;
 
+    // The XF lighting registers decoded for the vertices of a draw (lighting.h): rebuilt after a write to the lights or to
+    // the ambient, material and channel control registers, not per vertex or per draw.
+    LightingSetup light_;
+    bool light_valid_ = false;
+    void xf_written(uint32_t addr, uint32_t count) {
+        if ((addr < kXfLights + 128 && addr + count > kXfLights) || (addr < kXfColorCtrl0 + 4 && addr + count > kXfAmbient0)) light_valid_ = false;
+    }
+
     // The layout of the last draw, reused while the registers it is made from are unchanged (a draw command follows
     // thousands of others with the same vertex format).
     Layout layout_cache_;
@@ -335,6 +343,7 @@ private:
                 for (uint32_t i = 0; i < count; ++i) {
                     if (addr + i < 0x1100) g_state.xf[addr + i] = be32(p + 5 + 4 * i);
                 }
+                xf_written(addr, count);
                 g_stats.xf_writes += count;
                 if (addr < 0x1020 && addr + count > 0x101A) ++g_state.gen;  // viewport
                 if ((addr == 0x101A || addr == 0x1020) && trace_xf_ < 10 && gp_trace_enabled()) {
@@ -443,6 +452,7 @@ private:
         for (uint32_t i = 0; i < len; ++i) {
             if (addr + i < 0x1100) g_state.xf[addr + i] = be32(src + 4 * i);
         }
+        xf_written(addr, len);
         g_stats.xf_writes += len;
         if (addr < 0x1020 && addr + len > 0x101A) ++g_state.gen;
     }
@@ -766,6 +776,10 @@ private:
             base_tex_mtx[i] = i < 4 ? (s.matidx_a >> (6 * (i + 1))) & 0x3F : (s.matidx_b >> (6 * (i - 4))) & 0x3F;
         // The normal only matters when one of the four channel controls (XF 0x100E..0x1011) has lighting enabled.
         const bool lit = ((s.xf[0x100E] | s.xf[0x100F] | s.xf[0x1010] | s.xf[0x1011]) & 2) != 0;
+        if (lit && !light_valid_) {
+            prepare_lighting(s.xf, light_);
+            light_valid_ = true;
+        }
         // Indexed attribute arrays: the host address of each array once per draw (guest RAM is contiguous), not a
         // translation per vertex and attribute.
         const uint8_t* array_ptr[16] = {};
@@ -870,7 +884,7 @@ private:
             float view_nrm[3] = {0, 0, 0};
             if (lit || trace) transform_normal(s.xf, pos_mtx, nrm, view_nrm);
             if (lit) {
-                light_vertex(s.xf, color, view, view_nrm, shaded);
+                light_vertex(light_, color, view, view_nrm, shaded);
             } else {
                 // No channel lights: each component is its material source (what light_vertex returns for such a control).
                 for (int c = 0; c < 2; ++c) {
