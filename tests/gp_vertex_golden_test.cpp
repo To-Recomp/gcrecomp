@@ -1,0 +1,255 @@
+// SPDX-License-Identifier: MIT
+//
+// Pins the vertex output of the GP parser (decode, transform, lighting, texgen) bit for bit (NaNs count as one value): random vertex formats (every
+// attribute mode and component format, matrix indices in the vertices, indexed arrays), random XF state (matrices, lights,
+// channel controls, texgens, projection) and draws of every primitive go through gp::feed(), and a checksum over the bits of
+// every vertex the renderer is handed is compared with the one recorded from the implementation before the decode loop was
+// specialised. XF state is also changed between draws (XF loads of lights and controls, indexed loads) so a cache of
+// anything derived from it that is not invalidated shows. Built with -ffp-contract=off (CMakeLists.txt): a fused
+// multiply-add would change the bits.
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+#include "gcrecomp/runtime.h"
+#include "gp_internal.h"
+
+using namespace gcrecomp;
+using namespace gcrecomp::gp;
+
+static uint64_t g_hash = 1469598103934665603ull;
+static uint64_t g_draws = 0, g_vertices = 0;
+static void mix(const void* p, size_t n) {
+    const uint8_t* b = static_cast<const uint8_t*>(p);
+    for (size_t i = 0; i < n; ++i) g_hash = (g_hash ^ b[i]) * 1099511628211ull;
+}
+
+namespace gcrecomp::gp::renderer {
+bool init(int, int, const char*, int) { return true; }
+void shutdown() {}
+void flush_copies() {}
+void draw(const DrawCall& call, const State&) {
+    ++g_draws;
+    g_vertices += call.vertex_count;
+    const uint32_t head[2] = {uint32_t(call.primitive), call.vertex_count};
+    mix(head, sizeof head);
+    // The bits of every float, except that any NaN counts as one: which payload a NaN keeps depends on the operand order the
+    // compiler picked for a commutative add or multiply, and a NaN vertex is garbage whatever its payload.
+    for (size_t i = 0, n = size_t(call.vertex_count) * kVertexFloats; i < n; ++i) {
+        uint32_t w;
+        std::memcpy(&w, call.vertices + i, 4);
+        if (call.vertices[i] != call.vertices[i]) w = 0x7FC00000u;
+        mix(&w, 4);
+    }
+}
+void copy_efb(const CopyRequest&, const State&) {}
+bool pump_events() { return true; }
+}  // namespace gcrecomp::gp::renderer
+
+using Bytes = std::vector<uint8_t>;
+
+static void put32(Bytes& b, uint32_t v) {
+    for (int s = 24; s >= 0; s -= 8) b.push_back(uint8_t(v >> s));
+}
+static void put16(Bytes& b, uint32_t v) {
+    b.push_back(uint8_t(v >> 8));
+    b.push_back(uint8_t(v));
+}
+
+static uint32_t g_rng = 20260601;
+static uint32_t next() {
+    g_rng = g_rng * 1664525u + 1013904223u;
+    return g_rng >> 8;
+}
+static uint32_t rnd(uint32_t n) { return next() % n; }
+static float fl(float lo, float hi) { return lo + (hi - lo) * float(next() & 0xFFFF) / 65535.0f; }
+static uint32_t fbits(float f) {
+    uint32_t v;
+    std::memcpy(&v, &f, 4);
+    return v;
+}
+
+static void cp(Bytes& b, uint8_t reg, uint32_t value) {
+    b.push_back(0x08);
+    b.push_back(reg);
+    put32(b, value);
+}
+static void bp(Bytes& b, uint8_t reg, uint32_t data) {
+    b.push_back(0x61);
+    put32(b, (uint32_t(reg) << 24) | (data & 0xFFFFFF));
+}
+static void xf(Bytes& b, uint32_t addr, const std::vector<uint32_t>& words) {
+    b.push_back(0x10);
+    put32(b, ((uint32_t(words.size()) - 1) << 16) | addr);
+    for (uint32_t w : words) put32(b, w);
+}
+static std::vector<uint32_t> floats(size_t n, float lo, float hi) {
+    std::vector<uint32_t> w(n);
+    for (auto& x : w) x = fbits(fl(lo, hi));
+    return w;
+}
+
+constexpr uint32_t kArrayPhys = 0x00200000;
+
+static uint32_t channel_ctrl(bool alpha, uint32_t shared) {
+    // Mostly sensible controls: lighting on or off, vertex or register sources, a few lights, the common diffuse and attenuation functions.
+    uint32_t c = shared;
+    if (rnd(6) == 0) c = next() & 0x7FFF;
+    (void)alpha;
+    return c;
+}
+
+static void random_lighting(Bytes& s) {
+    for (int l = 0; l < 8; ++l) {
+        std::vector<uint32_t> w(16);
+        w[3] = next() << 8 | (next() & 255);
+        for (int k = 4; k <= 9; ++k) w[k] = fbits(fl(-2, 2));
+        for (int k = 10; k <= 12; ++k) w[k] = fbits(fl(-30, 30));
+        for (int k = 13; k <= 15; ++k) w[k] = fbits(fl(-1, 1));
+        if (rnd(5) == 0) w[10] = w[11] = w[12] = 0;  // a light at the origin: distance 0 for some vertices
+        xf(s, 0x600 + l * 16, w);
+    }
+    const uint32_t shared = (next() & 0x7FFF) | (rnd(4) ? 2u : 0u);
+    std::vector<uint32_t> ctrl = {channel_ctrl(false, shared), channel_ctrl(false, shared), channel_ctrl(true, shared), channel_ctrl(true, shared)};
+    if (rnd(3) == 0) ctrl = {shared, shared, shared, shared};
+    xf(s, 0x100E, ctrl);
+    xf(s, 0x100A, {next() << 8 | (next() & 255), next() << 8 | (next() & 255), next() << 8 | (next() & 255), next() << 8 | (next() & 255)});
+}
+
+static void random_scene(Bytes& s, uint32_t& pos_stride) {
+    xf(s, 0x000, floats(0x100, -3, 3));
+    xf(s, 0x400, floats(0x60, -1, 1));
+    random_lighting(s);
+    const bool ortho = rnd(3) == 0;
+    xf(s, 0x101A, {fbits(fl(100, 700)), fbits(fl(100, 500)), fbits(fl(1e6f, 16777215.f)), fbits(fl(300, 400)), fbits(fl(200, 300)), fbits(fl(0, 1e6f))});
+    xf(s, 0x1020, {fbits(fl(0.5f, 2)), fbits(fl(-1, 1)), fbits(fl(0.5f, 2)), fbits(fl(-1, 1)), fbits(fl(-1, 0)), fbits(fl(-1, 1)), ortho ? 1u : 0u});
+    const uint32_t ntex = rnd(9);
+    std::vector<uint32_t> tg(8);
+    for (auto& t : tg) t = (rnd(14) << 7) | (rnd(2) << 1) | (next() & 0x7C) | ((next() & 0x7) << 15);
+    xf(s, 0x1040, tg);
+    bp(s, 0x00, ntex | (rnd(2) << 4));
+    cp(s, 0x30, next() & 0x3FFFFFFF);
+    cp(s, 0x40, next() & 0xFFFFFF);
+    pos_stride = 1 + rnd(16);
+    for (int a = 0; a < 16; ++a) {
+        cp(s, uint8_t(0xA0 + a), kArrayPhys + (a * 0x10000) + rnd(64) * 4);
+        cp(s, uint8_t(0xB0 + a), (a == 0 ? pos_stride : 1 + rnd(24)));
+    }
+}
+
+static void random_format(Bytes& s, uint32_t fmt) {
+    uint32_t lo = rnd(2) | ((rnd(256) & rnd(256)) << 1);  // matrix index flags: sparse
+    uint32_t hi = 0;
+    lo &= 0x1FF;
+    lo |= rnd(4) << 9;  // position: none, direct, index8, index16
+    lo |= rnd(4) << 11;
+    lo |= rnd(4) << 13;
+    lo |= rnd(4) << 15;
+    for (int i = 0; i < 8; ++i) hi |= rnd(4) << (2 * i);
+    if (rnd(2)) lo = (lo & ~(3u << 9)) | (1u << 9);  // mostly direct positions
+    if (rnd(3) == 0) hi &= 0x0F0F;
+    uint32_t a = rnd(2) | (rnd(5) << 1) | (rnd(32) << 4) | (rnd(2) << 9) | (rnd(5) << 10) | (rnd(2) << 13) | (rnd(6) << 14) | (rnd(2) << 17) | (rnd(6) << 18) |
+                 (rnd(2) << 21) | (rnd(5) << 22) | (rnd(32) << 25);
+    uint32_t b = rnd(2) | (rnd(5) << 1) | (rnd(32) << 4) | (rnd(2) << 9) | (rnd(5) << 10) | (rnd(32) << 13) | (rnd(2) << 18) | (rnd(5) << 19) |
+                 (rnd(32) << 22) | (rnd(2) << 27) | (rnd(5) << 28) | (rnd(2) << 31);
+    uint32_t c = rnd(16) | (rnd(2) << 4) | (rnd(5) << 5) | (rnd(32) << 8) | (rnd(2) << 13) | (rnd(5) << 14) | (rnd(32) << 17) | (rnd(2) << 22) | (rnd(5) << 23) |
+                 (rnd(32) << 26);
+    cp(s, 0x50, lo);
+    cp(s, 0x60, hi);
+    cp(s, uint8_t(0x70 + fmt), a);
+    cp(s, uint8_t(0x80 + fmt), b);
+    cp(s, uint8_t(0x90 + fmt), c);
+}
+
+// Bytes a draw command carries for the layout (VCD/VAT of the State), computed from the register values like the hardware does.
+static uint32_t vertex_size(uint32_t fmt) {
+    const State& st = g_state;
+    auto comp = [](uint32_t f) { return f <= 1 ? 1u : f <= 3 ? 2u : 4u; };
+    auto col = [](uint32_t f) { return f == 0 ? 2u : f == 1 ? 3u : f == 2 ? 4u : f == 3 ? 2u : f == 4 ? 3u : 4u; };
+    auto attr = [](uint32_t mode, uint32_t direct) { return mode == 1 ? direct : mode == 2 ? 1u : mode == 3 ? 2u : 0u; };
+    const uint32_t lo = st.vcd_lo, hi = st.vcd_hi, a = st.vat[0][fmt], b = st.vat[1][fmt], c = st.vat[2][fmt];
+    uint32_t size = (lo & 1) ? 1 : 0;
+    for (int i = 0; i < 8; ++i) size += (lo >> (1 + i)) & 1;
+    size += attr((lo >> 9) & 3, ((a & 1) ? 3 : 2) * comp((a >> 1) & 7));
+    size += attr((lo >> 11) & 3, (((a >> 9) & 1) ? 9 : 3) * comp((a >> 10) & 7));
+    size += attr((lo >> 13) & 3, col((a >> 14) & 7));
+    size += attr((lo >> 15) & 3, col((a >> 18) & 7));
+    const uint32_t cnt[8] = {(a >> 21) & 1, b & 1, (b >> 9) & 1, (b >> 18) & 1, (b >> 27) & 1, (c >> 4) & 1, (c >> 13) & 1, (c >> 22) & 1};
+    const uint32_t tf[8] = {(a >> 22) & 7, (b >> 1) & 7, (b >> 10) & 7, (b >> 19) & 7, (b >> 28) & 7, (c >> 5) & 7, (c >> 14) & 7, (c >> 23) & 7};
+    for (int i = 0; i < 8; ++i) size += attr((hi >> (2 * i)) & 3, (cnt[i] + 1) * comp(tf[i]));
+    return size;
+}
+
+int main() {
+    if (!g_mem.init()) {
+        std::fprintf(stderr, "no guest memory\n");
+        return 1;
+    }
+    uint8_t* arr = g_mem.translate(0x80000000u | kArrayPhys);
+    for (uint32_t i = 0; i < 17u * 0x10000; ++i) arr[i] = uint8_t(next());
+    // Arrays of floats where a float is read (positions, normals, texcoords): keep some structure by writing floats at the starts.
+    for (uint32_t i = 0; i < 0x10000 / 4; ++i) {
+        uint32_t w = fbits(fl(-8, 8));
+        for (int a = 0; a < 16; ++a)
+            for (int k = 0; k < 4; ++k) arr[a * 0x10000 + i * 4 + k] = uint8_t(w >> (24 - 8 * k));
+    }
+    reset();
+    g_graphics = true;
+    std::memset(g_mem.hw_regs, 0, sizeof(g_mem.hw_regs));
+    for (int scene = 0; scene < 600; ++scene) {
+        Bytes s;
+        uint32_t pos_stride;
+        random_scene(s, pos_stride);
+        feed(s.data(), s.size());
+        for (int round = 0; round < 6; ++round) {
+            s.clear();
+            const uint32_t fmt = rnd(8);
+            random_format(s, fmt);
+            if (round == 3) {
+                // The lights and channel controls change under the same vertex format.
+                random_lighting(s);
+            } else if (round == 4) {
+                // One light, loaded alone, and the ambient colour of one channel.
+                xf(s, 0x600 + rnd(8) * 16 + 3, {next() << 8 | (next() & 255)});
+                xf(s, 0x100A + rnd(2), {next() << 8 | (next() & 255)});
+            } else if (round == 5) {
+                // Lights through an indexed XF load (array D, opcode 0x38): 16 words, one light.
+                const uint32_t light = rnd(8);
+                s.push_back(0x38);
+                put32(s, (rnd(4) << 16) | (15u << 12) | (0x600 + light * 16));
+            }
+            feed(s.data(), s.size());
+            for (int d = 0; d < 4; ++d) {
+                s.clear();
+                const uint32_t prims[7] = {kQuads, kTriangles, kTriangleStrip, kTriangleFan, kLines, kLineStrip, kPoints};
+                const Primitive prim = Primitive(prims[rnd(7)]);
+                const uint32_t count = 1 + rnd(9);
+                const uint32_t vsize = vertex_size(fmt);
+                s.push_back(uint8_t(0x80 | (uint32_t(prim) << 3) | fmt));
+                put16(s, count);
+                for (uint32_t i = 0; i < count * vsize; ++i) s.push_back(uint8_t(next()));
+                feed(s.data(), s.size());
+                if (d == 1 && (round & 1)) {
+                    // The channel control of the lit draws changes between two draws of one format.
+                    s.clear();
+                    xf(s, 0x100E + rnd(4), {next() & 0x7FFF});
+                    feed(s.data(), s.size());
+                }
+            }
+        }
+    }
+    const uint64_t expected = 0xc26f650c56f1235aull;
+    std::printf("draws %llu vertices %llu unknown %llu hash %016llx\n", (unsigned long long)g_draws, (unsigned long long)g_vertices,
+                (unsigned long long)g_stats.unknown_commands, (unsigned long long)g_hash);
+    if (g_stats.unknown_commands != 0) {
+        std::fprintf(stderr, "FAIL: unknown commands\n");
+        return 1;
+    }
+    if (g_hash != expected) {
+        std::fprintf(stderr, "FAIL: checksum %016llx, expected %016llx\n", (unsigned long long)g_hash, (unsigned long long)expected);
+        return 1;
+    }
+    std::printf("gp_vertex_golden_test: ok\n");
+    return 0;
+}
