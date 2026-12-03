@@ -146,6 +146,13 @@ static void alu_tests() {
 }
 
 static void psq_tests() {
+    // The scale of a GQR field is 2^e with e the field as a 6-bit two's complement number: exact, whatever the field.
+    for (uint32_t field = 0; field < 64; ++field) {
+        const int e = field < 32 ? int(field) : int(field) - 64;
+        CHECK(psq_scale(field) == std::ldexp(1.0f, e));
+    }
+    CHECK(psq_scale(0) == 1.0f && psq_scale(1) == 2.0f && psq_scale(63) == 0.5f && psq_scale(32) == std::ldexp(1.0f, -32));
+
     PPCContext c = {};
     Memory* mem = &g_mem;
     const uint32_t base = 0x80700000;

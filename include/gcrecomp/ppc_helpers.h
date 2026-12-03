@@ -102,7 +102,15 @@ enum PSQ_Type : uint32_t {
 };
 
 // The scale fields of a GQR are 6-bit two's complement exponents: a load divides by 2^scale, a store multiplies.
-inline float psq_scale(uint32_t field) { return std::ldexp(1.0f, static_cast<int>(field ^ 0x20u) - 0x20); }
+// 2^e for e in -32..31 is a float with a zero mantissa and the biased exponent 127 + e: built from its bits, since
+// every quantized load and store of the game's vertex and matrix code asks for one and std::ldexp is a library call
+// (a software one on the baseline x86-64 target the prebuilt game uses).
+inline float psq_scale(uint32_t field) {
+    const uint32_t bits = static_cast<uint32_t>(127 + (static_cast<int>((field & 0x3Fu) ^ 0x20u) - 0x20)) << 23;
+    float f;
+    memcpy(&f, &bits, sizeof f);
+    return f;
+}
 
 inline float psq_dequant(uint32_t raw, uint32_t type, float inv_scale_exp) {
     switch (type) {
