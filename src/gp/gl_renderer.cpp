@@ -27,6 +27,7 @@
 #include "gl_loader.h"
 #include "gp_decode.h"
 #include "gp_internal.h"
+#include "texture_variants.h"
 #include "input.h"
 #include "diag.h"
 #include "gcrecomp/audio/audio_sink.h"
@@ -448,17 +449,25 @@ struct SamplerParams {
     }
 };
 
-struct CachedTexture {
+// One decoded picture of a guest texture: the RGBA8 GL texture made from the guest bytes `data` and the palette `tlut`
+// (0 for a texture without one). A palette texture keeps one picture per palette in use (texture_variants.h).
+struct TexturePicture {
+    uint64_t data = 0, tlut = 0, used = 0;
+    bool filled = false;
     GLuint id = 0;
-    uint64_t hash = 0;       // what the GL texture was decoded from: data_hash combined with the palette's
+    SamplerParams params;  // applied to the GL texture object, so it belongs to the picture
+    bool params_valid = false;
+};
+
+struct CachedTexture {
     uint64_t data_hash = 0;  // hash of the guest bytes, as of the last time they were read
     uint32_t clock = 0;      // Memory write clock at that time: no store to the texture's pages since means data_hash holds
     uint64_t hash_frame = 0;
     uint32_t tlut_gen = ~0u, settlut = 0;  // the palette (State::tlut_gen, the TLUT offset register) tlut_hash is of
     uint64_t tlut_hash = 0;
+    bool decoded = false;
     uint64_t decoded_data = 0, decoded_tlut = 0;  // data_hash / tlut_hash of the last decode (GP_TRACE_TEX says which one changed)
-    SamplerParams params;
-    bool params_valid = false;
+    VariantSet<TexturePicture> pictures;
 };
 std::unordered_map<uint64_t, CachedTexture> g_textures;
 
@@ -735,7 +744,7 @@ GLuint texture_for_map(const State& s, int map) {
         return v && !std::strcmp(v, "always");
     }();
     constexpr uint64_t kRevalidateFrames = 120;
-    if (always || t.id == 0 || t.clock == 0 || g_frames - t.hash_frame >= kRevalidateFrames ||
+    if (always || t.pictures.size() == 0 || t.clock == 0 || g_frames - t.hash_frame >= kRevalidateFrames ||
         g_mem.written_since(addr, uint32_t(bytes), t.clock)) {
         t.data_hash = hash_bytes(src, bytes);
         ++g_render_stats.tex_validations;
@@ -743,7 +752,6 @@ GLuint texture_for_map(const State& s, int map) {
         t.hash_frame = g_frames;
     }
     t.clock = g_mem.advance_clock();
-    uint64_t hash = t.data_hash;
     if (indexed) {
         // Hash the part of the TLUT the format can reach: 16, 256 or 16384 entries of 2 bytes.
         if (t.tlut_gen != s.tlut_gen || t.settlut != settlut) {
@@ -754,9 +762,12 @@ GLuint texture_for_map(const State& s, int map) {
             t.tlut_gen = s.tlut_gen;
             t.settlut = settlut;
         }
-        hash ^= t.tlut_hash;
     }
-    if (t.id == 0 || t.hash != hash) {
+    // The game samples one palette texture with several palettes in a frame: each (bytes, palette) pair is decoded once.
+    const uint64_t tlut = indexed ? t.tlut_hash : 0;
+    TexturePicture* pic = t.pictures.find(t.data_hash, tlut);
+    if (!pic) {
+        pic = &t.pictures.claim(t.data_hash);
         auto decode_level = [&](uint32_t level) {
             const uint32_t lw = mip_dim(w, level), lh = mip_dim(h, level);
             const uint8_t* lsrc = src + mip_level_offset(w, h, fmt, level);
@@ -766,10 +777,11 @@ GLuint texture_for_map(const State& s, int map) {
         static const bool trace_tex = std::getenv("GP_TRACE_TEX") != nullptr;
         if (trace_tex)
             std::fprintf(stderr, "[TEX] frame %llu decode map=%d addr=%06X fmt=%X %ux%u levels=%u %s data=%08X palette=%08X\n", (unsigned long long)g_frames, map, addr, fmt, w, h,
-                         levels, t.id == 0 ? "new" : t.decoded_data != t.data_hash ? "data changed" : "palette changed", unsigned(t.data_hash), unsigned(t.tlut_hash));
-        flush_batch(kWhyTexture);  // queued draws sample the old contents
+                         levels, !t.decoded ? "new" : t.decoded_data != t.data_hash ? "data changed" : "palette changed", unsigned(t.data_hash), unsigned(tlut));
+        flush_batch(kWhyTexture);  // queued draws may sample the picture this replaces
+        t.decoded = true;
         t.decoded_data = t.data_hash;
-        t.decoded_tlut = t.tlut_hash;
+        t.decoded_tlut = tlut;
         const std::vector<uint8_t> rgba = decode_level(0);
         ++g_render_stats.tex_decodes;
         g_render_stats.tex_decoded_texels += size_t(w) * h;
@@ -799,8 +811,8 @@ GLuint texture_for_map(const State& s, int map) {
                 }
             }
         }
-        if (t.id == 0) glGenTextures(1, &t.id);
-        edit_unit_texture(map, t.id);
+        if (pic->id == 0) glGenTextures(1, &pic->id);
+        edit_unit_texture(map, pic->id);
         glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
         for (uint32_t level = 1; level < levels; ++level) {
@@ -812,12 +824,14 @@ GLuint texture_for_map(const State& s, int map) {
         if (levels > 1) ++g_use.mip_textures;
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, GLint(levels - 1));
-        t.hash = hash;
-        t.params_valid = false;
+        pic->data = t.data_hash;
+        pic->tlut = tlut;
+        pic->filled = true;
+        pic->params_valid = false;
     }
-    bind_unit_texture(map, t.id);
-    apply_sampler(map, t.id, t.params, t.params_valid, wanted_sampler(mode0, mode1, levels));
-    return t.id;
+    bind_unit_texture(map, pic->id);
+    apply_sampler(map, pic->id, pic->params, pic->params_valid, wanted_sampler(mode0, mode1, levels));
+    return pic->id;
 }
 
 GLenum blend_factor(uint32_t f, bool is_src) {
