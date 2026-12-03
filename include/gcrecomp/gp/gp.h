@@ -93,6 +93,8 @@ struct RenderStats {
     uint64_t flush_why[7] = {};        // batches drawn because: the register state changed, a texture binding/contents/sampler changed, the
                                        // program changed, the batch was full, pixels overlapped (replay fallback), a direct draw came, other (EFB copy)
     uint64_t ez_late = 0, ez_no_depth_test = 0, ez_no_depth_write = 0, ez_alpha_never_rejects = 0;  // draws that need no early-Z depth write, by the first reason
+    uint64_t draws_blended = 0;        // draws with alpha blending on (effects, fades, translucent layers: fill-rate cost on the GPU)
+    uint64_t draw_tev_stages = 0;      // TEV stages of all draws (the fragment shader's length, summed)
     uint64_t draws_same_state = 0;     // draws whose GL register state equals the previous draw's (candidates for merging)
     uint64_t efb_flushes = 0;          // GPU copies whose bytes were written to guest memory
     // Wall nanoseconds spent in the renderer, measured only while GCRECOMP_BENCH is set (docs/BENCHMARK.md).

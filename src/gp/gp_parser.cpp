@@ -948,6 +948,8 @@ private:
                 static const char* const kPrimitive[8] = {"draws: quads", "draws: 1?", "draws: triangles", "draws: triangle strips", "draws: triangle fans", "draws: lines",
                                                           "draws: line strips", "draws: points"};
                 b.count(kPrimitive[unsigned(prim) & 7]);
+                if (s.bp[0x41] & 1) b.count("draws: alpha blended");
+                if (((s.bp[0] >> 10) & 0xF) + 1 >= 4) b.count("draws: 4 or more TEV stages");
                 diag::note_draw_features(b, s.bp, s.xf);
                 // Every draw is followed by the state it ran with, written in full when it differs from the previous draw's.
                 std::string state = state_text();
