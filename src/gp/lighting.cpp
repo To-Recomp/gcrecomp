@@ -64,18 +64,14 @@ float dot(const float a[3], const float b[3]) { return a[0] * b[0] + a[1] * b[1]
 enum AttnFunc : uint32_t { kAttnNone = 0, kAttnSpec = 1, kAttnNoneAlt = 2, kAttnSpot = 3 };
 enum DiffuseFunc : uint32_t { kDiffNone = 0, kDiffSign = 1, kDiffClamp = 2 };
 
-// Scalar light intensity (attenuation * diffuse) of one light at the vertex.
-float light_factor(const uint32_t* xf, uint32_t light, uint32_t ctrl, const float pos[3], const float normal[3]) {
-    const uint32_t base = kXfLights + light * 16;
-    const float a[3] = {xf_f(xf, base + 4), xf_f(xf, base + 5), xf_f(xf, base + 6)};
-    const float k[3] = {xf_f(xf, base + 7), xf_f(xf, base + 8), xf_f(xf, base + 9)};
-    const float lpos[3] = {xf_f(xf, base + 10), xf_f(xf, base + 11), xf_f(xf, base + 12)};
-    const float ldirv[3] = {xf_f(xf, base + 13), xf_f(xf, base + 14), xf_f(xf, base + 15)};
+// Scalar light intensity (attenuation * diffuse) of one light at the vertex. Everything that does not depend on the vertex
+// (the registers' floats, the normalised distance terms of a specular light) is in the factor, made once by prepare_lighting().
+float light_factor(const LightingSetup::Factor& f, const float pos[3], const float normal[3]) {
+    const float* a = f.a;
+    const float* k = f.k;
+    const uint32_t diffuse = f.diffuse;
 
-    const uint32_t diffuse = (ctrl >> 7) & 3;
-    const uint32_t attn_func = (ctrl >> 9) & 3;
-
-    float to_light[3] = {lpos[0] - pos[0], lpos[1] - pos[1], lpos[2] - pos[2]};
+    float to_light[3] = {f.pos[0] - pos[0], f.pos[1] - pos[1], f.pos[2] - pos[2]};
     const float dist2 = dot(to_light, to_light);
     const float dist = std::sqrt(dist2);
     if (dist > 0.0f) {
@@ -83,26 +79,19 @@ float light_factor(const uint32_t* xf, uint32_t light, uint32_t ctrl, const floa
     }
 
     float attn = 1.0f;
-    switch (attn_func) {
+    switch (f.attn) {
         case kAttnSpec: {
             // Specular: the "direction" is the half-angle axis; attenuation is a rational
             // function of N . H, and only facing lights contribute.
             const float n_l = dot(to_light, normal);
-            const float x = n_l >= 0.0f ? std::max(0.0f, dot(ldirv, normal)) : 0.0f;
-            float kk[3] = {k[0], k[1], k[2]};
-            if (diffuse != kDiffNone) {
-                const float len = std::sqrt(dot(kk, kk));
-                if (len > 0.0f) {
-                    for (float& c : kk) c /= len;
-                }
-            }
+            const float x = n_l >= 0.0f ? std::max(0.0f, dot(f.dir, normal)) : 0.0f;
             const float num = a[0] + a[1] * x + a[2] * x * x;
-            const float den = kk[0] + kk[1] * x + kk[2] * x * x;
+            const float den = k[0] + k[1] * x + k[2] * x * x;
             attn = den != 0.0f ? num / den : 0.0f;
             break;
         }
         case kAttnSpot: {
-            const float cos_angle = std::max(0.0f, dot(to_light, ldirv));
+            const float cos_angle = std::max(0.0f, dot(to_light, f.dir));
             const float cos_att = a[0] + a[1] * cos_angle + a[2] * cos_angle * cos_angle;
             const float dist_att = k[0] + k[1] * dist + k[2] * dist2;
             attn = dist_att != 0.0f ? std::max(0.0f, cos_att) / dist_att : 0.0f;
@@ -123,57 +112,92 @@ float light_factor(const uint32_t* xf, uint32_t light, uint32_t ctrl, const floa
     return attn * (diffuse == kDiffClamp ? std::max(0.0f, n_dot_l) : n_dot_l);
 }
 
-// The light intensities computed for one vertex, shared by the four channel controls (color and alpha of both
-// channels): a light's factor depends only on the diffuse function and attenuation bits of the control (7-10) and on
-// the vertex, and games set the same bits on all of them.
-struct FactorCache {
-    uint8_t key[8];   // (ctrl >> 7) & 0xF of the control the factor was computed for
-    bool valid[8] = {};
-    float factor[8];
-};
-
-// Lights one channel's RGB (3 floats out, color control) or alpha (1 float out, alpha control).
-void light_component(const uint32_t* xf, uint32_t channel, bool alpha, const float vertex_color[4], const float pos[3],
-                     const float normal[3], FactorCache& cache, float* out_rgb_or_alpha) {
-    const uint32_t ctrl = xf[(alpha ? kXfAlphaCtrl0 : kXfColorCtrl0) + channel];
-    float material[4], ambient[4];
-    if (!(ctrl & 1)) unpack_rgba8(xf[kXfMaterial0 + channel], material);
-    const float* mat = (ctrl & 1) ? vertex_color : material;
-    const int first = alpha ? 3 : 0, count = alpha ? 1 : 3;
-    if (!((ctrl >> 1) & 1)) {
-        for (int i = 0; i < count; ++i) out_rgb_or_alpha[i] = mat[first + i];
-        return;
-    }
-    if (!((ctrl >> 6) & 1)) unpack_rgba8(xf[kXfAmbient0 + channel], ambient);
-    const float* amb = ((ctrl >> 6) & 1) ? vertex_color : ambient;
-    float sum[3] = {};
-    for (int i = 0; i < count; ++i) sum[i] = amb[first + i];
-    const uint32_t mask = ((ctrl >> 2) & 0xF) | (((ctrl >> 11) & 0xF) << 4);
-    const uint8_t fkey = uint8_t((ctrl >> 7) & 0xF);
-    for (uint32_t l = 0; l < 8; ++l) {
-        if (!((mask >> l) & 1)) continue;
-        if (!cache.valid[l] || cache.key[l] != fkey) {
-            cache.factor[l] = light_factor(xf, l, ctrl, pos, normal);
-            cache.key[l] = fkey;
-            cache.valid[l] = true;
-        }
-        const float f = cache.factor[l];
-        float color[4];
-        unpack_rgba8(xf[kXfLights + l * 16 + 3], color);
-        for (int i = 0; i < count; ++i) sum[i] += color[first + i] * f;
-    }
-    for (int i = 0; i < count; ++i) out_rgb_or_alpha[i] = clamp01(mat[first + i] * clamp01(sum[i]));
-}
-
 }  // namespace
 
-void light_vertex(const uint32_t* xf, const float vertex_color[2][4], const float view_pos[3], const float normal[3],
-                  float out[2][4]) {
-    FactorCache cache;
-    for (uint32_t c = 0; c < 2; ++c) {
-        light_component(xf, c, false, vertex_color[c], view_pos, normal, cache, out[c]);
-        light_component(xf, c, true, vertex_color[c], view_pos, normal, cache, out[c] + 3);
+void prepare_lighting(const uint32_t* xf, LightingSetup& out) {
+    for (uint32_t l = 0; l < 8; ++l) unpack_rgba8(xf[kXfLights + l * 16 + 3], out.light_color[l]);
+    out.nfactors = 0;
+    // The distinct (light, diffuse + attenuation bits) pairs the controls ask for: a light's intensity depends on nothing else
+    // of the control, and games set the same bits on all four.
+    uint8_t key_light[32], key_bits[32];
+    for (uint32_t i = 0; i < 4; ++i) {
+        const uint32_t channel = i >> 1;
+        const bool alpha = i & 1;
+        LightingSetup::Component& c = out.comp[i];
+        const uint32_t ctrl = xf[(alpha ? kXfAlphaCtrl0 : kXfColorCtrl0) + channel];
+        c.lit = (ctrl >> 1) & 1;
+        c.vertex_material = ctrl & 1;
+        c.vertex_ambient = (ctrl >> 6) & 1;
+        c.first = alpha ? 3 : 0;
+        c.count = alpha ? 1 : 3;
+        c.nlights = 0;
+        unpack_rgba8(xf[kXfMaterial0 + channel], c.material);
+        unpack_rgba8(xf[kXfAmbient0 + channel], c.ambient);
+        if (!c.lit) continue;
+        const uint32_t mask = ((ctrl >> 2) & 0xF) | (((ctrl >> 11) & 0xF) << 4);
+        const uint8_t fkey = uint8_t((ctrl >> 7) & 0xF);
+        for (uint32_t l = 0; l < 8; ++l) {
+            if (!((mask >> l) & 1)) continue;
+            uint32_t f = 0;
+            while (f < out.nfactors && !(key_light[f] == l && key_bits[f] == fkey)) ++f;
+            if (f == out.nfactors) {
+                key_light[f] = uint8_t(l);
+                key_bits[f] = fkey;
+                const uint32_t base = kXfLights + l * 16;
+                LightingSetup::Factor& fa = out.factors[f];
+                fa.diffuse = fkey & 3;
+                fa.attn = (fkey >> 2) & 3;
+                for (int k = 0; k < 3; ++k) {
+                    fa.a[k] = xf_f(xf, base + 4 + k);
+                    fa.k[k] = xf_f(xf, base + 7 + k);
+                    fa.pos[k] = xf_f(xf, base + 10 + k);
+                    fa.dir[k] = xf_f(xf, base + 13 + k);
+                }
+                if (fa.attn == kAttnSpec && fa.diffuse != kDiffNone) {
+                    const float len = std::sqrt(dot(fa.k, fa.k));
+                    if (len > 0.0f) {
+                        for (float& c2 : fa.k) c2 /= len;
+                    }
+                }
+                ++out.nfactors;
+            }
+            c.light[c.nlights] = uint8_t(l);
+            c.factor[c.nlights] = uint8_t(f);
+            ++c.nlights;
+        }
     }
+}
+
+void light_vertex(const LightingSetup& setup, const float vertex_color[2][4], const float view_pos[3], const float normal[3],
+                  float out[2][4]) {
+    float factor[32];
+    for (uint32_t f = 0; f < setup.nfactors; ++f) factor[f] = light_factor(setup.factors[f], view_pos, normal);
+    for (uint32_t i = 0; i < 4; ++i) {
+        const LightingSetup::Component& c = setup.comp[i];
+        const float* vc = vertex_color[i >> 1];
+        float* dst = out[i >> 1] + c.first;
+        const float* mat = c.vertex_material ? vc : c.material;
+        const int first = c.first, count = c.count;
+        if (!c.lit) {
+            for (int j = 0; j < count; ++j) dst[j] = mat[first + j];
+            continue;
+        }
+        const float* amb = c.vertex_ambient ? vc : c.ambient;
+        float sum[3] = {};
+        for (int j = 0; j < count; ++j) sum[j] = amb[first + j];
+        for (uint32_t n = 0; n < c.nlights; ++n) {
+            const float f = factor[c.factor[n]];
+            const float* color = setup.light_color[c.light[n]];
+            for (int j = 0; j < count; ++j) sum[j] += color[first + j] * f;
+        }
+        for (int j = 0; j < count; ++j) dst[j] = clamp01(mat[first + j] * clamp01(sum[j]));
+    }
+}
+
+void light_vertex(const uint32_t* xf, const float vertex_color[2][4], const float view_pos[3], const float normal[3], float out[2][4]) {
+    LightingSetup setup;
+    prepare_lighting(xf, setup);
+    light_vertex(setup, vertex_color, view_pos, normal, out);
 }
 
 void transform_normal(const uint32_t* xf, uint32_t index, const float model_normal[3], float out[3]) {
