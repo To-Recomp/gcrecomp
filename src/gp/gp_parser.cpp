@@ -13,6 +13,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <vector>
 #include <string>
 
@@ -284,7 +285,6 @@ public:
 private:
     std::vector<uint8_t> buf_;
     size_t want_ = 0;  // bytes the command at the head of buf_ needs (set by an incomplete parse_one), 0 = unknown
-    std::vector<float> vertices_;
     int dl_depth_ = 0;
 
     // The XF lighting registers decoded for the vertices of a draw (lighting.h): rebuilt after a write to the lights or to
@@ -681,7 +681,7 @@ private:
         bench::ScopedNs timer(g_render_stats.parse_ns);
 
         const State& s = g_state;
-        vertices_.resize(size_t(count) * kVertexFloats);
+        float* const vertices = renderer::vertex_storage(prim, count);
 
         // Projection (XF 0x1020..0x1026).
         const float p0 = s.xf_float(0x1020), p1 = s.xf_float(0x1021), p2 = s.xf_float(0x1022),
@@ -797,15 +797,49 @@ private:
             const uint32_t info = s.xf[0x1040 + i];
             texgens[i] = {(info >> 7) & 0x1F, bool((info >> 1) & 1), info};
         }
+        // What the layout fixes for every vertex of the draw, worked out once: component sizes, which attributes are present,
+        // the texture coordinate generators, and the values an absent attribute keeps (zero position and normal, the material
+        // colors, zero texture coordinates, texgens past the first num_texgens: (0, 0, 1)).
+        const uint32_t pos_csize = comp_size(l.pos_fmt), nrm_csize = comp_size(l.nrm_fmt);
+        const uint32_t pos_direct = l.pos_cnt * pos_csize, nrm_direct = l.nrm_cnt * nrm_csize;
+        const uint32_t nrm_shift = l.nrm_fmt >= 4 ? 0 : (nrm_csize == 1 ? 6 : 14);
+        uint32_t tex_csize[8], tex_comps[8], tex_direct[8], tex_used[8], ntex = 0;
+        for (uint32_t t = 0; t < 8; ++t) {
+            tex_csize[t] = comp_size(l.tex_fmt[t]);
+            tex_comps[t] = l.tex_cnt[t] + 1;
+            tex_direct[t] = tex_comps[t] * tex_csize[t];
+            if (l.tex[t] != kNone) tex_used[ntex++] = t;
+        }
+        bool any_texmidx = false;
+        for (int i = 0; i < 8; ++i) any_texmidx |= l.texmidx[i];
+        const uint32_t ntexgens = std::min<uint32_t>(num_texgens, 8);
+        float uv_default[8 * 3];
+        for (int i = 0; i < 8; ++i) {
+            uv_default[i * 3] = uv_default[i * 3 + 1] = 0.0f;
+            uv_default[i * 3 + 2] = 1.0f;
+        }
+        float pos[3] = {0, 0, 0}, nrm[3] = {0, 0, 0}, st[8][2] = {};
+        float color[2][4];
+        std::memcpy(color, mat_color, sizeof color);
+        // Without lighting each channel component is its material source: the vertex color or the register.
+        const float* unlit_source[2][4];
+        for (int c = 0; c < 2; ++c) {
+            const uint32_t cc = s.xf[0x100E + c], ac = s.xf[0x1010 + c];
+            for (int i = 0; i < 4; ++i) unlit_source[c][i] = ((i < 3 ? cc : ac) & 1) ? &color[c][i] : &mat_color[c][i];
+        }
+        uint32_t tex_mtx_own[8];
         const uint8_t* p = data;
         for (uint32_t v = 0; v < count; ++v) {
-            float* out = &vertices_[size_t(v) * kVertexFloats];
+            float* out = vertices + size_t(v) * kVertexFloats;
             uint32_t pos_mtx = base_pos_mtx;
-            uint32_t tex_mtx[8];
-            std::memcpy(tex_mtx, base_tex_mtx, sizeof tex_mtx);
+            const uint32_t* tex_mtx = base_tex_mtx;
             if (l.pmidx) pos_mtx = *p++ & 0x3F;
-            for (int i = 0; i < 8; ++i)
-                if (l.texmidx[i]) tex_mtx[i] = *p++ & 0x3F;
+            if (any_texmidx) {
+                std::memcpy(tex_mtx_own, base_tex_mtx, sizeof tex_mtx_own);
+                for (int i = 0; i < 8; ++i)
+                    if (l.texmidx[i]) tex_mtx_own[i] = *p++ & 0x3F;
+                tex_mtx = tex_mtx_own;
+            }
 
             auto fetch = [&](AttrMode mode, uint32_t array, uint32_t direct_size) -> const uint8_t* {
                 if (mode == kDirect) {
@@ -822,40 +856,28 @@ private:
                 return array_ptr[array] + size_t(index) * s.array_stride[array];
             };
 
-            float pos[3] = {0, 0, 0};
             if (l.pos != kNone) {
-                const uint32_t csize = comp_size(l.pos_fmt);
-                const uint8_t* q = fetch(l.pos, 0, l.pos_cnt * csize);
-                for (uint32_t i = 0; i < l.pos_cnt; ++i) pos[i] = read_component(q + i * csize, l.pos_fmt, l.pos_shift);
+                const uint8_t* q = fetch(l.pos, 0, pos_direct);
+                for (uint32_t i = 0; i < l.pos_cnt; ++i) pos[i] = read_component(q + i * pos_csize, l.pos_fmt, l.pos_shift);
             }
             // Normal (the first three components; binormal and tangent of NBT are not used).
-            float nrm[3] = {0, 0, 0};
             if (l.nrm != kNone) {
-                const uint32_t csize = comp_size(l.nrm_fmt);
-                const uint8_t* q = fetch(l.nrm, 1, l.nrm_cnt * csize);
-                const uint32_t shift = l.nrm_fmt >= 4 ? 0 : (csize == 1 ? 6 : 14);
-                for (uint32_t i = 0; i < 3; ++i) nrm[i] = read_component(q + i * csize, l.nrm_fmt, shift);
+                const uint8_t* q = fetch(l.nrm, 1, nrm_direct);
+                for (uint32_t i = 0; i < 3; ++i) nrm[i] = read_component(q + i * nrm_csize, l.nrm_fmt, nrm_shift);
             }
 
             // Vertex colors; the material registers stand in where the vertex has none.
-            float color[2][4];
             for (int c = 0; c < 2; ++c) {
-                std::memcpy(color[c], mat_color[c], sizeof(color[c]));
                 if (l.col[c] != kNone) {
                     const uint8_t* q = fetch(l.col[c], 2 + c, color_size(l.col_fmt[c]));
                     read_color(q, l.col_fmt[c], color[c]);
                 }
             }
 
-            float st[8][2] = {};
-            bool has_tex[8] = {};
-            for (int t = 0; t < 8; ++t) {
-                if (l.tex[t] == kNone) continue;
-                const uint32_t csize = comp_size(l.tex_fmt[t]);
-                const uint32_t comps = l.tex_cnt[t] + 1;
-                const uint8_t* q = fetch(l.tex[t], 4 + t, comps * csize);
-                for (uint32_t i = 0; i < comps; ++i) st[t][i] = read_component(q + i * csize, l.tex_fmt[t], l.tex_shift[t]);
-                has_tex[t] = true;
+            for (uint32_t k = 0; k < ntex; ++k) {
+                const uint32_t t = tex_used[k];
+                const uint8_t* q = fetch(l.tex[t], 4 + t, tex_direct[t]);
+                for (uint32_t i = 0; i < tex_comps[t]; ++i) st[t][i] = read_component(q + i * tex_csize[t], l.tex_fmt[t], l.tex_shift[t]);
             }
 
             // Position: model-view (3x4 at XF row index pos_mtx), then projection.
@@ -879,19 +901,15 @@ private:
             }
             const float zgc = cw != 0.0f ? cz / cw : 0.0f;
             const float depth = (far_z + zgc * z_range) / 16777215.0f;
-            // Channel colors: material and ambient sources, lights (XF color/alpha channels).
-            float shaded[2][4];
+            // Channel colors: material and ambient sources, lights (XF color/alpha channels), written straight into the vertex.
+            float(*const shaded)[4] = reinterpret_cast<float(*)[4]>(out + 4);
             float view_nrm[3] = {0, 0, 0};
             if (lit || trace) transform_normal(s.xf, pos_mtx, nrm, view_nrm);
             if (lit) {
                 light_vertex(light_, color, view, view_nrm, shaded);
             } else {
-                // No channel lights: each component is its material source (what light_vertex returns for such a control).
-                for (int c = 0; c < 2; ++c) {
-                    const uint32_t cc = s.xf[0x100E + c], ac = s.xf[0x1010 + c];
-                    for (int i = 0; i < 3; ++i) shaded[c][i] = (cc & 1) ? color[c][i] : mat_color[c][i];
-                    shaded[c][3] = (ac & 1) ? color[c][3] : mat_color[c][3];
-                }
+                for (int c = 0; c < 2; ++c)
+                    for (int i = 0; i < 4; ++i) shaded[c][i] = *unlit_source[c][i];
             }
             if (trace && trace_n <= 60 && v == 0) {
                 trace_emit(trace_stderr, trace_diag, "[DRAW]   ndc=(%g %g %g) w=%g lit0=(%g %g %g %g) nrm=(%g %g %g) view_nrm=(%g %g %g) ctrl0=%X ctrl1=%X amb0=%08X mat0=%08X L0col=%08X L1col=%08X L0pos=(%g %g %g) L0dir=(%g %g %g) vcol=(%g %g %g %g)\n",
@@ -930,15 +948,11 @@ private:
             out[1] = cy;
             out[2] = (2.0f * depth - 1.0f) * cw;
             out[3] = cw;
-            std::memcpy(out + 4, shaded[0], sizeof(float) * 4);
-            std::memcpy(out + 8, shaded[1], sizeof(float) * 4);
 
             // Texture coordinates: texgen i reads its source row and applies a 2x4 or 3x4 matrix.
-            for (uint32_t i = 0; i < 8; ++i) {
+            std::memcpy(out + 12, uv_default, sizeof uv_default);
+            for (uint32_t i = 0; i < ntexgens; ++i) {
                 float* uv = out + 12 + i * 3;
-                uv[0] = uv[1] = 0.0f;
-                uv[2] = 1.0f;
-                if (i >= num_texgens) continue;
                 const uint32_t info = texgens[i].info;
                 const bool projective = texgens[i].projective;
                 const uint32_t row = texgens[i].row;
@@ -949,14 +963,11 @@ private:
                     src[0] = st[row - 5][0]; src[1] = st[row - 5][1]; src[2] = 1; src[3] = 1;
                 }
                 const uint32_t tm = tex_mtx[i] * 4;
-                float res[3];
-                for (int r = 0; r < 3; ++r) {
-                    res[r] = s.xf_float(tm + r * 4 + 0) * src[0] + s.xf_float(tm + r * 4 + 1) * src[1] +
-                             s.xf_float(tm + r * 4 + 2) * src[2] + s.xf_float(tm + r * 4 + 3) * src[3];
-                }
-                uv[0] = res[0];
-                uv[1] = res[1];
-                uv[2] = projective ? res[2] : 1.0f;
+                uv[0] = s.xf_float(tm + 0) * src[0] + s.xf_float(tm + 1) * src[1] + s.xf_float(tm + 2) * src[2] + s.xf_float(tm + 3) * src[3];
+                uv[1] = s.xf_float(tm + 4) * src[0] + s.xf_float(tm + 5) * src[1] + s.xf_float(tm + 6) * src[2] + s.xf_float(tm + 7) * src[3];
+                // The third row only matters to a projective texgen.
+                if (projective)
+                    uv[2] = s.xf_float(tm + 8) * src[0] + s.xf_float(tm + 9) * src[1] + s.xf_float(tm + 10) * src[2] + s.xf_float(tm + 11) * src[3];
                 if (trace && trace_n <= 40 && v < 3 && i == 0)
                     trace_emit(trace_stderr, trace_diag, "[DRAW]   uv0 v%u=(%g %g %g) texgen0=%05X mtx=%u rows %g %g %g %g / %g %g %g %g\n", v, uv[0], uv[1], uv[2], info,
                                tex_mtx[0], s.xf_float(tm), s.xf_float(tm + 1), s.xf_float(tm + 2), s.xf_float(tm + 3), s.xf_float(tm + 4),
@@ -987,7 +998,7 @@ private:
                 if (unsigned(trace_n) < r.lo || unsigned(trace_n) > r.hi) return;
             }
         }
-        DrawCall call{prim, count, vertices_.data()};
+        DrawCall call{prim, count, vertices};
         if (g_hash_vertices) hash_draw(prim, count, call.vertices);
         renderer::draw(call, g_state);
     }
