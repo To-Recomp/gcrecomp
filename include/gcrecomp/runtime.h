@@ -431,16 +431,34 @@ struct Memory {
     uint32_t guard_lo[8] = {};
     uint32_t guard_hi[8] = {};  // exclusive
     void (*read_guard_hook)(uint32_t off, uint32_t len) = nullptr;
+    // One bit per page of RAM (up to 128 MB; guard_overflow when a range lies beyond) for the pages the ranges touch: a read that
+    // is on none of them, nearly all of them, skips the out-of-line range test.
+    uint64_t guard_pages[512] = {};
+    bool guard_overflow = false;
     void set_read_guard(const uint32_t* lo, const uint32_t* hi, uint32_t count) {
+        std::memset(guard_pages, 0, sizeof guard_pages);
+        guard_overflow = false;
         for (uint32_t i = 0; i < count && i < 8; ++i) {
             guard_lo[i] = lo[i];
             guard_hi[i] = hi[i];
+            if (hi[i] <= lo[i]) continue;
+            const uint32_t last = (hi[i] - 1) >> PAGE_SHIFT;
+            if (last >= 512 * 64) {
+                guard_overflow = true;
+                continue;
+            }
+            for (uint32_t pg = lo[i] >> PAGE_SHIFT; pg <= last; ++pg) guard_pages[pg >> 6] |= uint64_t(1) << (pg & 63);
         }
         guard_count = count < 8 ? count : 8;
     }
     void guard_read_slow(uint32_t off, uint32_t len) const;
     GCRECOMP_FORCE_INLINE void guard_read(uint32_t off, uint32_t len) const {
-        if (GCRECOMP_UNLIKELY(guard_count != 0)) guard_read_slow(off, len);
+        if (GCRECOMP_UNLIKELY(guard_count != 0)) {
+            const uint32_t pg = off >> PAGE_SHIFT, last = (off + len - 1) >> PAGE_SHIFT;
+            if (GCRECOMP_UNLIKELY(guard_overflow || last >= 512 * 64 || ((guard_pages[pg >> 6] >> (pg & 63)) & 1) ||
+                                  (last != pg && ((guard_pages[last >> 6] >> (last & 63)) & 1))))
+                guard_read_slow(off, len);
+        }
     }
 
     // Write watch (GCRECOMP_WATCH=0xADDR:LEN[,0xADDR:LEN...], read by init()): every store that overlaps one of the

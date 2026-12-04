@@ -133,6 +133,29 @@ int main() {
         m.guard_count = 0;
     }
 
+    // A range in the middle of a page: reads of the same page outside it do not call the hook, a read that starts in the page
+    // before and ends in the range does, and so does a range ending exactly at the end of a page.
+    {
+        g_guarded = &m;
+        m.read_guard_hook = &on_guard;
+        const uint32_t lo[2] = {0x5800, 0x9FF0}, hi[2] = {0x5810, 0xA000};
+        m.set_read_guard(lo, hi, 2);
+        g_hits = 0;
+        m.read32(base + 0x5000);
+        m.read32(base + 0x5810);
+        m.read8(base + 0x5FFF);
+        m.read32(base + 0x9FEC);
+        m.read32(base + 0xA000);
+        CHECK(g_hits == 0);
+        m.read32(base + 0x57FE);  // 0x57FE..0x5801: starts before the range, same page
+        CHECK(g_hits == 1);
+        m.set_read_guard(lo, hi, 2);
+        m.read16(base + 0x9FFE);  // the last bytes of the page, in the second range
+        CHECK(g_hits == 2 && g_hit_off == 0x9FFE);
+        m.read_guard_hook = nullptr;
+        m.guard_count = 0;
+    }
+
     // The Memory is still correct.
     m.write32(base + 0x100, 0xCAFEBABE);
     CHECK(m.read32(base + 0x100) == 0xCAFEBABE);
