@@ -61,7 +61,8 @@ namespace gcrecomp::gp::renderer {
 bool init(int, int, const char*, int) { return true; }
 void shutdown() {}
 void flush_copies() {}
-float* vertex_storage(Primitive, uint32_t count, uint32_t stride) {
+void set_lighting(const LightingSetup&) {}
+float* vertex_storage(Primitive, uint32_t count, uint32_t stride, bool) {
     static std::vector<float> storage;
     storage.resize(size_t(count) * stride);
     return storage.data();

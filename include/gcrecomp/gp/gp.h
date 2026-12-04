@@ -62,6 +62,8 @@ struct Stats {
     uint64_t xf_writes = 0;
     uint64_t cp_writes = 0;
     uint64_t unknown_commands = 0;
+    uint64_t gpu_light_draws = 0;           // lit draws whose vertices the GPU lights (GCRECOMP_GPU_LIGHT)
+    uint64_t gpu_light_fallback_draws = 0;  // lit draws that stayed on the CPU path with the flag on (a traced draw, one-vertex path)
 };
 const Stats& stats();
 

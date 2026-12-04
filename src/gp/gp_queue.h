@@ -10,7 +10,7 @@
 
 namespace gcrecomp::gp::queue {
 
-enum RecordType : uint32_t { kPad = 0, kDraw, kSnapshot, kTlut, kCopy, kFlushCopies, kRequest, kToken };
+enum RecordType : uint32_t { kPad = 0, kDraw, kSnapshot, kTlut, kCopy, kFlushCopies, kRequest, kToken, kLight };
 
 struct Header {
     uint32_t type;

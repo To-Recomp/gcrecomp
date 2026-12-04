@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include "lighting.h"
 #include <string>
 
 #include <atomic>
@@ -52,14 +53,18 @@ constexpr int kVertexFloats = 4 + 4 + 4 + 8 * 3;
 // thread, copied and read again; one set is 60 bytes. Off (the full vertex) until the renderer asks for it: g_compact_vertices.
 constexpr int kVertexHeadFloats = 4 + 4 + 4;
 extern bool g_compact_vertices;
+extern bool g_gpu_light;  // GCRECOMP_GPU_LIGHT=1 and the renderer's lighting vertex shader built: lit draws may be lit on the GPU
 
 struct DrawCall {
     Primitive primitive;
     uint32_t vertex_count;
     const float* vertices;  // vertex_count * stride
     bool retain = false;    // the vertices stay valid until the renderer's batch is drawn (the GL thread's queue record): no copy needed
-    uint32_t stride = kVertexFloats;  // floats from one vertex to the next: kVertexHeadFloats + 3 * texcoord sets stored
-    uint32_t ntex() const { return (stride - kVertexHeadFloats) / 3; }
+    uint32_t stride = kVertexFloats;  // floats from one vertex to the next: kVertexHeadFloats (+ 6) + 3 * texcoord sets stored
+    // GCRECOMP_GPU_LIGHT: the vertex is not lit: the colours are the vertex colours as decoded, and after them come the view-space position
+    // and normal (3 + 3 floats); the vertex shader lights it (renderer::set_lighting is the state it uses).
+    bool gpu_light = false;
+    uint32_t ntex() const { return (stride - kVertexHeadFloats - (gpu_light ? 6u : 0u)) / 3; }
 };
 
 struct CopyRequest {
@@ -102,7 +107,9 @@ void shutdown();
 // Room for the vertices of the next draw(): count * `stride` floats (kVertexFloats unless the renderer asked for compact vertices), which the parser fills and passes as DrawCall::vertices.
 // The renderer may hand out the tail of the batch it is collecting, so that the vertices are decoded where they stay; the pointer
 // is valid until the next call into the renderer, which must be that draw() (or none: the vertices are then dropped).
-float* vertex_storage(Primitive primitive, uint32_t count, uint32_t stride);
+float* vertex_storage(Primitive primitive, uint32_t count, uint32_t stride, bool gpu_light);
+// The XF lighting state the vertex shader uses for the draws with DrawCall::gpu_light that follow (GCRECOMP_GPU_LIGHT).
+void set_lighting(const LightingSetup& setup);
 void draw(const DrawCall& call, const State& state);
 void copy_efb(const CopyRequest& request, const State& state);
 // The game synchronised with the GPU (draw-sync token, draw done): copies kept on the GPU are written to guest memory.
