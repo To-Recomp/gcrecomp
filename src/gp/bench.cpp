@@ -3,6 +3,7 @@
 // GCRECOMP_BENCH reporter: see include/gcrecomp/bench.h and docs/BENCHMARK.md.
 #include "gcrecomp/bench.h"
 #include "gp_pipeline.h"
+#include "gp_queue.h"
 #include "gcrecomp/vi.h"
 
 #include <chrono>
@@ -35,6 +36,7 @@ struct Sample {
     uint64_t presented = 0, retraces = 0, dispatch = 0, memops = 0, draws = 0, verts = 0, idle_ns = 0;
     gp::RenderStats render;
     gp::pipeline::Counters pipe;
+    gp::queue::Counters queue;
     std::map<std::string, double> cpu;  // CPU seconds per thread name
 };
 
@@ -91,6 +93,7 @@ Sample take(Clock::time_point t0) {
     s.verts = gp::stats().vertices;
     s.render = gp::render_stats();
     s.pipe = gp::pipeline::counters();
+    s.queue = gp::queue::counters();
     s.idle_ns = sched::idle_ns();
     s.cpu = thread_cpu();
     return s;
@@ -144,7 +147,7 @@ void report(const Sample& a, const Sample& b) {
                  "texdec=%llu texdec_indexed=%llu textexels=%llu texhash=%llu texhash_bytes=%s efbmem=%llu efbmem_px=%s efbgpu=%llu efbgpu_hits=%llu efbflush=%llu efbguard=%llu "
                  "gldraws=%llu batches=%llu batched=%llu direct=%llu replayed=%llu earlyprog=%llu flush_state=%llu flush_tex=%llu flush_prog=%llu flush_size=%llu flush_overlap=%llu flush_direct=%llu flush_other=%llu "
                  "ez_late=%llu ez_notest=%llu ez_nowrite=%llu ez_noreject=%llu apply_ms=%.0f add_ms=%.0f flush_ms=%.0f "
-                 "parse_ms=%.0f draw_ms=%.0f readback_ms=%.0f swap_ms=%.0f pipe_full_ms=%.0f pipe_sync_ms=%.0f pipe_syncs=%llu pipe_mb=%.1f cpu=%.0f%% idle=%.0f%% threads=%s blended=%llu tevstages=%llu clock=%s\n",
+                 "parse_ms=%.0f draw_ms=%.0f readback_ms=%.0f swap_ms=%.0f pipe_full_ms=%.0f pipe_sync_ms=%.0f pipe_syncs=%llu pipe_mb=%.1f q_full_ms=%.0f q_mb=%.1f cpu=%.0f%% idle=%.0f%% threads=%s blended=%llu tevstages=%llu clock=%s\n",
                  b.t, double(b.presented - a.presented) / dt, double(b.retraces - a.retraces) / dt, vi_hz(), (unsigned long long)b.presented,
                  (unsigned long long)b.retraces, human(double(b.dispatch - a.dispatch) / dt).c_str(),
                  human(double(b.memops - a.memops) / dt).c_str(), (unsigned long long)(b.draws - a.draws),
@@ -173,6 +176,7 @@ void report(const Sample& a, const Sample& b) {
                  double(b.render.readback_ns - a.render.readback_ns) * 1e-6 / dt, double(b.render.swap_ns - a.render.swap_ns) * 1e-6 / dt,
                  double(b.pipe.full_ns - a.pipe.full_ns) * 1e-6 / dt, double(b.pipe.sync_ns - a.pipe.sync_ns) * 1e-6 / dt,
                  (unsigned long long)(b.pipe.syncs - a.pipe.syncs), double(b.pipe.bytes - a.pipe.bytes) / dt * 1e-6,
+                 double(b.queue.full_ns - a.queue.full_ns) * 1e-6 / dt, double(b.queue.bytes - a.queue.bytes) / dt * 1e-6,
                  100.0 * cpu_total / dt,
                  100.0 * idle / dt, threads.c_str(), (unsigned long long)(b.render.draws_blended - a.render.draws_blended),
                  (unsigned long long)(b.render.draw_tev_stages - a.render.draw_tev_stages), utc_clock().c_str());
