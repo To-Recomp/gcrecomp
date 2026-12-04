@@ -91,11 +91,13 @@ int main() {
                 light_vertex4(setup, n, vc, pos, nrm, outs);
                 for (int v = 0; v < n; ++v) {
                     ++compared;
+                    const float* g = &got[v][0][0];  // both channels as one run of 8 floats
+                    const float* w = &want[v][0][0];
                     for (int i = 0; i < 8; ++i) {
                         uint32_t a, b;
-                        std::memcpy(&a, &got[v][0][0] + i, 4);
-                        std::memcpy(&b, &want[v][0][0] + i, 4);
-                        const bool both_nan = std::isnan(got[v][0][i]) && std::isnan(want[v][0][i]);  // a NaN's payload is not part of the picture
+                        std::memcpy(&a, g + i, 4);
+                        std::memcpy(&b, w + i, 4);
+                        const bool both_nan = std::isnan(g[i]) && std::isnan(w[i]);  // a NaN's payload is not part of the picture
                         if (a != b && !both_nan) {
                             if (bad++ < 5) std::fprintf(stderr, "scene %d group %d lane %d comp %d: %08x vs %08x\n", scene, group, v, i, a, b);
                         }
