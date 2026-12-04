@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -1505,13 +1506,34 @@ namespace {
 // textures bound: nothing below is called in between that changes GL state without flush_batch()) can be one GL draw: their
 // vertices are collected and drawn through an index list. A strip or fan becomes the triangles GL would make of it, a quad
 // two triangles (0 1 2) (0 2 3). Nothing here reorders anything: the triangles are drawn in the order they came.
+// The vertices of a batch: floats in one block that grows by doubling and is never zero-filled (the parser writes the
+// vertices of a draw straight into its tail, see vertex_storage()).
+struct VertexBuffer {
+    std::unique_ptr<float[]> block;
+    size_t used = 0, capacity = 0;  // floats
+    float* data() { return block.get(); }
+    float* tail() { return block.get() + used; }
+    size_t size() const { return used; }
+    void clear() { used = 0; }
+    // Room for `floats` more after the used part, kept as they are.
+    void reserve_more(size_t floats) {
+        if (used + floats <= capacity) return;
+        size_t cap = capacity ? capacity : size_t(1) << 16;
+        while (cap < used + floats) cap *= 2;
+        std::unique_ptr<float[]> grown(new float[cap]);
+        if (used) std::memcpy(grown.get(), block.get(), used * sizeof(float));
+        block = std::move(grown);
+        capacity = cap;
+    }
+    bool holds(const float* p) const { return block && p >= block.get() && p < block.get() + capacity; }
+};
 struct Batch {
     bool open = false;
     uint32_t ndraws = 0;   // draws collected
     bool early_z = false;  // each draw needs the depth replay (below): the group must be pixel-disjoint
     uint32_t gen = 0;
     std::vector<std::array<float, 4>> boxes;  // clip-space boxes of the draws of an early-Z group
-    std::vector<float> verts;
+    VertexBuffer verts;
     std::vector<uint32_t> idx;
 } g_batch;
 size_t g_ring_used = 0;
@@ -1584,7 +1606,7 @@ void flush_batch(int why) {
 void batch_add(const DrawCall& call, const State& s) {
     bench::ScopedNs add_timer(g_render_stats.add_ns);
     ++g_render_stats.draws_batched;
-    std::vector<float>& verts = g_batch.verts;
+    VertexBuffer& verts = g_batch.verts;
     std::vector<uint32_t>& idx = g_batch.idx;
     if (g_batch.open && (verts.size() * sizeof(float) > (8u << 20) || (g_batch.early_z && g_batch.boxes.size() >= 64))) flush_batch(kWhySize);
     const bool early_z = needs_replay(s);
@@ -1621,7 +1643,20 @@ void batch_add(const DrawCall& call, const State& s) {
     g_batch.early_z = early_z;
     ++g_batch.ndraws;
     const uint32_t base = uint32_t(verts.size() / kVertexFloats), n = call.vertex_count;
-    verts.insert(verts.end(), call.vertices, call.vertices + size_t(n) * kVertexFloats);
+    {
+        // The parser decoded the vertices into the tail of the batch (vertex_storage()). Where the tail is now is another place
+        // when the batch was drawn since (a state change, an overlap): move them down to where the batch starts again.
+        const size_t floats = size_t(n) * kVertexFloats;
+        if (call.vertices != verts.tail()) {
+            if (verts.holds(call.vertices)) {
+                std::memmove(verts.tail(), call.vertices, floats * sizeof(float));  // room was made for it by vertex_storage()
+            } else {
+                verts.reserve_more(floats);
+                std::memcpy(verts.tail(), call.vertices, floats * sizeof(float));
+            }
+        }
+        verts.used += floats;
+    }
     switch (call.primitive) {
         case kTriangles:
             for (uint32_t i = 0; i + 2 < n; i += 3) {
@@ -1754,6 +1789,17 @@ static void draw_direct(const DrawCall& call, const State& s) {
         glUniform2ui(g_loc.alpha_cmp, cmp0, cmp1);
         if (!g_sh.alpha_cmp.valid) g_applied_gen = ~0u;
     }
+}
+
+float* vertex_storage(Primitive primitive, uint32_t count) {
+    static const bool merge = std::getenv("GP_DRAW_MERGE") == nullptr || std::atoi(std::getenv("GP_DRAW_MERGE")) != 0;
+    if (merge && (primitive == kQuads || primitive == kTriangles || primitive == kTriangleStrip || primitive == kTriangleFan)) {
+        g_batch.verts.reserve_more(size_t(count) * kVertexFloats);
+        return g_batch.verts.tail();
+    }
+    static std::vector<float> scratch;  // drawn at once: lines, points, batching off
+    if (scratch.size() < size_t(count) * kVertexFloats) scratch.resize(size_t(count) * kVertexFloats);
+    return scratch.data();
 }
 
 void draw(const DrawCall& call, const State& s) {

@@ -75,6 +75,10 @@ void feed(const uint8_t* data, size_t n);
 namespace renderer {
 bool init(int window_w, int window_h, const char* screenshot_dir, int max_screenshots);
 void shutdown();
+// Room for the vertices of the next draw(): count * kVertexFloats floats, which the parser fills and passes as DrawCall::vertices.
+// The renderer may hand out the tail of the batch it is collecting, so that the vertices are decoded where they stay; the pointer
+// is valid until the next call into the renderer, which must be that draw() (or none: the vertices are then dropped).
+float* vertex_storage(Primitive primitive, uint32_t count);
 void draw(const DrawCall& call, const State& state);
 void copy_efb(const CopyRequest& request, const State& state);
 // The game synchronised with the GPU (draw-sync token, draw done): copies kept on the GPU are written to guest memory.

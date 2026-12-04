@@ -61,6 +61,11 @@ namespace gcrecomp::gp::renderer {
 bool init(int, int, const char*, int) { return true; }
 void shutdown() {}
 void flush_copies() {}
+float* vertex_storage(Primitive, uint32_t count) {
+    static std::vector<float> storage;
+    storage.resize(size_t(count) * kVertexFloats);
+    return storage.data();
+}
 void draw(const DrawCall& call, const State&) {
     g_draws.push_back({call.primitive, call.vertex_count,
                        std::vector<float>(call.vertices, call.vertices + size_t(call.vertex_count) * kVertexFloats)});
