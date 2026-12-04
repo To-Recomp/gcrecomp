@@ -468,6 +468,44 @@ and of the results screen on the development machine (Ryzen 7 9800X3D, RX 7800 X
   of the draws. The TEV is one fragment shader that loops over the stages in uniforms (a blended layer costs the same on a weak GPU
   whatever the stages); `gpu_ms` says whether a slow second is the GPU.
 
+## Per-draw cost (`tools/replay-phases.py`)
+
+The laptop run of the build with persistent buffers and lazy flushing (i3-1115G4, iris) changed nothing: 17 900 draws and 150 000
+vertices a frame, 8.4 vertices a draw, parse 0.72 us and GL thread 0.64 us per draw, the GPU idle for most of the frame. What a draw costs
+is what counts, and `GCRECOMP_BENCH` itself was part of it (eight `clock_gettime` calls a draw). Replay of the late-game battle
+(11 467 draws, 108 000 vertices a frame) on one thread, perf, per draw, before and after:
+
+| phase | instructions before | after | cycles before | after |
+| --- | --- | --- | --- | --- |
+| parse: command stream, registers, state | 585 | 555 | 293 | 329 |
+| parse: vertex decode | 2431 | 913 | 1056 | 454 |
+| parse: position, projection, depth, texgens (four at a time) | (in the decode) | 692 | (in the decode) | 312 |
+| parse: lighting | 659 | 589 | 301 | 354 |
+| GL thread: state, textures, batching | 271 | 408 | 225 | 224 |
+| memcpy | 83 | 145 | 300 | 215 |
+| EFB copy encode (this scene's copies to memory) | 302 | 373 | 125 | 130 |
+| GL driver and unresolved (the timers' `clock_gettime` before) | 812 | 255 | 723 | 172 |
+| **all** | **5144** | **3931** | **3025** | **2194** |
+
+Frames and vertex checksums are identical (`tools/frames-compare.sh` with `GCRECOMP_REF_BIN`, threads 0, 1, 2, with each switch below).
+What changed, and its switch:
+
+* **Compact vertices** (`GCRECOMP_GP_COMPACT=0` for the full ones). A vertex had 36 floats, 24 of them texcoord sets the draw does not
+  use: 21 MB a frame written by the parse thread, copied into the mapped buffer (6 ms on the laptop, 3.5 GB/s, whatever the number of
+  batches) and read by the GPU. A draw now carries the sets its generators write (12 + 3 sets floats: 60 bytes with one); the GL thread
+  has a vertex array per layout and a batch is of one layout.
+* **Timers**: `GCRECOMP_BENCH` reads the time stamp counter and times one draw in eight (counted eight times); the batch and frame
+  timers stay exact.
+* **Parser::draw**: the layout of a draw is worked out once with the layout (component sizes, present sets, arrays), each attribute has
+  its decoder (format and component count fixed), the material colours are unpacked when they change, 1/255 comes from a table, the stream's last 256
+  bytes are kept with two copies. The position matrix, projection, window depth, texgens, normal and lighting of four vertices are done
+  together with SSE2, each operation in the scalar code's order (`GCRECOMP_GP_SIMD_LIGHT=0` for one vertex at a time).
+* `GCRECOMP_GL_PERSISTENT=0` (the old buffer path) keeps its offsets a whole number of the layout's vertices (it did not, with two layouts).
+
+Live, the same scripted battle and results screen, Zig build, microseconds per draw (bench lines), before / after: parse 0.35 / 0.26 and
+GL thread 0.26 / 0.15 on all cores; with two cores and their SMT siblings (`taskset -c 0,1,8,9`) parse 0.41 / 0.36 and GL 0.28 / 0.19.
+The frame timeline fields (`crit_*`) and `gpu_ms` are described in the section above.
+
 ## Watching a game you are playing: `tools/perf-watch.py`
 
 When the slow moment is somewhere a script cannot reach (a long route from a save, a cutscene), play it yourself and let
