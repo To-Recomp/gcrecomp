@@ -25,6 +25,6 @@ void on_feed_done(bool idle);
 
 // Replays a recording `loops` times into the renderer (gp::init must have run) and prints the time per frame of each loop.
 // Returns false when the file cannot be read.
-bool replay(const char* path, int loops, bool hash = false);
+bool replay(const char* path, int loops, bool hash = false, bool verify = false);
 
 }  // namespace gcrecomp::gp::record

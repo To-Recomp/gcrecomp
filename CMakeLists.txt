@@ -163,7 +163,7 @@ if(GCRECOMP_BUILD_RUNTIME)
         add_library(gcrecomp_gp STATIC
             src/gp/gp.cpp
             src/gp/bench.cpp
-            src/gp/gp_parser.cpp
+            src/gp/gp_parser.cpp src/gp/gp_pipeline.cpp
             src/gp/lighting.cpp
             src/gp/gl_renderer.cpp
             src/gp/gl_loader.cpp
@@ -429,18 +429,23 @@ if(GCRECOMP_BUILD_TESTS)
     endif()
     if(GCRECOMP_BUILD_RUNTIME)
         # Parser and vertex decoder against a recording renderer: no SDL, GL or disc.
-        add_executable(gp_parser_test tests/gp_parser_test.cpp src/gp/gp_record.cpp src/gp/gp_parser.cpp src/gp/lighting.cpp src/gp/diag.cpp src/gp/efb_copy.cpp src/gp/gp_decode.cpp src/gx/gx_texture.cpp)
+        add_executable(gp_parser_test tests/gp_parser_test.cpp src/gp/gp_record.cpp src/gp/gp_parser.cpp src/gp/gp_pipeline.cpp src/gp/lighting.cpp src/gp/diag.cpp src/gp/efb_copy.cpp src/gp/gp_decode.cpp src/gx/gx_texture.cpp)
         target_include_directories(gp_parser_test PRIVATE include src/gp)
         target_link_libraries(gp_parser_test PRIVATE gcrecomp_runtime)
         add_test(NAME gp_parser COMMAND gp_parser_test)
         # The parser's vertex output, bit for bit (random formats, XF state and draws; checksum recorded before the decode loop was specialised).
-        add_executable(gp_vertex_golden_test tests/gp_vertex_golden_test.cpp src/gp/gp_record.cpp src/gp/gp_parser.cpp src/gp/lighting.cpp src/gp/diag.cpp src/gp/efb_copy.cpp src/gp/gp_decode.cpp src/gx/gx_texture.cpp)
+        add_executable(gp_vertex_golden_test tests/gp_vertex_golden_test.cpp src/gp/gp_record.cpp src/gp/gp_parser.cpp src/gp/gp_pipeline.cpp src/gp/lighting.cpp src/gp/diag.cpp src/gp/efb_copy.cpp src/gp/gp_decode.cpp src/gx/gx_texture.cpp)
         target_include_directories(gp_vertex_golden_test PRIVATE include src/gp)
         target_link_libraries(gp_vertex_golden_test PRIVATE gcrecomp_runtime)
         if(NOT MSVC)
             target_compile_options(gp_vertex_golden_test PRIVATE -ffp-contract=off)
         endif()
         add_test(NAME gp_vertex_golden COMMAND gp_vertex_golden_test)
+        add_executable(gp_pipeline_test tests/gp_pipeline_test.cpp src/gp/gp_pipeline.cpp)
+        target_include_directories(gp_pipeline_test PRIVATE include src/gp)
+        find_package(Threads REQUIRED)
+        target_link_libraries(gp_pipeline_test PRIVATE Threads::Threads)
+        add_test(NAME gp_pipeline COMMAND gp_pipeline_test)
         add_executable(card_hle_test tests/card_hle_test.cpp)
         target_link_libraries(card_hle_test PRIVATE gcrecomp_runtime)
         add_test(NAME card_hle COMMAND card_hle_test)
