@@ -266,7 +266,8 @@ void light_vertex4(const LightingSetup& setup, int n, const float vertex_color[4
     }
     V factor[32];
     for (uint32_t f = 0; f < setup.nfactors; ++f) factor[f] = light_factor4(setup.factors[f], pos, nrm);
-    alignas(16) float result[4];
+    // The four components (RGB, A) of each channel as vectors over the vertices: a 4x4 transpose gives one RGBA vector per vertex.
+    V comp[2][4];
     for (uint32_t i = 0; i < 4; ++i) {
         const LightingSetup::Component& c = setup.comp[i];
         const int ch = int(i >> 1), first = c.first, count = c.count;
@@ -282,9 +283,14 @@ void light_vertex4(const LightingSetup& setup, int n, const float vertex_color[4
                 for (uint32_t m = 0; m < c.nlights; ++m) sum = _mm_add_ps(sum, _mm_mul_ps(splat(setup.light_color[c.light[m]][k]), factor[c.factor[m]]));
                 value = clamp01v(_mm_mul_ps(mat, clamp01v(sum)));
             }
-            _mm_store_ps(result, value);
-            for (int v = 0; v < n; ++v) out[v][ch * 4 + k] = result[v];
+            comp[ch][k] = value;
         }
+    }
+    for (int ch = 0; ch < 2; ++ch) {
+        V r0 = comp[ch][0], r1 = comp[ch][1], r2 = comp[ch][2], r3 = comp[ch][3];
+        _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
+        const V rows[4] = {r0, r1, r2, r3};
+        for (int v = 0; v < n; ++v) _mm_storeu_ps(out[v] + ch * 4, rows[v]);
     }
 }
 #else
@@ -311,5 +317,37 @@ void transform_normal(const uint32_t* xf, uint32_t index, const float model_norm
         for (int r = 0; r < 3; ++r) out[r] /= len;
     }
 }
+
+#ifdef GCRECOMP_LIGHT_SSE2
+void transform_normal4(const uint32_t* xf, int n, const uint32_t index[4], const float model_normal[4][3], float out[4][3]) {
+    int lane[4];
+    for (int i = 0; i < 4; ++i) lane[i] = i < n ? i : n - 1;
+    const V zero = _mm_setzero_ps();
+    V nrm[3];
+    for (int c = 0; c < 3; ++c) nrm[c] = quad(model_normal[lane[0]][c], model_normal[lane[1]][c], model_normal[lane[2]][c], model_normal[lane[3]][c]);
+    uint32_t base[4];
+    for (int i = 0; i < 4; ++i) base[i] = kXfNormalMatrices + (index[lane[i]] & 31) * 3;
+    const bool same = base[0] == base[1] && base[0] == base[2] && base[0] == base[3];
+    V r[3];
+    for (int row = 0; row < 3; ++row) {
+        V m[3];
+        for (int c = 0; c < 3; ++c) {
+            const uint32_t o = uint32_t(row * 3 + c);
+            m[c] = same ? splat(xf_f(xf, base[0] + o)) : quad(xf_f(xf, base[0] + o), xf_f(xf, base[1] + o), xf_f(xf, base[2] + o), xf_f(xf, base[3] + o));
+        }
+        r[row] = _mm_add_ps(_mm_add_ps(_mm_mul_ps(m[0], nrm[0]), _mm_mul_ps(m[1], nrm[1])), _mm_mul_ps(m[2], nrm[2]));
+    }
+    const V len = _mm_sqrt_ps(dotv(r, r));
+    const V positive = _mm_cmpgt_ps(len, zero);
+    alignas(16) float res[3][4];
+    for (int row = 0; row < 3; ++row) _mm_store_ps(res[row], sel(positive, _mm_div_ps(r[row], len), r[row]));
+    for (int v = 0; v < n; ++v)
+        for (int row = 0; row < 3; ++row) out[v][row] = res[row][v];
+}
+#else
+void transform_normal4(const uint32_t* xf, int n, const uint32_t index[4], const float model_normal[4][3], float out[4][3]) {
+    for (int v = 0; v < n; ++v) transform_normal(xf, index[v], model_normal[v], out[v]);
+}
+#endif
 
 }  // namespace gcrecomp::gp
