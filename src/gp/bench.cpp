@@ -305,7 +305,7 @@ void start() {
     const char* env = std::getenv("GCRECOMP_BENCH");
     if (started || !env || !*env) return;
     started = true;
-    g_timing = true;
+    enable_timing();
     gp::pipeline::set_write_hook(&frames::write_mark);
     gp::g_timeline_text = &frames::text;
     double interval = std::atof(env);

@@ -197,7 +197,7 @@ bool replay(const char* path, int loops, bool hash, bool verify) {
         std::fprintf(stderr, "guest RAM is %u bytes, the recording's is %u\n", g_mem.ram_size, header[0]);
         return false;
     }
-    bench::g_timing = true;
+    bench::enable_timing();
     enable_vertex_hash(hash || verify);
     // --verify: the first loop runs on this thread (the synchronous path), the others on the render thread, and every loop must
     // produce the vertex checksum of the first.

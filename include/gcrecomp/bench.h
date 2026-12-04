@@ -11,6 +11,9 @@
 //
 // Everything is cumulative-safe (the tool takes deltas) and costs nothing when the variable is unset.
 // =============================================================================
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 #include <chrono>
 #include <cstdint>
 #include <string>
@@ -20,32 +23,65 @@ namespace gcrecomp::bench {
 // Memory operations (every access that goes through Memory::translate, the unit the 256K-op interrupt poll counts).
 extern uint64_t g_mem_ops;
 
-// True once start() found GCRECOMP_BENCH: the renderer then times its calls (RenderStats::*_ns).
+// True once timing was enabled (enable_timing()): the renderer then times its calls (RenderStats::*_ns).
 inline bool g_timing = false;
-
-// Adds the wall time of its scope to `acc` while g_timing is set (two clock reads per scope, none otherwise).
-class ScopedNs {
-public:
-    explicit ScopedNs(uint64_t& acc) : acc_(g_timing ? &acc : nullptr) {
-        if (acc_) t0_ = now();
-    }
-    ~ScopedNs() {
-        if (acc_) *acc_ += now() - t0_;
-    }
-    ScopedNs(const ScopedNs&) = delete;
-    ScopedNs& operator=(const ScopedNs&) = delete;
-
-private:
-    static uint64_t now() {
-        return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
-    }
-    uint64_t* acc_;
-    uint64_t t0_ = 0;
-};
 
 inline uint64_t now_ns() {
     return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }
+
+// The scopes below are entered several times per draw (8 clock reads a draw cost a quarter of the GL thread's instructions with
+// clock_gettime): on x86 they read the time stamp counter (a few cycles) and convert with a factor measured once.
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#define GCRECOMP_BENCH_TSC 1
+inline uint64_t ticks() { return __rdtsc(); }
+#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#define GCRECOMP_BENCH_TSC 1
+inline uint64_t ticks() { return __builtin_ia32_rdtsc(); }
+#else
+inline uint64_t ticks() { return now_ns(); }
+#endif
+// Nanoseconds per tick as a 32.32 fixed-point factor (1.0 when the ticks are nanoseconds).
+inline uint64_t g_tick_scale = uint64_t(1) << 32;
+
+// Turns timing on (and measures the tick rate, 10 ms, once). Called by whoever starts a measured run, before the threads that time.
+inline void enable_timing() {
+    if (g_timing) return;
+#ifdef GCRECOMP_BENCH_TSC
+    const uint64_t n0 = now_ns(), t0 = ticks();
+    uint64_t n1 = n0, t1 = t0;
+    while (n1 - n0 < 10000000) {
+        n1 = now_ns();
+        t1 = ticks();
+    }
+    if (t1 > t0) g_tick_scale = uint64_t(double(n1 - n0) / double(t1 - t0) * 4294967296.0);
+#endif
+    g_timing = true;
+}
+
+// Adds the wall time of its scope to `acc` while g_timing is set (two counter reads per scope, none otherwise).
+class ScopedNs {
+public:
+    explicit ScopedNs(uint64_t& acc) : acc_(g_timing ? &acc : nullptr) {
+        if (acc_) t0_ = ticks();
+    }
+    // A scope that is timed only when `sampled` (one draw in kSample): what it measures counts kSample times.
+    ScopedNs(uint64_t& acc, bool sampled) : acc_(g_timing && sampled ? &acc : nullptr), weight_(kSample) {
+        if (acc_) t0_ = ticks();
+    }
+    ~ScopedNs() {
+        if (acc_) *acc_ += (((ticks() - t0_) * g_tick_scale) >> 32) * weight_;
+    }
+    static constexpr uint64_t kSample = 8;
+    ScopedNs(const ScopedNs&) = delete;
+    ScopedNs& operator=(const ScopedNs&) = delete;
+
+private:
+    uint64_t* acc_;
+    uint64_t weight_ = 1;
+    uint64_t t0_ = 0;
+};
+
 
 // The timeline of a frame across the three stages (guest, parse thread, GL thread), measured only while g_timing is set. The
 // stages are matched by position in the command stream: the guest's side keeps the time at which it had written every 4 KB of
