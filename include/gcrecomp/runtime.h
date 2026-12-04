@@ -285,6 +285,9 @@ struct Memory {
     uint8_t* translate(uint32_t addr);
     const uint8_t* translate(uint32_t addr) const;
     const uint8_t* read_ptr(uint32_t addr) const { return translate(addr); }
+    // The same for the GP module (its render thread): not counted as a guest memory operation (the 256K-op interrupt poll is
+    // the running guest thread's), and the read guard is still honoured.
+    const uint8_t* gp_ptr(uint32_t addr) const { return const_cast<Memory*>(this)->translate_impl(addr, false); }
 
     // ---- Write stamps ---------------------------------------------------------------------------------------
     // Which 4 KB pages of RAM were written since a consumer last looked, so a cache of data derived from guest
@@ -294,10 +297,13 @@ struct Memory {
     // writes guest RAM through a host pointer it keeps (memcpy into a buffer, DMA) must call mark_written() for the
     // whole range. A page is stamped with the clock's value at the store; advance_clock() starts a new epoch.
     static constexpr uint32_t PAGE_SHIFT = 12;
-    uint32_t write_clock = 1;
+    // The GP render thread (src/gp/gp_pipeline.h) validates textures against these while the guest keeps storing: the clock
+    // and the stamps are accessed with relaxed atomics (plain loads and stores on x86 and ARM).
+    std::atomic<uint32_t> write_clock{1};
     uint32_t* page_stamp = nullptr;  // one per page of RAM
+    void stamp_page(uint32_t page) { std::atomic_ref<uint32_t>(page_stamp[page]).store(write_clock.load(std::memory_order_relaxed), std::memory_order_relaxed); }
     // Starts a new epoch and returns its clock: stores from now on compare >= the returned value.
-    uint32_t advance_clock() { return ++write_clock; }
+    uint32_t advance_clock() { return write_clock.fetch_add(1, std::memory_order_relaxed) + 1; }
     // Stamps the pages of [addr, addr+len) (any guest address of RAM; others are ignored).
     void mark_written(uint32_t addr, uint32_t len);
     // True when a store may have touched [addr, addr+len) at or after `clock` (also when the range is not RAM).
@@ -358,7 +364,7 @@ struct Memory {
         const uint32_t off = addr - MAIN_RAM_BASE;
         if (GCRECOMP_LIKELY(off < ram_size && watch_count == 0)) {
             tick(addr);
-            page_stamp[off >> PAGE_SHIFT] = write_clock;
+            stamp_page(off >> PAGE_SHIFT);
             ram[off] = val;
             return;
         }
@@ -368,8 +374,8 @@ struct Memory {
         const uint32_t off = addr - MAIN_RAM_BASE;
         if (GCRECOMP_LIKELY(off < ram_size && watch_count == 0)) {
             tick(addr);
-            page_stamp[off >> PAGE_SHIFT] = write_clock;
-            if (GCRECOMP_UNLIKELY((off & 0xFFF) == 0xFFF)) page_stamp[(off + 1) >> PAGE_SHIFT] = write_clock;
+            stamp_page(off >> PAGE_SHIFT);
+            if (GCRECOMP_UNLIKELY((off & 0xFFF) == 0xFFF)) stamp_page((off + 1) >> PAGE_SHIFT);
             const uint16_t v = big16(val);
             std::memcpy(ram + off, &v, 2);
             return;
@@ -380,8 +386,8 @@ struct Memory {
         const uint32_t off = addr - MAIN_RAM_BASE;
         if (GCRECOMP_LIKELY(off < ram_size && watch_count == 0)) {
             tick(addr);
-            page_stamp[off >> PAGE_SHIFT] = write_clock;
-            if (GCRECOMP_UNLIKELY((off & 0xFFF) > 0xFFC)) page_stamp[(off + 3) >> PAGE_SHIFT] = write_clock;
+            stamp_page(off >> PAGE_SHIFT);
+            if (GCRECOMP_UNLIKELY((off & 0xFFF) > 0xFFC)) stamp_page((off + 3) >> PAGE_SHIFT);
             const uint32_t v = big32(val);
             std::memcpy(ram + off, &v, 4);
             return;
@@ -427,36 +433,43 @@ struct Memory {
     // keeps on the GPU, see docs/BENCHMARK.md). A read that touches one calls read_guard_hook(offset, length) first; the hook makes
     // the bytes valid and updates the ranges with set_read_guard(). A store is not guarded: the write stamps tell the GP module
     // about it. Costs one test of guard_count per read when nothing is guarded.
-    uint32_t guard_count = 0;
+    std::atomic<uint32_t> guard_count{0};
+    std::atomic_flag guard_lock = ATOMIC_FLAG_INIT;  // the ranges below: the GP render thread updates them, any thread's read tests them
     uint32_t guard_lo[8] = {};
     uint32_t guard_hi[8] = {};  // exclusive
     void (*read_guard_hook)(uint32_t off, uint32_t len) = nullptr;
     // One bit per page of RAM (up to 128 MB; guard_overflow when a range lies beyond) for the pages the ranges touch: a read that
     // is on none of them, nearly all of them, skips the out-of-line range test.
-    uint64_t guard_pages[512] = {};
-    bool guard_overflow = false;
+    std::atomic<uint64_t> guard_pages[512] = {};
+    std::atomic<bool> guard_overflow{false};
     void set_read_guard(const uint32_t* lo, const uint32_t* hi, uint32_t count) {
-        std::memset(guard_pages, 0, sizeof guard_pages);
-        guard_overflow = false;
+        while (guard_lock.test_and_set(std::memory_order_acquire)) {
+        }
+        uint64_t bits[512] = {};
+        bool overflow = false;
         for (uint32_t i = 0; i < count && i < 8; ++i) {
             guard_lo[i] = lo[i];
             guard_hi[i] = hi[i];
             if (hi[i] <= lo[i]) continue;
             const uint32_t last = (hi[i] - 1) >> PAGE_SHIFT;
             if (last >= 512 * 64) {
-                guard_overflow = true;
+                overflow = true;
                 continue;
             }
-            for (uint32_t pg = lo[i] >> PAGE_SHIFT; pg <= last; ++pg) guard_pages[pg >> 6] |= uint64_t(1) << (pg & 63);
+            for (uint32_t pg = lo[i] >> PAGE_SHIFT; pg <= last; ++pg) bits[pg >> 6] |= uint64_t(1) << (pg & 63);
         }
-        guard_count = count < 8 ? count : 8;
+        for (uint32_t w = 0; w < 512; ++w) guard_pages[w].store(bits[w], std::memory_order_relaxed);
+        guard_overflow.store(overflow, std::memory_order_relaxed);
+        guard_count.store(count < 8 ? count : 8, std::memory_order_release);
+        guard_lock.clear(std::memory_order_release);
     }
     void guard_read_slow(uint32_t off, uint32_t len) const;
     GCRECOMP_FORCE_INLINE void guard_read(uint32_t off, uint32_t len) const {
-        if (GCRECOMP_UNLIKELY(guard_count != 0)) {
+        if (GCRECOMP_UNLIKELY(guard_count.load(std::memory_order_relaxed) != 0)) {
             const uint32_t pg = off >> PAGE_SHIFT, last = (off + len - 1) >> PAGE_SHIFT;
-            if (GCRECOMP_UNLIKELY(guard_overflow || last >= 512 * 64 || ((guard_pages[pg >> 6] >> (pg & 63)) & 1) ||
-                                  (last != pg && ((guard_pages[last >> 6] >> (last & 63)) & 1))))
+            if (GCRECOMP_UNLIKELY(guard_overflow.load(std::memory_order_relaxed) || last >= 512 * 64 ||
+                                  ((guard_pages[pg >> 6].load(std::memory_order_relaxed) >> (pg & 63)) & 1) ||
+                                  (last != pg && ((guard_pages[last >> 6].load(std::memory_order_relaxed) >> (last & 63)) & 1))))
                 guard_read_slow(off, len);
         }
     }
@@ -469,10 +482,10 @@ struct Memory {
     uint32_t watch_hi[8] = {};  // exclusive
     void watch_hit(uint32_t addr, uint32_t len, uint64_t value);
 private:
-    uint8_t* translate_impl(uint32_t addr);
+    uint8_t* translate_impl(uint32_t addr, bool count = true);
     void mark_host(const uint8_t* p) {
         const size_t off = size_t(p - ram);
-        if (off < ram_size) page_stamp[off >> PAGE_SHIFT] = write_clock;
+        if (off < ram_size) stamp_page(off >> PAGE_SHIFT);
     }
 public:
     void watch_check(uint32_t addr, uint32_t len, uint64_t value) {

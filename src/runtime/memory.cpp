@@ -145,7 +145,7 @@ void Memory::mark_written(uint32_t addr, uint32_t len) {
     uint32_t off;
     if (len == 0 || !page_stamp || !ram_offset(*this, addr, off)) return;
     const uint32_t last = std::min<uint64_t>(uint64_t(off) + len - 1, ram_size - 1);
-    for (uint32_t pg = off >> PAGE_SHIFT; pg <= last >> PAGE_SHIFT; ++pg) page_stamp[pg] = write_clock;
+    for (uint32_t pg = off >> PAGE_SHIFT; pg <= last >> PAGE_SHIFT; ++pg) stamp_page(pg);
 }
 
 bool Memory::written_since(uint32_t addr, uint32_t len, uint32_t clock) const {
@@ -153,7 +153,7 @@ bool Memory::written_since(uint32_t addr, uint32_t len, uint32_t clock) const {
     if (len == 0) return false;
     if (!page_stamp || !ram_offset(*this, addr, off) || uint64_t(off) + len > ram_size) return true;
     for (uint32_t pg = off >> PAGE_SHIFT; pg <= (off + len - 1) >> PAGE_SHIFT; ++pg)
-        if (page_stamp[pg] >= clock) return true;
+        if (std::atomic_ref<uint32_t>(page_stamp[pg]).load(std::memory_order_relaxed) >= clock) return true;
     return false;
 }
 
@@ -180,17 +180,21 @@ void Memory::tick_slow(uint32_t addr) const {
 
 void Memory::guard_read_slow(uint32_t off, uint32_t len) const {
     if (!read_guard_hook) return;
-    for (uint32_t i = 0; i < guard_count; ++i) {
-        if (uint64_t(off) < guard_hi[i] && uint64_t(off) + len > guard_lo[i]) {
-            read_guard_hook(off, len);  // updates the ranges
-            return;
+    bool hit = false;
+    {
+        auto& lock = const_cast<std::atomic_flag&>(guard_lock);
+        while (lock.test_and_set(std::memory_order_acquire)) {
         }
+        const uint32_t n = guard_count.load(std::memory_order_relaxed);
+        for (uint32_t i = 0; i < n && !hit; ++i) hit = uint64_t(off) < guard_hi[i] && uint64_t(off) + len > guard_lo[i];
+        lock.clear(std::memory_order_release);
     }
+    if (hit) read_guard_hook(off, len);  // updates the ranges
 }
 
-uint8_t* Memory::translate_impl(uint32_t addr) {
-    tick(addr);
-    if (guard_count) {
+uint8_t* Memory::translate_impl(uint32_t addr, bool count) {
+    if (count) tick(addr);
+    if (guard_count.load(std::memory_order_relaxed)) {
         // Any of the RAM mirrors: one byte at the address (a host pointer's reader may read on, which the hook cannot know).
         if (addr >= MAIN_RAM_BASE && addr < ram_end) guard_read_slow(addr - MAIN_RAM_BASE, 1);
         else if (addr >= UNCACHED_BASE && addr < UNCACHED_BASE + ram_size) guard_read_slow(addr - UNCACHED_BASE, 1);
