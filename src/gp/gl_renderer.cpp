@@ -55,6 +55,7 @@ constexpr int kEfbHeight = 528;
 SDL_Window* g_window = nullptr;
 SDL_GLContext g_context = nullptr;
 int g_window_w = 0, g_window_h = 0;
+uint64_t g_frame_gl_first_ns = 0;  // the first draw of the frame in progress (GCRECOMP_BENCH timeline)
 uint64_t g_presented = 0;  // frames presented, counted by the thread that draws (the parser's g_frames may be ahead of it)
 bool g_closed = false;
 std::mutex g_overlay_mutex;                 // the overlay (Dear ImGui) is fed events by the window thread and drawn by the render thread
@@ -110,6 +111,69 @@ struct PresentLocations {
 } g_present_loc;
 constexpr int kEfbUnit = 7;  // texture unit the EFB's colour texture is bound to while that pass samples it
 bool g_ring_valid = false;  // the vertex buffer holds the ring (an oversized draw replaced it)
+
+// A buffer mapped for good (GL_ARB_buffer_storage, GCRECOMP_GL_PERSISTENT=0 turns it off) that the batches' vertices and indices are
+// written into: no glBufferData / glMapBufferRange / glUnmapBuffer per batch, which on some drivers (Mesa iris) cost more than the
+// copy. The buffer is a ring in segments; a fence is put behind the draws that read a segment when the write position leaves it, and
+// the writer waits for it when it comes round to the segment again (the GPU is nearly always long done by then: a ring of 32 MB is
+// about 1.5 frames of a heavy scene).
+struct MappedRing {
+    static constexpr int kMaxSegments = 32;
+    uint8_t* ptr = nullptr;
+    size_t size = 0, seg_bytes = 0, pos = 0;
+    int nseg = 0;
+    GLsync fence[kMaxSegments] = {};
+    bool dirty[kMaxSegments] = {};
+    bool ok() const { return ptr != nullptr; }
+    // `buffer` is bound to `target`; its storage is created here (immutable) and mapped.
+    bool init(GLenum target, size_t bytes, size_t seg) {
+        glBufferStorage(target, GLsizeiptr(bytes), nullptr, GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT);
+        void* m = glMapBufferRange(target, 0, GLsizeiptr(bytes), GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT);
+        if (!m) return false;
+        ptr = static_cast<uint8_t*>(m);
+        size = bytes;
+        seg_bytes = seg;
+        nseg = int(bytes / seg);
+        pos = 0;
+        return nseg <= kMaxSegments;
+    }
+    int seg_of(size_t p) const { return int(p / seg_bytes); }
+    void put_fence(int s) {
+        if (!dirty[s] || fence[s]) return;
+        fence[s] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    }
+    // `n` bytes (a multiple of `align`, at most half the ring) the GPU is not reading: their offset.
+    size_t alloc(size_t n, size_t align) {
+        if (pos % align) pos += align - pos % align;
+        if (pos + n > size) {  // wrap: what was written before is behind draws already issued
+            for (int s = seg_of(pos ? pos - 1 : 0); s < nseg; ++s) put_fence(s);
+            pos = 0;
+        }
+        for (int s = seg_of(pos); s <= seg_of(pos + n - 1); ++s) {
+            if (fence[s]) {
+                const GLenum r = glClientWaitSync(fence[s], 0, 0);
+                if (r != GL_ALREADY_SIGNALED && r != GL_CONDITION_SATISFIED) {
+                    ++g_render_stats.ring_waits;
+                    bench::ScopedNs timer(g_render_stats.ring_wait_ns);
+                    glClientWaitSync(fence[s], GL_SYNC_FLUSH_COMMANDS_BIT, 2000000000ull);
+                }
+                glDeleteSync(fence[s]);
+                fence[s] = nullptr;
+            }
+            dirty[s] = false;
+        }
+        const size_t off = pos;
+        pos += n;
+        return off;
+    }
+    // The draws that read [from, from + n) are issued: segments the position has left get their fences.
+    void issued(size_t from, size_t n) {
+        const int last = seg_of(from + n - 1), cur = seg_of(pos < size ? pos : size - 1);
+        for (int s = seg_of(from); s <= last; ++s) dirty[s] = true;
+        for (int s = seg_of(from); s < cur && s <= last; ++s) put_fence(s);
+    }
+};
+MappedRing g_vring, g_iring;
 bool g_efb_bound = false;  // GL_FRAMEBUFFER is the EFB framebuffer (draw() binds it lazily; EFB copies unbind it)
 uint64_t g_indirect_draws = 0;
 // How often the game used the features that are only visible on screen, reported at shutdown.
@@ -889,6 +953,7 @@ struct UniformShadow {
     // Records `p` (N words); true when it differs from what the GL program holds.
     bool changed(const void* p) {
         if (valid && std::memcmp(w, p, N * sizeof(uint32_t)) == 0) return false;
+        flush_batch(kWhyState);  // the queued draws were made with the value the program holds
         std::memcpy(w, p, N * sizeof(uint32_t));
         valid = true;
         return true;
@@ -975,6 +1040,7 @@ void apply_register_state(const State& s) {
     if (vw > 0 && vh > 0) {
         const GLint vp[4] = {int(vx), int(kEfbHeight - (vy + vh)), int(vw), int(vh)};
         if (!g_sh.viewport_valid || !same(g_sh.viewport, vp)) {
+            flush_batch(kWhyState);
             glViewport(vp[0], vp[1], vp[2], vp[3]);
             std::memcpy(g_sh.viewport, vp, sizeof vp);
             g_sh.viewport_valid = true;
@@ -986,12 +1052,14 @@ void apply_register_state(const State& s) {
     const int sx2 = int((br >> 12) & 0x7FF) - 342, sy2 = int(br & 0x7FF) - 342;
     const int sw = sx2 - sx + 1, sh = sy2 - sy + 1;
     if (g_sh.scissor_on != 1) {
+        flush_batch(kWhyState);
         glEnable(GL_SCISSOR_TEST);
         g_sh.scissor_on = 1;
     }
     if (sw > 0 && sh > 0) {
         const GLint sc[4] = {sx, kEfbHeight - (sy + sh), sw, sh};
         if (!g_sh.scissor_valid || !same(g_sh.scissor, sc)) {
+            flush_batch(kWhyState);
             glScissor(sc[0], sc[1], sc[2], sc[3]);
             std::memcpy(g_sh.scissor, sc, sizeof sc);
             g_sh.scissor_valid = true;
@@ -1005,6 +1073,7 @@ void apply_register_state(const State& s) {
     // clip space y up, so a triangle GX sees counter-clockwise is clockwise here: the faces swap.
     const int cull_mode = cull == 0 ? 0 : int(cull == 1 ? GL_FRONT : cull == 2 ? GL_BACK : GL_FRONT_AND_BACK);
     if (g_sh.cull != cull_mode) {
+        flush_batch(kWhyState);
         if (cull_mode == 0) {
             glDisable(GL_CULL_FACE);
         } else {
@@ -1017,6 +1086,7 @@ void apply_register_state(const State& s) {
     const uint32_t zmode = s.bp[0x40];
     const int depth_test = zmode & 1;
     if (g_sh.depth_test != depth_test) {
+        flush_batch(kWhyState);
         if (depth_test) glEnable(GL_DEPTH_TEST);
         else glDisable(GL_DEPTH_TEST);
         g_sh.depth_test = depth_test;
@@ -1024,12 +1094,14 @@ void apply_register_state(const State& s) {
     if (depth_test) {
         const GLenum func = compare_func((zmode >> 1) & 7);
         if (g_sh.depth_func != func) {
+            flush_batch(kWhyState);
             glDepthFunc(func);
             g_sh.depth_func = func;
         }
     }
     const int depth_mask = (zmode & 0x10) ? 1 : 0;
     if (g_sh.depth_mask != depth_mask) {
+        flush_batch(kWhyState);
         glDepthMask(depth_mask ? GL_TRUE : GL_FALSE);
         g_sh.depth_mask = depth_mask;
     }
@@ -1045,12 +1117,14 @@ void apply_register_state(const State& s) {
     };
     if (blend.blend) {
         if (g_sh.blend_on != 1) {
+            flush_batch(kWhyState);
             glEnable(GL_BLEND);
             g_sh.blend_on = 1;
         }
         const GLenum src = factor(blend.src_factor, true), dst = factor(blend.dst_factor, false);
         const GLenum func[4] = {src, dst, const_alpha ? GLenum(GL_ONE) : src, const_alpha ? GLenum(GL_ZERO) : dst};
         if (!g_sh.blend_func_valid || std::memcmp(g_sh.blend_func, func, sizeof func) != 0) {
+            flush_batch(kWhyState);
             glBlendFuncSeparate(func[0], func[1], func[2], func[3]);
             std::memcpy(g_sh.blend_func, func, sizeof func);
             g_sh.blend_func_valid = true;
@@ -1058,11 +1132,13 @@ void apply_register_state(const State& s) {
         const GLenum rgb_eq = blend.subtract ? GL_FUNC_REVERSE_SUBTRACT : GL_FUNC_ADD;
         const GLenum eq[2] = {rgb_eq, const_alpha ? GLenum(GL_FUNC_ADD) : rgb_eq};
         if (!g_sh.blend_eq_valid || std::memcmp(g_sh.blend_eq, eq, sizeof eq) != 0) {
+            flush_batch(kWhyState);
             glBlendEquationSeparate(eq[0], eq[1]);
             std::memcpy(g_sh.blend_eq, eq, sizeof eq);
             g_sh.blend_eq_valid = true;
         }
     } else if (g_sh.blend_on != 0) {
+        flush_batch(kWhyState);
         glDisable(GL_BLEND);
         g_sh.blend_on = 0;
     }
@@ -1070,16 +1146,19 @@ void apply_register_state(const State& s) {
     if (blend.logic_op) {
         ++g_use.logic_op_draws;
         if (g_sh.logic_on != 1) {
+            flush_batch(kWhyState);
             glEnable(GL_COLOR_LOGIC_OP);
             g_sh.logic_on = 1;
         }
         const GLenum op = GL_CLEAR + blend.logic_mode;  // GX_LO_* follows the GL enum order
         if (!g_sh.logic_valid || g_sh.logic_op != op) {
+            flush_batch(kWhyState);
             glLogicOp(op);
             g_sh.logic_op = op;
             g_sh.logic_valid = true;
         }
     } else if (g_sh.logic_on != 0) {
+        flush_batch(kWhyState);
         glDisable(GL_COLOR_LOGIC_OP);
         g_sh.logic_on = 0;
     }
@@ -1087,6 +1166,7 @@ void apply_register_state(const State& s) {
     if (g_sh.const_alpha.changed(&const_alpha_value)) glUniform1f(g_loc.const_alpha, const_alpha_value);
     const int color_mask = (blend.color_update ? 7 : 0) | (blend.alpha_update ? 8 : 0);
     if (g_sh.color_mask != color_mask) {
+        flush_batch(kWhyState);
         glColorMask(blend.color_update, blend.color_update, blend.color_update, blend.alpha_update);
         g_sh.color_mask = color_mask;
     }
@@ -1483,6 +1563,39 @@ bool init(int window_w, int window_h, const char* screenshot_dir, int max_screen
     GLuint ibo = 0;
     glGenBuffers(1, &ibo);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);  // part of the VAO: the index list of a batch
+    {
+        // Persistent mapped vertex and index rings (MappedRing) when the driver has GL_ARB_buffer_storage.
+        const char* env = std::getenv("GCRECOMP_GL_PERSISTENT");
+        bool want = (!env || std::atoi(env) != 0) && glBufferStorage != nullptr;
+        if (want) {
+            bool listed = false;
+            GLint n = 0;
+            glGetIntegerv(GL_NUM_EXTENSIONS, &n);
+            for (GLint i = 0; i < n && !listed; ++i) {
+                const char* e = reinterpret_cast<const char*>(glGetStringi(GL_EXTENSIONS, GLuint(i)));
+                listed = e && !std::strcmp(e, "GL_ARB_buffer_storage");
+            }
+            want = listed;
+        }
+        if (want) {
+            constexpr size_t kVertexBytes = kVertexFloats * sizeof(float);
+            const bool ok = g_vring.init(GL_ARRAY_BUFFER, kVertexBytes * 29127 * 8, kVertexBytes * 29127) &&
+                            g_iring.init(GL_ELEMENT_ARRAY_BUFFER, size_t(8) << 20, size_t(1) << 20);
+            if (!ok) {
+                // A buffer whose storage was fixed cannot be used the old way: new ones.
+                g_vring = MappedRing();
+                g_iring = MappedRing();
+                glBindVertexArray(g_vao);
+                glDeleteBuffers(1, &g_vbo);
+                glGenBuffers(1, &g_vbo);
+                glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
+                glDeleteBuffers(1, &ibo);
+                glGenBuffers(1, &ibo);
+                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+            }
+        }
+        std::fprintf(stderr, "[GL] vertex and index upload: %s\n", g_vring.ok() ? "persistent mapped rings (GL_ARB_buffer_storage)" : "glMapBufferRange per batch");
+    }
     const GLsizei stride = kVertexFloats * sizeof(float);
     glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, stride, (void*)0);
     glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, stride, (void*)(4 * sizeof(float)));
@@ -1553,7 +1666,6 @@ struct Batch {
     bool open = false;
     uint32_t ndraws = 0;   // draws collected
     bool early_z = false;  // each draw needs the depth replay (below): the group must be pixel-disjoint
-    uint32_t gen = 0;
     std::vector<std::array<float, 4>> boxes;  // clip-space boxes of the draws of an early-Z group
     VertexBuffer verts;
     std::vector<uint32_t> idx;
@@ -1606,7 +1718,24 @@ void flush_batch(int why) {
     constexpr size_t kRingBytes = (16u << 20) / kVertexBytes * kVertexBytes;
     const size_t bytes = g_batch.floats * sizeof(float);
     GLint first = 0;
-    if (bytes > kRingBytes) {
+    size_t vring_off = 0, iring_off = 0;
+    const size_t idx_bytes = g_batch.idx.size() * sizeof(uint32_t);
+    if (g_vring.ok()) {
+        vring_off = g_vring.alloc(bytes, kVertexBytes);
+        if (g_batch.retained) {
+            uint8_t* out = g_vring.ptr + vring_off;
+            for (const auto& seg : g_batch.segs) {  // the queue's vertices go to the GL buffer: the one copy
+                const size_t n = size_t(seg.second) * kVertexFloats * sizeof(float);
+                std::memcpy(out, seg.first, n);
+                out += n;
+            }
+        } else {
+            std::memcpy(g_vring.ptr + vring_off, g_batch.verts.data(), bytes);
+        }
+        first = GLint(vring_off / kVertexBytes);
+        iring_off = g_iring.alloc(idx_bytes, sizeof(uint32_t));
+        std::memcpy(g_iring.ptr + iring_off, g_batch.idx.data(), idx_bytes);
+    } else if (bytes > kRingBytes) {
         glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(bytes), batch_contiguous(), GL_STREAM_DRAW);
         g_ring_valid = false;
     } else {
@@ -1635,8 +1764,9 @@ void flush_batch(int why) {
         first = GLint(g_ring_used / kVertexBytes);
         g_ring_used += bytes;
     }
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(g_batch.idx.size() * sizeof(uint32_t)), g_batch.idx.data(), GL_STREAM_DRAW);
-    glDrawElementsBaseVertex(GL_TRIANGLES, GLsizei(g_batch.idx.size()), GL_UNSIGNED_INT, nullptr, first);
+    if (!g_vring.ok()) glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(idx_bytes), g_batch.idx.data(), GL_STREAM_DRAW);
+    const void* const index_at = reinterpret_cast<const void*>(iring_off);  // a byte offset into the element buffer
+    glDrawElementsBaseVertex(GL_TRIANGLES, GLsizei(g_batch.idx.size()), GL_UNSIGNED_INT, index_at, first);
     ++g_render_stats.gl_draws;
     if (g_batch.early_z) {
         // Z compare before texturing: pixels the alpha test rejected still update depth. Replay the group without colour and
@@ -1649,11 +1779,15 @@ void flush_batch(int why) {
         const uint32_t cmp0 = g_sh.alpha_cmp.w[0], cmp1 = g_sh.alpha_cmp.w[1];
         glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
         glUniform2ui(g_loc.alpha_cmp, 7u | (7u << 3), 0u);
-        glDrawElementsBaseVertex(GL_TRIANGLES, GLsizei(g_batch.idx.size()), GL_UNSIGNED_INT, nullptr, first);
+        glDrawElementsBaseVertex(GL_TRIANGLES, GLsizei(g_batch.idx.size()), GL_UNSIGNED_INT, index_at, first);
         if (mask >= 0) glColorMask((mask & 7) != 0, (mask & 7) != 0, (mask & 7) != 0, (mask & 8) != 0);
         else g_applied_gen = ~0u;
         glUniform2ui(g_loc.alpha_cmp, cmp0, cmp1);
         if (!g_sh.alpha_cmp.valid) g_applied_gen = ~0u;
+    }
+    if (g_vring.ok()) {
+        g_vring.issued(vring_off, bytes);
+        g_iring.issued(iring_off, idx_bytes);
     }
     batch_forget();
     g_batch.idx.clear();
@@ -1670,6 +1804,7 @@ void batch_add(const DrawCall& call, const State& s) {
                          (g_batch.floats && g_batch.retained != call.retain)))
         flush_batch(kWhySize);
     const bool early_z = needs_replay(s);
+    if (g_batch.open && g_batch.ndraws && g_batch.early_z != early_z) flush_batch(kWhyState);  // the replay is of the whole batch
     if (early_z) {
         // The box of the draw in clip space (a vertex at or behind the eye plane: the whole screen), a little widened.
         float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
@@ -1692,13 +1827,11 @@ void batch_add(const DrawCall& call, const State& s) {
                 }
         if (!g_batch.open) {
             g_batch.open = true;
-            g_batch.gen = s.gen;
         }
         g_batch.boxes.push_back({x0, y0, x1, y1});
     }
     if (!g_batch.open) {
         g_batch.open = true;
-        g_batch.gen = s.gen;
     }
     g_batch.early_z = early_z;
     ++g_batch.ndraws;
@@ -1798,7 +1931,12 @@ static void draw_direct(const DrawCall& call, const State& s) {
             }
     };
     GLint first = 0;
-    if (bytes > kRingBytes) {
+    size_t vring_off = 0;
+    if (g_vring.ok()) {
+        vring_off = g_vring.alloc(bytes, kVertexBytes);
+        fill(g_vring.ptr + vring_off);
+        first = GLint(vring_off / kVertexBytes);
+    } else if (bytes > kRingBytes) {
         oversized.resize(bytes);
         fill(oversized.data());
         glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(bytes), oversized.data(), GL_STREAM_DRAW);
@@ -1857,6 +1995,7 @@ static void draw_direct(const DrawCall& call, const State& s) {
         glUniform2ui(g_loc.alpha_cmp, cmp0, cmp1);
         if (!g_sh.alpha_cmp.valid) g_applied_gen = ~0u;
     }
+    if (g_vring.ok()) g_vring.issued(vring_off, bytes);
 }
 
 float* vertex_storage(Primitive primitive, uint32_t count) {
@@ -1874,6 +2013,7 @@ void draw(const DrawCall& call, const State& s) {
     // GP_SKIP_DRAW=1: the draws are parsed and decoded but not given to GL (isolates the cost of the renderer and the GPU).
     static const bool skip_draw = std::getenv("GP_SKIP_DRAW") != nullptr;
     if (skip_draw) return;
+    if (bench::g_timing && !g_frame_gl_first_ns) g_frame_gl_first_ns = bench::now_ns();
     bench::ScopedNs timer(g_render_stats.draw_ns);
     struct InDraw {
         InDraw() { g_in_draw = true; }
@@ -1920,7 +2060,8 @@ void draw(const DrawCall& call, const State& s) {
         if (s.gen == last_gen) ++g_render_stats.draws_same_state;
         last_gen = s.gen;
     }
-    if (g_batch.open && g_batch.gen != s.gen) flush_batch(kWhyState);  // the state changes below
+    // The queued draws stay queued while the registers change but GL does not: every GL state change below (apply_state,
+    // texture binds and uploads) draws the batch first.
     {
         bench::ScopedNs apply_timer(g_render_stats.apply_ns);
         apply_state(s);
@@ -2158,6 +2299,12 @@ void copy_efb(const CopyRequest& r, const State& s) {
         static uint64_t presented = 0;
         ++g_render_stats.efb_copies_xfb;
         if (++presented % 600 == 0 && gp_trace) print_feature_use();
+        if (bench::g_timing) {
+            bench::frames::Stamp st;
+            st.stream_end = r.stream_end, st.parse_first = r.parse_first_ns, st.parse_end = r.parse_end_ns, st.gl_first = g_frame_gl_first_ns;
+            bench::frames::present(st, gcrecomp::gp::pipeline::counters().sync_ns);
+            g_frame_gl_first_ns = 0;
+        }
         // Blit the copied EFB region to the window and present.
         bench::ScopedNs timer(g_render_stats.swap_ns);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, g_fbo);
@@ -2200,6 +2347,7 @@ void copy_efb(const CopyRequest& r, const State& s) {
         }
         apply_swap_interval();
         SDL_GL_SwapWindow(g_window);
+        if (bench::g_timing) bench::frames::swapped();
         SDL_GetWindowSizeInPixels(g_window, &g_window_w, &g_window_h);
     }
     if (!r.to_xfb) copy_efb_to_memory(s, s.bp[0x52]);
