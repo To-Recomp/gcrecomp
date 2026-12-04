@@ -506,6 +506,34 @@ Live, the same scripted battle and results screen, Zig build, microseconds per d
 GL thread 0.26 / 0.15 on all cores; with two cores and their SMT siblings (`taskset -c 0,1,8,9`) parse 0.41 / 0.36 and GL 0.28 / 0.19.
 The frame timeline fields (`crit_*`) and `gpu_ms` are described in the section above.
 
+## Lighting on the GPU (`GCRECOMP_GPU_LIGHT=1`, experimental, off by default)
+
+The lighting of lit vertices (`light_vertex4`) was a fifth of the parse thread's cycles. With the flag the vertex shader does it: the parse thread
+decodes the vertex colours, transforms position and normal to view space, and writes them (18 floats + 3 per texcoord set instead of the lit colours);
+the lighting state (8 lights, channel controls, ambient and material registers: `pack_lighting`, `LightingUniforms`) goes to the GL thread as a record
+when it changes and to the shader as uniforms; `kVertexShaderLit` repeats `light_vertex()` operation for operation (spot and specular attenuation,
+signed or clamped diffuse, the two clamps, material and ambient sources). The vertex shader needs nothing beyond GLSL 3.30.
+
+* Draws that stay on the CPU path: a traced draw, or with `GCRECOMP_GP_SIMD_LIGHT=0` / `GCRECOMP_GP_COMPACT=0` (counted in `gpulight_fallback_draws`;
+  `gpulight_draws` counts the others). Unlit draws always use the CPU path (their colours are a copy). A batch is of one layout; a change of the
+  lighting state, or of lit against unlit, ends it (gl draw calls a frame: battle 175 / 173 live, results 296 / 348).
+* Where the GPU result can differ from the CPU one: the division and the square root of a light's distance and direction (a GPU may round them within
+  1-2 ulp where the CPU rounds correctly), a shader compiler that fuses a multiply and an add into an FMA (`precise` needs GLSL 4.0; the CPU code is built
+  without FMA contraction), `min`/`max` on NaN (the CPU selects reproduce `std::min`/`std::max`; a GPU `max` may return the other operand), and the
+  vertex shader's linear interpolation of the colour is the same as before. There is no 8-bit quantisation of the lit colour on either path (the CPU
+  path keeps the colours as floats up to the fragment shader). On the radeonsi test machine no difference was measured.
+* Checking: `tools/gpu-light-compare.sh build/gp_replay scene.gprec [every] [outdir]` renders a recording with the CPU lighting (the reference) and with the flag
+  (threads 0, 1, 2) and `tools/frames-diff.py` compares the frames: maximum channel difference, mean absolute difference, share of pixels that differ and
+  that differ by more than 2 steps, the worst frames (difference pictures into outdir, never committed). Acceptance: no channel more than 4 steps off, at
+  most 0.1% of the pixels more than 2 steps off, mean difference at most 0.02. `tests/gp_lighting_golden_test.cpp` compares the shader's arithmetic on the
+  packed uniforms with `light_vertex` (bit for bit); `tests/gp_render_check.cpp` (needs GL, not in ctest) lights a triangle in the shader and on the CPU
+  for 40 random setups and compares the pixels.
+* Measured (Ryzen 7 9800X3D, RX 7800 XT, Zig build, scripted battle and results screen): the 40 recorded frames of both scenes are bit-identical to the
+  CPU lighting (max difference 0, in threads 0, 1 and 2). Replay, one thread, per draw: lighting 520 instructions / 327 cycles -> 147 / 89; all
+  3992 -> 3591 instructions, 2125 -> 1953 cycles; GL draw calls 60 000 -> 73 000 a second, GL thread +27% (uniform uploads, more batches); GPU time of a
+  frame 1.29 -> 1.30 ms. Live, microseconds per draw, flag off / on: parse 0.268 / 0.234 (all cores), 0.356 / 0.311 (two cores with SMT siblings);
+  GL thread 0.150 / 0.157 and 0.187 / 0.191; process CPU 71% / 68% and 91% / 84% in the battle; 60 fps both ways.
+
 ## Watching a game you are playing: `tools/perf-watch.py`
 
 When the slow moment is somewhere a script cannot reach (a long route from a save, a cutscene), play it yourself and let
