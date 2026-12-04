@@ -264,26 +264,46 @@ void unpack_rgba8(uint32_t packed, float out[4]) {
 
 class Parser {
 public:
-    bool idle() const { return buf_.empty(); }
+    bool idle() const { return buf_size_ == 0; }
     void feed(const uint8_t* data, size_t n) {
-        buf_.insert(buf_.end(), data, data + n);
+        // The stores of the game arrive a few bytes at a time (the write-gather pipe: 1 to 8): a loop beats a library call.
+        if (buf_size_ + n > buf_cap_) grow(buf_size_ + n);
+        uint8_t* dst = buf_.get() + buf_size_;
+        if (n <= 16) {
+            for (size_t i = 0; i < n; ++i) dst[i] = data[i];
+        } else {
+            std::memcpy(dst, data, n);
+        }
+        buf_size_ += n;
         for (size_t i = 0; i < n; ++i) raw_[raw_pos_++ & 255] = data[i];
         // A vertex command or XF load arrives a store at a time: do not decode its layout again until the bytes
         // the last attempt said it needs are there.
-        if (buf_.size() < want_) return;
+        if (buf_size_ < want_) return;
         size_t pos = 0;
-        while (pos < buf_.size()) {
-            const size_t used = parse_one(buf_.data() + pos, buf_.size() - pos);
+        while (pos < buf_size_) {
+            const size_t used = parse_one(buf_.get() + pos, buf_size_ - pos);
             if (used == 0) break;
             want_ = 0;
             remember(buf_[pos], used);
             pos += used;
         }
-        if (pos) buf_.erase(buf_.begin(), buf_.begin() + pos);
+        if (pos) {
+            buf_size_ -= pos;
+            if (buf_size_) std::memmove(buf_.get(), buf_.get() + pos, buf_size_);
+        }
     }
 
 private:
-    std::vector<uint8_t> buf_;
+    std::unique_ptr<uint8_t[]> buf_;  // the bytes of the command being received (and any that follow it)
+    size_t buf_size_ = 0, buf_cap_ = 0;
+    void grow(size_t need) {
+        size_t cap = buf_cap_ ? buf_cap_ : 4096;
+        while (cap < need) cap *= 2;
+        std::unique_ptr<uint8_t[]> bigger(new uint8_t[cap]);
+        if (buf_size_) std::memcpy(bigger.get(), buf_.get(), buf_size_);
+        buf_ = std::move(bigger);
+        buf_cap_ = cap;
+    }
     size_t want_ = 0;  // bytes the command at the head of buf_ needs (set by an incomplete parse_one), 0 = unknown
     int dl_depth_ = 0;
 
@@ -295,20 +315,16 @@ private:
         if ((addr < kXfLights + 128 && addr + count > kXfLights) || (addr < kXfColorCtrl0 + 4 && addr + count > kXfAmbient0)) light_valid_ = false;
     }
 
-    // The layout of the last draw, reused while the registers it is made from are unchanged (a draw command follows
-    // thousands of others with the same vertex format).
-    Layout layout_cache_;
-    uint32_t layout_key_[5] = {};
-    bool layout_valid_ = false;
+    // The layout of each vertex format, kept while the registers it is made from are unchanged (a draw command follows
+    // thousands of others with the same vertex format): cp_write() drops the ones a changed VCD or VAT register belongs to.
+    Layout layout_cache_[8];
+    bool layout_valid_[8] = {};
     const Layout& cached_layout(uint32_t fmt) {
-        const State& st = g_state;
-        const uint32_t key[5] = {st.vcd_lo, st.vcd_hi, st.vat[0][fmt], st.vat[1][fmt], st.vat[2][fmt]};
-        if (!layout_valid_ || layout_cache_.fmt != fmt || std::memcmp(key, layout_key_, sizeof key) != 0) {
-            layout_cache_ = make_layout(st, fmt);
-            std::memcpy(layout_key_, key, sizeof key);
-            layout_valid_ = true;
+        if (!layout_valid_[fmt]) {
+            layout_cache_[fmt] = make_layout(g_state, fmt);
+            layout_valid_[fmt] = true;
         }
-        return layout_cache_;
+        return layout_cache_[fmt];
     }
 
     // Returns the number of bytes consumed, or 0 when the command is not complete yet.
@@ -460,13 +476,19 @@ private:
     void cp_write(uint8_t reg, uint32_t value) {
         ++g_stats.cp_writes;
         State& s = g_state;
+        auto set = [&](uint32_t& reg_value, bool all_formats, uint32_t fmt) {
+            if (reg_value == value) return;
+            reg_value = value;
+            if (all_formats) std::memset(layout_valid_, 0, sizeof layout_valid_);
+            else layout_valid_[fmt] = false;
+        };
         if (reg == 0x30) s.matidx_a = value;
         else if (reg == 0x40) s.matidx_b = value;
-        else if (reg == 0x50) s.vcd_lo = value;
-        else if (reg == 0x60) s.vcd_hi = value;
-        else if (reg >= 0x70 && reg < 0x78) s.vat[0][reg - 0x70] = value;
-        else if (reg >= 0x80 && reg < 0x88) s.vat[1][reg - 0x80] = value;
-        else if (reg >= 0x90 && reg < 0x98) s.vat[2][reg - 0x90] = value;
+        else if (reg == 0x50) set(s.vcd_lo, true, 0);
+        else if (reg == 0x60) set(s.vcd_hi, true, 0);
+        else if (reg >= 0x70 && reg < 0x78) set(s.vat[0][reg - 0x70], false, reg - 0x70);
+        else if (reg >= 0x80 && reg < 0x88) set(s.vat[1][reg - 0x80], false, reg - 0x80);
+        else if (reg >= 0x90 && reg < 0x98) set(s.vat[2][reg - 0x90], false, reg - 0x90);
         else if (reg >= 0xA0 && reg < 0xB0) s.array_base[reg - 0xA0] = value & 0x03FFFFFF;
         else if (reg >= 0xB0) s.array_stride[reg - 0xB0] = value & 0xFF;
     }
