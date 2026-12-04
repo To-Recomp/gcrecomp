@@ -88,7 +88,7 @@ void present(const Stamp& s, uint64_t sync_ns) {
         auto add = [](std::atomic<uint64_t>& a, uint64_t v) { a.store(a.load(std::memory_order_relaxed) + v, std::memory_order_relaxed); };
         auto pos = [](uint64_t a, uint64_t b) { return a > b ? a - b : uint64_t(0); };  // a - b, not below 0
         add(g_sums.frames, 1);
-        add(g_sums.guest, pos(r.t_end, r.t_prev_end));
+        add(g_sums.guest, std::min<uint64_t>(pos(r.t_end, r.t_prev_end), 1000000000ull));  // a load or a pause is not a frame: capped at 1 s
         add(g_sums.wait, r.wait_ns);
         add(g_sums.parse, pos(r.parse_end, r.t_end));
         add(g_sums.gl, pos(gl_end, r.parse_end));
