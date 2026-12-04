@@ -21,6 +21,26 @@
 #include <intrin.h>
 #endif
 
+// Fused multiply-add of the fmadd family: std::fma on the double values. On the baseline x86-64 target the prebuilt game uses,
+// std::fma is a software routine (about 20 times the cost of the instruction). When the processor has FMA3
+// (g_gcrecomp_hw_fma, decided once at start-up: GCRECOMP_HW_FMA=0 turns it off) the hardware instruction is used instead, through
+// inline assembly so no -mfma is needed. Same result bit for bit: for finite inputs the fused result is defined by IEEE 754 and
+// both compute it exactly; any input that is not finite gives a result that is not finite (or the hardware's result is an
+// overflow to infinity), and those go to std::fma, so NaN payloads and signs are the software routine's, as before.
+extern bool g_gcrecomp_hw_fma;
+inline double ppc_fma(double a, double b, double c) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (__builtin_expect(g_gcrecomp_hw_fma, 1)) {
+        double r = a;
+        __asm__("vfmadd213sd %2, %1, %0" : "+x"(r) : "x"(b), "x"(c));  // r = b * r + c
+        uint64_t bits;
+        std::memcpy(&bits, &r, sizeof bits);
+        if (__builtin_expect(((bits >> 52) & 0x7FF) != 0x7FF, 1)) return r;
+    }
+#endif
+    return std::fma(a, b, c);
+}
+
 // Count Leading Zeros (Word) - PowerPC cntlzw instruction
 // Returns the number of leading zero bits in a 32-bit value (0-32).
 inline uint32_t PPC_CNTLZW(uint32_t val) {
@@ -101,12 +121,28 @@ enum PSQ_Type : uint32_t {
     PSQ_TYPE_S16   = 7,
 };
 
+// The quantized loads and stores are one call each in the game's vertex and matrix code (thousands of sites): inlined even at -O1,
+// where the compiler would leave them as calls (2-3% of the guest thread in a battle).
+#if defined(__GNUC__) || defined(__clang__)
+#define GCRECOMP_PSQ_INLINE __attribute__((always_inline))
+#else
+#define GCRECOMP_PSQ_INLINE
+#endif
+
 // The scale fields of a GQR are 6-bit two's complement exponents: a load divides by 2^scale, a store multiplies.
 // 2^e for e in -32..31 is a float with a zero mantissa and the biased exponent 127 + e: built from its bits, since
 // every quantized load and store of the game's vertex and matrix code asks for one and std::ldexp is a library call
 // (a software one on the baseline x86-64 target the prebuilt game uses).
 inline float psq_scale(uint32_t field) {
     const uint32_t bits = static_cast<uint32_t>(127 + (static_cast<int>((field & 0x3Fu) ^ 0x20u) - 0x20)) << 23;
+    float f;
+    memcpy(&f, &bits, sizeof f);
+    return f;
+}
+
+// 1 / psq_scale(field) = 2^-e: exact, so also built from its bits (no divide per quantized load).
+inline float psq_inv_scale(uint32_t field) {
+    const uint32_t bits = static_cast<uint32_t>(127 - (static_cast<int>((field & 0x3Fu) ^ 0x20u) - 0x20)) << 23;
     float f;
     memcpy(&f, &bits, sizeof f);
     return f;
@@ -139,7 +175,7 @@ inline uint32_t psq_quant(float v, uint32_t type, float mul) {
 
 inline uint32_t psq_elem_size(uint32_t type) { return (type == PSQ_TYPE_U8 || type == PSQ_TYPE_S8) ? 1 : (type == PSQ_TYPE_FLOAT ? 4 : 2); }
 
-inline uint32_t psq_read_raw(gcrecomp::Memory& mem, uint32_t addr, uint32_t type) {
+GCRECOMP_PSQ_INLINE inline uint32_t psq_read_raw(gcrecomp::Memory& mem, uint32_t addr, uint32_t type) {
     switch (psq_elem_size(type)) {
         case 1: return mem.read8(addr);
         case 2: return mem.read16(addr);
@@ -147,7 +183,7 @@ inline uint32_t psq_read_raw(gcrecomp::Memory& mem, uint32_t addr, uint32_t type
     }
 }
 
-inline float psq_load_elem(gcrecomp::Memory& mem, uint32_t addr, uint32_t type, float inv_scale) {
+GCRECOMP_PSQ_INLINE inline float psq_load_elem(gcrecomp::Memory& mem, uint32_t addr, uint32_t type, float inv_scale) {
     // Types 1-3 are reserved; the hardware treats them as float.
     if (type < PSQ_TYPE_U8) {
         const uint32_t raw = mem.read32(addr);
@@ -158,20 +194,20 @@ inline float psq_load_elem(gcrecomp::Memory& mem, uint32_t addr, uint32_t type, 
     return psq_dequant(psq_read_raw(mem, addr, type), type, inv_scale);
 }
 
-inline float psq_load_one(gcrecomp::Memory& mem, uint32_t addr, uint32_t gqr) {
+GCRECOMP_PSQ_INLINE inline float psq_load_one(gcrecomp::Memory& mem, uint32_t addr, uint32_t gqr) {
     const uint32_t type = (gqr >> 16) & 0x7;
-    return psq_load_elem(mem, addr, type, 1.0f / psq_scale((gqr >> 24) & 0x3F));
+    return psq_load_elem(mem, addr, type, psq_inv_scale((gqr >> 24) & 0x3F));
 }
 
-inline void psq_load_pair(gcrecomp::Memory& mem, float* ps0, float* ps1, uint32_t addr, uint32_t gqr) {
+GCRECOMP_PSQ_INLINE inline void psq_load_pair(gcrecomp::Memory& mem, float* ps0, float* ps1, uint32_t addr, uint32_t gqr) {
     const uint32_t type = (gqr >> 16) & 0x7;
-    const float inv = 1.0f / psq_scale((gqr >> 24) & 0x3F);
+    const float inv = psq_inv_scale((gqr >> 24) & 0x3F);
     const uint32_t step = type < PSQ_TYPE_U8 ? 4 : psq_elem_size(type);
     *ps0 = psq_load_elem(mem, addr, type, inv);
     *ps1 = psq_load_elem(mem, addr + step, type, inv);
 }
 
-inline void psq_store_elem(gcrecomp::Memory& mem, float val, uint32_t addr, uint32_t type, float mul) {
+GCRECOMP_PSQ_INLINE inline void psq_store_elem(gcrecomp::Memory& mem, float val, uint32_t addr, uint32_t type, float mul) {
     if (type < PSQ_TYPE_U8) {
         uint32_t raw;
         memcpy(&raw, &val, 4);
@@ -185,7 +221,7 @@ inline void psq_store_elem(gcrecomp::Memory& mem, float val, uint32_t addr, uint
     }
 }
 
-inline void psq_store_one(gcrecomp::Memory& mem, float val, uint32_t addr, uint32_t gqr) {
+GCRECOMP_PSQ_INLINE inline void psq_store_one(gcrecomp::Memory& mem, float val, uint32_t addr, uint32_t gqr) {
     psq_store_elem(mem, val, addr, gqr & 0x7, psq_scale((gqr >> 8) & 0x3F));
 }
 
@@ -193,7 +229,7 @@ inline void psq_store_one(gcrecomp::Memory& mem, float val, uint32_t addr, uint3
 // of a paired store goes to the same address rather than the next one.
 inline uint32_t psq_next_addr(uint32_t addr, uint32_t step) { return addr == 0xCC008000u ? addr : addr + step; }
 
-inline void psq_store_pair(gcrecomp::Memory& mem, float v0, float v1, uint32_t addr, uint32_t gqr) {
+GCRECOMP_PSQ_INLINE inline void psq_store_pair(gcrecomp::Memory& mem, float v0, float v1, uint32_t addr, uint32_t gqr) {
     const uint32_t type = gqr & 0x7;
     const float mul = psq_scale((gqr >> 8) & 0x3F);
     const uint32_t step = type < PSQ_TYPE_U8 ? 4 : psq_elem_size(type);
