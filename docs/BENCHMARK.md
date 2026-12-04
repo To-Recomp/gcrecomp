@@ -434,6 +434,40 @@ What the profile found and what changed:
 Replay of the recorded battle: 5.8 ms/frame wall and 7.7 ms/frame CPU with `GCRECOMP_GP_THREADS=2`, as before: a replay has no
 guest and is limited by the parse thread, so these changes show in the live runs.
 
+## A weak machine: batches, upload, lighting, and the frame timeline (GCRECOMP_BENCH fields)
+
+A laptop with an Intel Core i3-1115G4 (2 cores / 4 threads, Mesa iris) measured, in the heavy cutscene frames (16 700 draws, 141 000
+vertices, 34 fps): parse 12.8 ms, GL thread 10.3 ms of which 5.8 ms flushing 165 batches (35 us each: the driver), the guest waiting 6 ms,
+and 150% process CPU on two cores. What was changed, with what a replay of the late-game battle (11 500 draws, 108 000 vertices a frame)
+and of the results screen on the development machine (Ryzen 7 9800X3D, RX 7800 XT) shows; `tools/frames-compare.sh` with
+`GCRECOMP_REF_BIN` (the commit before) found no frame and no vertex checksum different, with the threads 0, 1 and 2:
+
+| per frame | before | after | switch to go back |
+| --- | --- | --- | --- |
+| GL draw calls, battle / results | 383 / 403 | 170 / 296 | `GCRECOMP_GL_EAGER_FLUSH=1` |
+| user cycles, one thread (`GCRECOMP_GP_THREADS=0`), battle / results | 37.2 M / 31.2 M | 33.4 M / 27.7 M | |
+| user cycles, two stages, battle / results | 39.6 M / 33.3 M | 38.2 M / 31.1 M | |
+| instructions, battle / results | 143 M / 117 M | 124 M / 102 M | |
+| parse thread, battle replay | 71% of a core | 65% | `GCRECOMP_GP_SIMD_LIGHT=0` |
+
+* A batch is ended when GL state changes, not when a register changes: lighting and matrix registers (the parse thread's) and TEV writes
+  that repeat a value used to end it. Every GL state change (state, uniforms, texture binds and uploads) draws the batch first.
+* With GL_ARB_buffer_storage the vertices and indices are written into persistent coherent mappings (32 MB and 8 MB rings in segments,
+  a fence behind the draws of a segment when the write position leaves it): no glBufferData, glMapBufferRange or glUnmapBuffer per
+  batch. `GCRECOMP_GL_PERSISTENT=0` is the old path. Where a driver's calls are as cheap as the RX 7800 XT's (2.6 us a batch) this
+  changes little; the laptop's 35 us a batch is where it should show.
+* `light_vertex4()` lights four vertices at a time with SSE2, bit for bit (`tests/gp_lighting_golden_test.cpp`).
+* The bench line has `gpu_ms` (GPU time of a frame's draws, GL timer queries), `ring_waits`/`ringwait_ms` and the frame timeline:
+  `crit_guest_ms` (the guest's time between the end of one frame's commands and the next's), `crit_wait_ms` (of which it waited in
+  GXDrawDone and the other syncs), `crit_parse_ms` and `crit_gl_ms` (how long after the guest wrote the last command of a frame the parse
+  thread, then the GL thread, still worked on it), `overlap_ms` (parse and GL on the same frame at once), `ahead_ms` (the parse thread
+  began the frame before the guest ended it), `crit_swap_ms`, `crit_lat_ms` (last command written to frame submitted). F10 bundles
+  list the last 128 frames' timestamps as `[TIMELINE]` lines in diag.txt. A frame is guest-bound when crit_parse_ms + crit_gl_ms is
+  small, and pipeline-bound when it is large (the guest then waits: crit_wait_ms).
+* The EFB is rendered at its native 640x480 and scaled to the window by the present blit: the window size does not change the fill cost
+  of the draws. The TEV is one fragment shader that loops over the stages in uniforms (a blended layer costs the same on a weak GPU
+  whatever the stages); `gpu_ms` says whether a slow second is the GPU.
+
 ## Watching a game you are playing: `tools/perf-watch.py`
 
 When the slow moment is somewhere a script cannot reach (a long route from a save, a cutscene), play it yourself and let

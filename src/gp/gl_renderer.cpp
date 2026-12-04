@@ -2107,6 +2107,13 @@ void draw(const DrawCall& call, const State& s) {
     }
     // The queued draws stay queued while the registers change but GL does not: every GL state change below (apply_state,
     // texture binds and uploads) draws the batch first.
+    // GCRECOMP_GL_EAGER_FLUSH=1: the old behaviour, a change of the register state ends the batch whether GL sees a change or not (A/B).
+    static const bool eager = std::getenv("GCRECOMP_GL_EAGER_FLUSH") && std::atoi(std::getenv("GCRECOMP_GL_EAGER_FLUSH")) != 0;
+    if (eager) {
+        static uint32_t batch_gen = ~0u;
+        if (g_batch.open && batch_gen != s.gen) flush_batch(kWhyState);
+        batch_gen = s.gen;
+    }
     {
         bench::ScopedNs apply_timer(g_render_stats.apply_ns);
         apply_state(s);

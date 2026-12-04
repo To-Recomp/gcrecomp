@@ -1055,6 +1055,7 @@ private:
             for (int i = 0; i < 4; ++i) unlit_source[c][i] = ((i < 3 ? cc : ac) & 1) ? &color[c][i] : &mat_color[c][i];
         }
         uint32_t tex_mtx_own[8];
+        static const bool g_simd_light = !std::getenv("GCRECOMP_GP_SIMD_LIGHT") || std::atoi(std::getenv("GCRECOMP_GP_SIMD_LIGHT")) != 0;  // =0: the scalar lighting (A/B)
         float lq_color[4][2][4], lq_view[4][3], lq_nrm[4][3];  // vertices waiting to be lit
         float* lq_out[4];
         int nq = 0;
@@ -1135,7 +1136,7 @@ private:
             float(*const shaded)[4] = reinterpret_cast<float(*)[4]>(out + 4);
             float view_nrm[3] = {0, 0, 0};
             if (lit || trace) transform_normal(s.xf, pos_mtx, nrm, view_nrm);
-            if (lit && !trace) {
+            if (lit && !trace && g_simd_light) {
                 // Four vertices are lit at a time (light_vertex4); the traces below want the result of this one at once.
                 // Element by element: the values were just stored one float at a time, and a wider load of them cannot be forwarded.
                 for (int c = 0; c < 2; ++c)
