@@ -339,3 +339,27 @@ Not done (measured leads): `fmadds` through software `fma` (4.4% still), `ldexp`
 decode and lighting (21% + 13%), `memmove`/`memcpy` of the parser's buffers (10%). With the display at 144 Hz and vsync on (the
 owner's setting) the swap may cost more than here: `GCRECOMP_BENCH_VSYNC=1` keeps vsync in a benchmark run; not measured on his
 compositor.
+
+## Vertex decode and lighting (late-game battle, recorded and live)
+
+`GP_RECORD` of the late-game battle (`tos-battle-late.txt`, 40 frames, 11 467 draws and 108 000 vertices a frame, almost all of them
+indexed 16-bit position, normal and texcoord, lit by one light) and `tools/gp_replay` (16-core Ryzen 9800X3D, RX 7800 XT, clang -O3, baseline
+x86-64; medians of 21 loops; the timers of `GCRECOMP_BENCH` are on in a replay, about 1 ms a frame):
+
+| | total ms/frame | parse (decode + renderer) | renderer | decode | read-back wait (GPU) | user cycles of 10 loops |
+| --- | --- | --- | --- | --- | --- | --- |
+| before | 12.10 | 8.03 | 2.31 | 5.72 | 2.68 | 23.3 G |
+| after | 9.62 | 5.79 | 2.22 | 3.57 | 2.72 | 15.0 G |
+
+`gp_replay --hash` prints a checksum of every vertex handed to the renderer (any NaN counts as one value): identical before and after
+(`41d8f26734109443`), and the ten frames of `GP_SHOT_EVERY=4` are byte-identical PPMs. `tests/gp_vertex_golden_test.cpp` pins the same for random
+vertex formats, XF state (also changed between draws) and primitives.
+
+Live (the same battle, `tools/benchmark.py --game`, gamescope headless on the RX 7800 XT, battle segment, 600 000 to 660 000 draws a second;
+this box holds 60 fps either way, so the cost is read from `parse_ms` per draw and the main thread's CPU): `parse_ms` per draw 0.72-0.73 us to
+0.51 us, main thread CPU 80-85% to 61-66% (results screen 70-73% to 56-58%).
+
+What the profile of the replay still shows: the decode loop itself (`Parser::draw`, about 40% of the decode) and `light_vertex`
+(about 20%), the two divides of the depth (`cz / cw`, then `/ 16777215`: a dependent chain, not replaceable by a multiply without changing bits),
+the upload of the vertices to GL (one memcpy per batch) and the `GCRECOMP_BENCH` clocks. What is not here is the generated code's `fmadds` (software `fma` in the baseline x86-64 build).
+
