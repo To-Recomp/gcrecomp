@@ -180,6 +180,14 @@ void Memory::tick_slow(uint32_t addr) const {
 
 void Memory::guard_read_slow(uint32_t off, uint32_t len) const {
     if (!read_guard_hook) return;
+    // The page bits first, without the lock: translate_impl() comes here for every host pointer while a copy is pending.
+    {
+        const uint32_t pg = off >> PAGE_SHIFT, last = (off + len - 1) >> PAGE_SHIFT;
+        if (!guard_overflow.load(std::memory_order_relaxed) && last < 512 * 64 &&
+            !((guard_pages[pg >> 6].load(std::memory_order_relaxed) >> (pg & 63)) & 1) &&
+            !(last != pg && ((guard_pages[last >> 6].load(std::memory_order_relaxed) >> (last & 63)) & 1)))
+            return;
+    }
     bool hit = false;
     {
         auto& lock = const_cast<std::atomic_flag&>(guard_lock);

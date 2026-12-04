@@ -303,7 +303,13 @@ struct Memory {
     uint32_t* page_stamp = nullptr;  // one per page of RAM
     void stamp_page(uint32_t page) { std::atomic_ref<uint32_t>(page_stamp[page]).store(write_clock.load(std::memory_order_relaxed), std::memory_order_relaxed); }
     // Starts a new epoch and returns its clock: stores from now on compare >= the returned value.
-    uint32_t advance_clock() { return write_clock.fetch_add(1, std::memory_order_relaxed) + 1; }
+    // One thread advances it (the one that validates, the GP's GL thread): a load and a store, not a locked add (the guest threads
+    // only read it, when they stamp).
+    uint32_t advance_clock() {
+        const uint32_t next = write_clock.load(std::memory_order_relaxed) + 1;
+        write_clock.store(next, std::memory_order_relaxed);
+        return next;
+    }
     // Stamps the pages of [addr, addr+len) (any guest address of RAM; others are ignored).
     void mark_written(uint32_t addr, uint32_t len);
     // True when a store may have touched [addr, addr+len) at or after `clock` (also when the range is not RAM).
