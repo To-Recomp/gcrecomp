@@ -11,6 +11,7 @@
 #include "gp_record.h"
 #include "input.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <memory>
 #include <string>
@@ -26,7 +27,7 @@ bool init(const Config& config) {
     g_graphics = renderer::init(config.window_width, config.window_height, config.screenshot_dir, config.max_screenshots);
     g_wgp_write = &wgp_write;
     g_gp_sync = [] {
-        if (g_graphics) renderer::flush_copies();
+        if (g_graphics) run_on_render_thread([](void*) { renderer::flush_copies(); }, nullptr);
     };
     if (g_graphics) {
         std::string data_dir = config.data_dir ? config.data_dir : "";
@@ -38,6 +39,15 @@ bool init(const Config& config) {
         renderer::attach_settings(*g_settings, config.manifest);
     }
     record::configure_from_env();
+    if (g_graphics) {
+        // GCRECOMP_GP_THREADS=0: parse, decode and draw on the guest thread, as before (A/B comparisons, bisecting).
+        const char* t = std::getenv("GCRECOMP_GP_THREADS");
+        if (!t || std::atoi(t) != 0) {
+            size_t mb = 8;
+            if (const char* r = std::getenv("GCRECOMP_GP_RING_MB")) mb = size_t(std::max(1, std::atoi(r)));
+            start_pipeline(mb << 20);
+        }
+    }
     bench::start();
     return g_graphics;
 }
@@ -45,6 +55,7 @@ bool init(const Config& config) {
 void shutdown() {
     g_wgp_write = nullptr;
     g_gp_sync = nullptr;
+    stop_pipeline();
     if (g_graphics) {
         input::shutdown();
         renderer::shutdown();

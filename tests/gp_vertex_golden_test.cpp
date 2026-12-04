@@ -7,6 +7,7 @@
 // specialised. XF state is also changed between draws (XF loads of lights and controls, indexed loads) so a cache of
 // anything derived from it that is not invalidated shows. Built with -ffp-contract=off (CMakeLists.txt): a fused
 // multiply-add would change the bits.
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -49,6 +50,9 @@ void draw(const DrawCall& call, const State&) {
     }
 }
 void copy_efb(const CopyRequest&, const State&) {}
+void acquire_context() {}
+void release_context() {}
+void idle_tick() {}
 bool pump_events() { return true; }
 }  // namespace gcrecomp::gp::renderer
 
@@ -75,7 +79,17 @@ static uint32_t fbits(float f) {
     return v;
 }
 
+// The vertex description registers as the generator has written them: the parser's own copy is another thread's business.
+static struct {
+    uint32_t vcd_lo = 0, vcd_hi = 0, vat[3][8] = {};
+} g_regs;
+
 static void cp(Bytes& b, uint8_t reg, uint32_t value) {
+    if (reg == 0x50) g_regs.vcd_lo = value;
+    else if (reg == 0x60) g_regs.vcd_hi = value;
+    else if (reg >= 0x70 && reg < 0x78) g_regs.vat[0][reg - 0x70] = value;
+    else if (reg >= 0x80 && reg < 0x88) g_regs.vat[1][reg - 0x80] = value;
+    else if (reg >= 0x90 && reg < 0x98) g_regs.vat[2][reg - 0x90] = value;
     b.push_back(0x08);
     b.push_back(reg);
     put32(b, value);
@@ -169,7 +183,7 @@ static void random_format(Bytes& s, uint32_t fmt) {
 
 // Bytes a draw command carries for the layout (VCD/VAT of the State), computed from the register values like the hardware does.
 static uint32_t vertex_size(uint32_t fmt) {
-    const State& st = g_state;
+    const auto& st = g_regs;
     auto comp = [](uint32_t f) { return f <= 1 ? 1u : f <= 3 ? 2u : 4u; };
     auto col = [](uint32_t f) { return f == 0 ? 2u : f == 1 ? 3u : f == 2 ? 4u : f == 3 ? 2u : f == 4 ? 3u : 4u; };
     auto attr = [](uint32_t mode, uint32_t direct) { return mode == 1 ? direct : mode == 2 ? 1u : mode == 3 ? 2u : 0u; };
@@ -186,27 +200,45 @@ static uint32_t vertex_size(uint32_t fmt) {
     return size;
 }
 
-int main() {
-    if (!g_mem.init()) {
-        std::fprintf(stderr, "no guest memory\n");
-        return 1;
+// The stream goes to the parser in pieces of random sizes (1 to 11 bytes, as the write-gather pipe delivers it, or whole), with its own
+// random numbers so the data does not depend on the mode.
+static uint32_t g_chunk_rng = 99;
+static bool g_chunked = false;
+static void send(const Bytes& b) {
+    if (!g_chunked) {
+        feed(b.data(), b.size());
+        return;
     }
-    uint8_t* arr = g_mem.translate(0x80000000u | kArrayPhys);
-    for (uint32_t i = 0; i < 17u * 0x10000; ++i) arr[i] = uint8_t(next());
-    // Arrays of floats where a float is read (positions, normals, texcoords): keep some structure by writing floats at the starts.
-    for (uint32_t i = 0; i < 0x10000 / 4; ++i) {
-        uint32_t w = fbits(fl(-8, 8));
-        for (int a = 0; a < 16; ++a)
-            for (int k = 0; k < 4; ++k) arr[a * 0x10000 + i * 4 + k] = uint8_t(w >> (24 - 8 * k));
+    for (size_t pos = 0; pos < b.size();) {
+        g_chunk_rng = g_chunk_rng * 1664525u + 1013904223u;
+        const size_t n = std::min<size_t>(1 + ((g_chunk_rng >> 8) % 11), b.size() - pos);
+        feed(b.data() + pos, n);
+        pos += n;
     }
+}
+
+static uint32_t g_rng_start;
+
+// One run of every scene; returns the checksum.
+static bool run(bool threaded, bool chunked, size_t ring_bytes, uint64_t* hash_out) {
+    g_rng = g_rng_start;
+    g_hash = 1469598103934665603ull;
+    g_draws = g_vertices = 0;
+    g_chunked = chunked;
+    g_chunk_rng = 99;
+    g_regs = {};
     reset();
     g_graphics = true;
     std::memset(g_mem.hw_regs, 0, sizeof(g_mem.hw_regs));
+    if (threaded && !start_pipeline(ring_bytes)) {
+        std::fprintf(stderr, "FAIL: cannot start the render thread\n");
+        return false;
+    }
     for (int scene = 0; scene < 600; ++scene) {
         Bytes s;
         uint32_t pos_stride;
         random_scene(s, pos_stride);
-        feed(s.data(), s.size());
+        send(s);
         for (int round = 0; round < 6; ++round) {
             s.clear();
             const uint32_t fmt = rnd(8);
@@ -224,7 +256,7 @@ int main() {
                 s.push_back(0x38);
                 put32(s, (rnd(4) << 16) | (15u << 12) | (0x600 + light * 16));
             }
-            feed(s.data(), s.size());
+            send(s);
             for (int d = 0; d < 4; ++d) {
                 s.clear();
                 const uint32_t prims[7] = {kQuads, kTriangles, kTriangleStrip, kTriangleFan, kLines, kLineStrip, kPoints};
@@ -234,27 +266,62 @@ int main() {
                 s.push_back(uint8_t(0x80 | (uint32_t(prim) << 3) | fmt));
                 put16(s, count);
                 for (uint32_t i = 0; i < count * vsize; ++i) s.push_back(uint8_t(next()));
-                feed(s.data(), s.size());
+                send(s);
                 if (d == 1 && (round & 1)) {
                     // The channel control of the lit draws changes between two draws of one format.
                     s.clear();
                     xf(s, 0x100E + rnd(4), {next() & 0x7FFF});
-                    feed(s.data(), s.size());
+                    send(s);
                 }
             }
         }
     }
-    const uint64_t expected = 0xc26f650c56f1235aull;
-    std::printf("draws %llu vertices %llu unknown %llu hash %016llx\n", (unsigned long long)g_draws, (unsigned long long)g_vertices,
-                (unsigned long long)g_stats.unknown_commands, (unsigned long long)g_hash);
+    sync_pipeline();
+    if (threaded) stop_pipeline();
     if (g_stats.unknown_commands != 0) {
         std::fprintf(stderr, "FAIL: unknown commands\n");
+        return false;
+    }
+    *hash_out = g_hash;
+    return true;
+}
+
+int main() {
+    if (!g_mem.init()) {
+        std::fprintf(stderr, "no guest memory\n");
         return 1;
     }
-    if (g_hash != expected) {
-        std::fprintf(stderr, "FAIL: checksum %016llx, expected %016llx\n", (unsigned long long)g_hash, (unsigned long long)expected);
-        return 1;
+    uint8_t* arr = g_mem.translate(0x80000000u | kArrayPhys);
+    for (uint32_t i = 0; i < 17u * 0x10000; ++i) arr[i] = uint8_t(next());
+    // Arrays of floats where a float is read (positions, normals, texcoords): keep some structure by writing floats at the starts.
+    for (uint32_t i = 0; i < 0x10000 / 4; ++i) {
+        uint32_t w = fbits(fl(-8, 8));
+        for (int a = 0; a < 16; ++a)
+            for (int k = 0; k < 4; ++k) arr[a * 0x10000 + i * 4 + k] = uint8_t(w >> (24 - 8 * k));
     }
+    g_rng_start = g_rng;
+    const uint64_t expected = 0xc26f650c56f1235aull;
+    struct Mode {
+        const char* name;
+        bool threaded, chunked;
+        size_t ring;
+    };
+    // Synchronous (the old path), on the render thread with a ring of 1 MB, and on the render thread with the smallest ring, which
+    // makes the producer wait for room all the time and the ring wrap.
+    const Mode modes[] = {{"synchronous", false, false, 0}, {"synchronous, chunked", false, true, 0}, {"render thread", true, false, 1 << 20},
+                          {"render thread, chunked", true, true, 1 << 20}, {"render thread, 64 KB ring", true, true, 1 << 16}};
+    int failed = 0;
+    for (const Mode& m : modes) {
+        uint64_t h = 0;
+        if (!run(m.threaded, m.chunked, m.ring, &h)) return 1;
+        std::printf("%-26s draws %llu vertices %llu hash %016llx\n", m.name, (unsigned long long)g_draws, (unsigned long long)g_vertices,
+                    (unsigned long long)h);
+        if (h != expected) {
+            std::fprintf(stderr, "FAIL (%s): checksum %016llx, expected %016llx\n", m.name, (unsigned long long)h, (unsigned long long)expected);
+            ++failed;
+        }
+    }
+    if (failed) return 1;
     std::printf("gp_vertex_golden_test: ok\n");
     return 0;
 }

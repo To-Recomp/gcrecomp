@@ -9,7 +9,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <mutex>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -28,6 +30,7 @@
 #include "gl_loader.h"
 #include "gp_decode.h"
 #include "gp_internal.h"
+#include "gp_pipeline.h"
 #include "texture_variants.h"
 #include "input.h"
 #include "diag.h"
@@ -52,11 +55,14 @@ SDL_Window* g_window = nullptr;
 SDL_GLContext g_context = nullptr;
 int g_window_w = 0, g_window_h = 0;
 bool g_closed = false;
+std::mutex g_overlay_mutex;                 // the overlay (Dear ImGui) is fed events by the window thread and drawn by the render thread
+std::atomic<int> g_want_swap{-1};           // the swap interval the settings ask for (applied by whoever owns the GL context)
+int g_have_swap = 0;                        // the one set
 settings::Store* g_store = nullptr;
 settings::Values g_applied;                 // the settings last applied to the window and the sink
 bool g_applied_valid = false;
 audio::AudioSink* g_audio_target = nullptr;  // the sink the audio settings were last applied to
-settings::Aspect g_aspect = settings::Aspect::Stretch;  // without settings (tests, tools) the picture fills the window, as it always did
+std::atomic<settings::Aspect> g_aspect{settings::Aspect::Stretch};  // without settings (tests, tools) the picture fills the window, as it always did
 bool g_overlay_was_visible = false;
 std::chrono::steady_clock::time_point g_last_reload = std::chrono::steady_clock::now();
 double g_fps = 0.0;  // presented frames per second, measured over half a second
@@ -497,7 +503,7 @@ std::vector<GLuint> g_pbo_free;
 GLuint g_copy_program = 0, g_copy_fbo = 0;
 GLint g_copy_origin_loc = -1, g_copy_size_loc = -1, g_copy_mode_loc = -1;
 bool g_copy_sync = std::getenv("GP_EFB_COPY_SYNC") != nullptr;
-std::thread::id g_gl_thread;  // the thread that made the GL context current: only it may call GL
+std::atomic<std::thread::id> g_gl_thread;  // the thread that made the GL context current: only it may call GL
 
 // The texture bound to each unit and the active unit, so that a draw that uses what the previous one used issues no GL
 // call. ~0u / -1: unknown.
@@ -566,7 +572,20 @@ void update_read_guard() {
 void flush_overlapping(uint32_t addr, uint32_t len);
 
 // Memory::read_guard_hook: the CPU (or the host on its behalf) reads bytes of a copy the GPU has not delivered yet.
+void flush_overlapping_on_render_thread(void* arg) {
+    const uint32_t* a = static_cast<const uint32_t*>(arg);
+    ++g_render_stats.efb_guard_hits;
+    flush_overlapping(a[0], a[1]);
+}
+
 void read_guard_hit(uint32_t off, uint32_t len) {
+    if (std::this_thread::get_id() != g_gl_thread && gcrecomp::gp::pipeline::active()) {
+        // Another thread (the guest's) reads bytes of a copy the render thread has not written yet: it writes them, in order
+        // after the commands that made the copy.
+        uint32_t a[2] = {off, len};
+        gcrecomp::gp::pipeline::run_sync(&flush_overlapping_on_render_thread, a);
+        return;
+    }
     if (std::this_thread::get_id() != g_gl_thread) {
         static bool warned = false;
         if (!warned) {
@@ -607,7 +626,7 @@ void flush_pending_at(size_t i) {
     GpuCopy& c = g_copy_tracker.at(pr.slot);
     const uint32_t extent = c.extent;
     const bool stale = g_mem.written_since(pr.addr, extent, c.clock);
-    uint8_t* dst = const_cast<uint8_t*>(g_mem.read_ptr(pr.addr));  // stamped as a whole below, after the decision
+    uint8_t* dst = const_cast<uint8_t*>(g_mem.gp_ptr(pr.addr));  // stamped as a whole below, after the decision
     if (!stale) {
         encode_efb_copy(pr.p, rgba.data(), nullptr, dst);
     } else {
@@ -732,7 +751,7 @@ GLuint texture_for_map(const State& s, int map) {
         }
     }
     if (!g_pending.empty()) flush_overlapping(addr, uint32_t(bytes));
-    const uint8_t* src = g_mem.read_ptr(addr);
+    const uint8_t* src = g_mem.gp_ptr(addr);
     const uint64_t key = (uint64_t(addr) << 24) ^ (uint64_t(w) << 12) ^ (uint64_t(h) << 4) ^ fmt ^ (uint64_t(levels) << 56);
     CachedTexture& t = g_textures[key];
     // The guest bytes are hashed to notice that the game rewrote the texture. Reading them all on every use dominated a
@@ -1293,6 +1312,7 @@ bool init(int window_w, int window_h, const char* screenshot_dir, int max_screen
         return false;
     }
     SDL_GL_SetSwapInterval(0);
+    g_have_swap = 0;
     SDL_GetWindowSizeInPixels(g_window, &g_window_w, &g_window_h);
     g_shot_dir = screenshot_dir;
     g_shot_max = max_screenshots;
@@ -2065,9 +2085,11 @@ static void copy_efb_to_memory(const State& s, uint32_t copy_cmd) {
     uint8_t* image = rgba.data() + size_t(above) * p.w * 4;
     if (!filter.identity())
         apply_copy_filter(filter, image, p.w, p.h, above ? rgba.data() : nullptr, below ? image + size_t(p.h) * p.w * 4 : nullptr);
-    encode_efb_copy(p, p.depth ? nullptr : image, p.depth ? depth.data() : nullptr, g_mem.translate(addr));
+    encode_efb_copy(p, p.depth ? nullptr : image, p.depth ? depth.data() : nullptr, const_cast<uint8_t*>(g_mem.gp_ptr(addr)));
     g_mem.mark_written(addr | Memory::MAIN_RAM_BASE, uint32_t(efb_copy_extent(p)));  // the cached textures made from this memory are stale
 }
+
+static void apply_swap_interval();
 
 void copy_efb(const CopyRequest& r, const State& s) {
     flush_batch();  // the copy reads what the queued draws make
@@ -2122,7 +2144,11 @@ void copy_efb(const CopyRequest& r, const State& s) {
             g_fps_frames = 0;
             g_fps_since = std::chrono::steady_clock::now();
         }
-        overlay_glue::draw(g_window_w, g_window_h, g_fps);
+        {
+            std::lock_guard<std::mutex> overlay_lock(g_overlay_mutex);
+            overlay_glue::draw(g_window_w, g_window_h, g_fps);
+        }
+        apply_swap_interval();
         SDL_GL_SwapWindow(g_window);
         SDL_GetWindowSizeInPixels(g_window, &g_window_w, &g_window_h);
     }
@@ -2148,7 +2174,7 @@ static void apply_settings() {
     // GCRECOMP_BENCH_VSYNC=1 asks for the player's setting (a frame that misses a refresh then costs a whole one).
     static const bool bench_vsync = std::getenv("GCRECOMP_BENCH_VSYNC") != nullptr;
     if (!g_applied_valid || v.video.vsync != g_applied.video.vsync)
-        SDL_GL_SetSwapInterval(v.video.vsync && (!bench::g_timing || bench_vsync) ? 1 : 0);
+        g_want_swap.store(v.video.vsync && (!bench::g_timing || bench_vsync) ? 1 : 0);  // applied where the GL context is (apply_swap_interval)
     g_aspect = v.video.aspect;
     input::set_stick_deadzone(v.input.stick_deadzone);
     audio::AudioSink* sink = ai_hle_sink();
@@ -2161,6 +2187,24 @@ static void apply_settings() {
     g_applied_valid = true;
 }
 
+// The swap interval the settings ask for, set by the thread that owns the GL context.
+static void apply_swap_interval() {
+    const int want = g_want_swap.load();
+    if (want >= 0 && want != g_have_swap) {
+        SDL_GL_SetSwapInterval(want);
+        g_have_swap = want;
+    }
+}
+
+void acquire_context() {
+    SDL_GL_MakeCurrent(g_window, g_context);
+    g_gl_thread = std::this_thread::get_id();
+}
+
+void release_context() { SDL_GL_MakeCurrent(g_window, nullptr); }
+
+void idle_tick() { apply_swap_interval(); }
+
 void attach_settings(settings::Store& store, const char* manifest) {
     g_store = &store;
     overlay_glue::start(g_window, store, manifest ? manifest : "");
@@ -2171,13 +2215,23 @@ bool pump_events() {
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
         if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) g_closed = true;
-        if (overlay_glue::process_event(e)) continue;  // the overlay is open: the game's input does not see it
+        bool taken;
+        {
+            std::lock_guard<std::mutex> overlay_lock(g_overlay_mutex);
+            taken = overlay_glue::process_event(e);
+        }
+        if (taken) continue;  // the overlay is open: the game's input does not see it
         input::handle_event(e);
     }
     input::update();
     if (g_store) {
         const auto now = std::chrono::steady_clock::now();
-        const bool visible = overlay_glue::visible();
+        bool visible, quit;
+        {
+            std::lock_guard<std::mutex> overlay_lock(g_overlay_mutex);
+            visible = overlay_glue::visible();
+            quit = overlay_glue::quit_requested();
+        }
         // The launcher may edit the files while the game runs: look again once a second, and when the overlay opens.
         if (now - g_last_reload >= std::chrono::seconds(1) || (visible && !g_overlay_was_visible)) {
             g_last_reload = now;
@@ -2187,7 +2241,7 @@ bool pump_events() {
         g_overlay_was_visible = visible;
         // The audio sink appears when the game first uses it: apply its settings then, not only when they change.
         if (g_store->values() != g_applied || (ai_hle_sink() && ai_hle_sink() != g_audio_target)) apply_settings();
-        if (overlay_glue::quit_requested()) g_closed = true;
+        if (quit) g_closed = true;
     }
     return !g_closed;
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -63,8 +64,17 @@ struct CopyRequest {
 extern State g_state;
 extern Stats g_stats;
 extern RenderStats g_render_stats;  // written by the renderer
-extern uint64_t g_frames;
+extern std::atomic<uint64_t> g_frames;
 extern bool g_graphics;
+
+// The render thread (gp_pipeline.h). start_pipeline() takes the GL context from the calling thread and gives it to the new
+// thread; stop_pipeline() waits for the stream to drain and takes it back. While it runs, feed() only queues the bytes and
+// everything the parser and the renderer do happens on the render thread: wait with sync_pipeline() before reading the state.
+bool start_pipeline(size_t ring_bytes);
+void stop_pipeline();
+void sync_pipeline();
+// Runs fn(arg) on the render thread after the commands fed so far (at once, on this thread, without a render thread).
+void run_on_render_thread(void (*fn)(void*), void* arg);
 
 // Clears the register state, the counters and any half-received command.
 void reset();
@@ -84,6 +94,11 @@ void copy_efb(const CopyRequest& request, const State& state);
 // The game synchronised with the GPU (draw-sync token, draw done): copies kept on the GPU are written to guest memory.
 void flush_copies();
 bool pump_events();
+// The render thread's GL context: acquire_context() makes it current on the calling thread, release_context() lets go;
+// idle_tick() runs on the render thread now and then while it has nothing to do (settings that need the GL context).
+void acquire_context();
+void release_context();
+void idle_tick();
 // Hands the window layer the player's settings: the overlay starts, and fullscreen, vsync, picture shape, volume,
 // audio device and stick dead zone follow them from now on.
 void attach_settings(settings::Store& store, const char* manifest);

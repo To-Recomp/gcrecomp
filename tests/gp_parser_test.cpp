@@ -71,6 +71,9 @@ void draw(const DrawCall& call, const State&) {
                        std::vector<float>(call.vertices, call.vertices + size_t(call.vertex_count) * kVertexFloats)});
 }
 void copy_efb(const CopyRequest& request, const State&) { g_copies.push_back(request); }
+void acquire_context() {}
+void release_context() {}
+void idle_tick() {}
 bool pump_events() { return true; }
 }  // namespace gcrecomp::gp::renderer
 

@@ -20,6 +20,7 @@
 #include "gcrecomp/bench.h"
 #include "gcrecomp/runtime.h"
 #include "gp_internal.h"
+#include "gp_pipeline.h"
 #include "diag.h"
 #include "efb_copy.h"
 #include "gp_decode.h"
@@ -37,7 +38,7 @@ float State::xf_float(uint32_t addr) const {
 Stats g_stats;
 RenderStats g_render_stats;
 State g_state;
-uint64_t g_frames = 0;
+std::atomic<uint64_t> g_frames{0};
 std::atomic<long> g_trace_request{-1};  // request_trace_frame(): the frame to trace, overrides GP_TRACE_FRAME
 bool g_graphics = false;
 
@@ -449,7 +450,7 @@ private:
 
     void call_display_list(uint32_t addr, uint32_t size) {
         if (dl_depth_ >= 4) return;
-        const uint8_t* mem = g_mem.read_ptr(addr);
+        const uint8_t* mem = g_mem.gp_ptr(addr);
         ++dl_depth_;
         size_t pos = 0;
         while (pos < size) {
@@ -464,7 +465,7 @@ private:
         // which: 0 = A (position matrices), 1 = B (normal matrices), 2 = C (post matrices), 3 = D (lights)
         const uint32_t index = header >> 16, len = ((header >> 12) & 0xF) + 1, addr = header & 0xFFF;
         const uint32_t base = g_state.array_base[12 + which], stride = g_state.array_stride[12 + which];
-        const uint8_t* src = g_mem.read_ptr(base + index * stride);
+        const uint8_t* src = g_mem.gp_ptr(base + index * stride);
         for (uint32_t i = 0; i < len; ++i) {
             if (addr + i < 0x1100) g_state.xf[addr + i] = be32(src + 4 * i);
         }
@@ -531,7 +532,7 @@ private:
             const uint32_t offset = (value & 0x3FF) * 512;
             const uint32_t bytes = ((value >> 10) & 0x7FF) * 32;
             if (offset + bytes <= sizeof(s.tlut)) {
-                std::memcpy(s.tlut + offset, g_mem.read_ptr(src), bytes);
+                std::memcpy(s.tlut + offset, g_mem.gp_ptr(src), bytes);
                 ++s.tlut_gen;
             ++s.gen;
             }
@@ -539,8 +540,8 @@ private:
         if (reg == 0x47 || reg == 0x48) {
             // Draw-sync token: GXReadDrawSync reads it from the PE register at 0xCC00100E.
             uint8_t* pe = g_mem.hw_regs + (0xCC00100E - Memory::HW_REG_BASE);
-            pe[0] = uint8_t(value >> 8);
-            pe[1] = uint8_t(value);
+            const uint16_t token = uint16_t(((value >> 8) & 0xFF) | ((value & 0xFF) << 8));  // big-endian in memory
+            std::memcpy(pe, &token, 2);  // one store: the guest may read it while the render thread writes it
             if (g_graphics) renderer::flush_copies();
         } else if (reg == 0x45) {
             if (g_graphics) renderer::flush_copies();  // GXSetDrawDone
@@ -806,7 +807,7 @@ private:
         // translation per vertex and attribute.
         const uint8_t* array_ptr[16] = {};
         auto resolve = [&](AttrMode mode, uint32_t array) {
-            if (mode == kIndex8 || mode == kIndex16) array_ptr[array] = g_mem.read_ptr(s.array_base[array]);
+            if (mode == kIndex8 || mode == kIndex16) array_ptr[array] = g_mem.gp_ptr(s.array_base[array]);
         };
         resolve(l.pos, 0);
         resolve(l.nrm, 1);
@@ -1031,6 +1032,7 @@ Parser g_parser;
 }  // namespace
 
 void reset() {
+    pipeline::sync();  // the render thread is between commands while the state is cleared
     std::memset(&g_state, 0, sizeof(g_state));
     g_state.bp[0xFE] = 0xFFFFFF;
     g_stats = Stats{};
@@ -1042,11 +1044,39 @@ void reset() {
 void enable_vertex_hash(bool on) { g_hash_vertices = on; }
 uint64_t vertex_hash() { return g_vertex_hash; }
 
-void feed(const uint8_t* data, size_t n) {
+// The parser's side of the stream: runs on the render thread when there is one (gp_pipeline.h), else on the caller's.
+static void feed_now(const uint8_t* data, size_t n) {
     record::on_feed(data, n);
     g_parser.feed(data, n);
     record::on_feed_done(g_parser.idle());
 }
+
+void feed(const uint8_t* data, size_t n) {
+    if (pipeline::active()) pipeline::write(data, n);
+    else feed_now(data, n);
+}
+
+bool start_pipeline(size_t ring_bytes) {
+    pipeline::Hooks hooks;
+    hooks.consume = &feed_now;
+    hooks.acquire = &renderer::acquire_context;
+    hooks.release = &renderer::release_context;
+    hooks.idle = &renderer::idle_tick;
+    renderer::release_context();  // the caller's thread gives the context to the render thread
+    if (pipeline::start(hooks, ring_bytes)) return true;
+    renderer::acquire_context();
+    return false;
+}
+
+void stop_pipeline() {
+    if (!pipeline::active()) return;
+    pipeline::stop();
+    renderer::acquire_context();  // back to the caller's thread
+}
+
+void sync_pipeline() { pipeline::sync(); }
+
+void run_on_render_thread(void (*fn)(void*), void* arg) { pipeline::run_sync(fn, arg); }
 
 // Where a write-gather store goes depends on the FIFO registers. The CPU FIFO (PI registers at
 // 0xCC00300C base, 0xCC003010 end, 0xCC003014 write pointer) is where the hardware stores the
@@ -1086,7 +1116,7 @@ void wgp_write(uint32_t size, uint64_t value) {
     p[3] = uint8_t(wr);
 }
 
-uint64_t frames_presented() { return g_frames; }
+uint64_t frames_presented() { return g_frames.load(); }
 void request_trace_frame(uint64_t n) { g_trace_request = long(g_frames + (n ? n - 1 : 0)); }
 const Stats& stats() { return g_stats; }
 const RenderStats& render_stats() { return g_render_stats; }
