@@ -43,6 +43,8 @@ std::atomic<uint64_t> g_frames{0};
 std::atomic<long> g_trace_request{-1};  // request_trace_frame(): the frame to trace, overrides GP_TRACE_FRAME
 bool g_graphics = false;
 
+std::string (*g_timeline_text)() = nullptr;  // bench.cpp's frame timeline, when GCRECOMP_BENCH is set
+
 namespace {
 
 bool g_hash_vertices = false;
@@ -446,11 +448,16 @@ void gl_thread_handle(const queue::Header* h) {
     }
 }
 
+// Bytes of the stream handed to the parser by the render thread: the position in the writer's stream (gp_pipeline.h).
+uint64_t g_pipe_fed = 0;
+uint64_t g_parse_first_ns = 0;  // the first feed after the last frame's end (GCRECOMP_BENCH)
+
 class Parser {
 public:
     bool idle() const { return buf_size_ == 0; }
     void feed(const uint8_t* data, size_t n) {
         // The stores of the game arrive a few bytes at a time (the write-gather pipe: 1 to 8): a loop beats a library call.
+        if (bench::g_timing && !g_parse_first_ns) g_parse_first_ns = bench::now_ns();
         if (buf_size_ + n > buf_cap_) grow(buf_size_ + n);
         uint8_t* dst = buf_.get() + buf_size_;
         if (n <= 16) {
@@ -465,6 +472,7 @@ public:
         if (buf_size_ < want_) return;
         size_t pos = 0;
         while (pos < buf_size_) {
+            cmd_pos_ = pos;
             const size_t used = parse_one(buf_.get() + pos, buf_size_ - pos);
             if (used == 0) break;
             want_ = 0;
@@ -488,6 +496,7 @@ private:
         buf_ = std::move(bigger);
         buf_cap_ = cap;
     }
+    size_t cmd_pos_ = 0;  // where in buf_ the command being parsed starts
     size_t want_ = 0;  // bytes the command at the head of buf_ needs (set by an incomplete parse_one), 0 = unknown
     int dl_depth_ = 0;
 
@@ -767,6 +776,12 @@ private:
         const State& s = g_state;
         CopyRequest r;
         r.to_xfb = (value >> 14) & 1;
+        if (r.to_xfb && bench::g_timing) {
+            r.parse_end_ns = bench::now_ns();
+            r.parse_first_ns = g_parse_first_ns ? g_parse_first_ns : r.parse_end_ns;
+            g_parse_first_ns = 0;
+            r.stream_end = pipeline::on_render_thread() ? g_pipe_fed - buf_size_ + cmd_pos_ + 5 : 0;  // a BP command is 5 bytes
+        }
         r.clear = (value >> 11) & 1;
         const uint32_t tl = s.bp[0x49], br = s.bp[0x4A];
         r.x = int(tl & 0x3FF);
@@ -792,6 +807,7 @@ private:
         if (g_graphics) sink_copy_efb(r);
         if (r.diag && edge == diag::Trigger::Edge::Finish) {
             sink_sync();  // the GL thread has captured the pictures of the frame
+            diag::g_bundle.trace += g_timeline_text ? g_timeline_text() : std::string("[TIMELINE] not recorded: start the game with GCRECOMP_BENCH=1\n");
             diag::finish(g_frames);
         }
         if (r.to_xfb) {
@@ -1235,6 +1251,7 @@ uint64_t vertex_hash() { return g_vertex_hash; }
 
 // The parser's side of the stream: runs on the render thread when there is one (gp_pipeline.h), else on the caller's.
 static void feed_now(const uint8_t* data, size_t n) {
+    g_pipe_fed += n;
     record::on_feed(data, n);
     g_parser.feed(data, n);
     record::on_feed_done(g_parser.idle());
