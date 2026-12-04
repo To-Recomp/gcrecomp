@@ -565,7 +565,6 @@ struct Block {
     float* out[4];
 };
 
-inline __m128 vsel(__m128 mask, __m128 a, __m128 b) { return _mm_or_ps(_mm_and_ps(mask, a), _mm_andnot_ps(mask, b)); }  // mask ? a : b
 inline __m128 vquad(float a, float b, float c, float d) { return _mm_set_ps(d, c, b, a); }
 
 void process_block(const BlockCtx& c, const Block& b, int n) {
