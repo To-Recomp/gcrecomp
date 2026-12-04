@@ -426,7 +426,8 @@ void gl_thread_handle(const queue::Header* h) {
         }
         case queue::kDraw: {
             const DrawRec* r = reinterpret_cast<const DrawRec*>(h);
-            const DrawCall call{Primitive(r->prim), r->count, reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(r) + sizeof(DrawRec))};
+            DrawCall call{Primitive(r->prim), r->count, reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(r) + sizeof(DrawRec))};
+            call.retain = true;
             renderer::draw(call, s);
             break;
         }
