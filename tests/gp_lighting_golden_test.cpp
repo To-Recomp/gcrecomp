@@ -110,6 +110,40 @@ int main() {
             return 1;
         }
     }
+    // transform_normal4 against transform_normal: bit for bit (NaN payloads aside), with one matrix for the four vertices and with four.
+    {
+        uint64_t bad = 0;
+        for (int scene = 0; scene < 2000; ++scene) {
+            std::vector<uint32_t> xf(0x1100);
+            for (auto& w : xf) w = next();
+            for (int i = 0; i < 0x60; ++i) {
+                const float f = (next() % 9 == 0) ? (next() & 1 ? 0.0f : std::numeric_limits<float>::infinity()) : fl(-2, 2);
+                std::memcpy(&xf[0x400 + i], &f, 4);
+            }
+            uint32_t index[4];
+            float nrm[4][3], got[4][3], want[4][3];
+            const int n = 1 + int(next() % 4);
+            const uint32_t same = next() & 31;
+            for (int v = 0; v < 4; ++v) {
+                index[v] = (scene & 1) ? same : (next() & 31);
+                for (float& x : nrm[v]) x = (next() % 8 == 0) ? (next() & 1 ? 0.0f : -0.0f) : fl(-1, 1);
+            }
+            transform_normal4(xf.data(), n, index, nrm, got);
+            for (int v = 0; v < n; ++v) {
+                transform_normal(xf.data(), index[v], nrm[v], want[v]);
+                for (int r = 0; r < 3; ++r) {
+                    uint32_t a, b;
+                    std::memcpy(&a, &got[v][r], 4);
+                    std::memcpy(&b, &want[v][r], 4);
+                    if (a != b && !(std::isnan(got[v][r]) && std::isnan(want[v][r]))) ++bad;
+                }
+            }
+        }
+        if (bad) {
+            std::fprintf(stderr, "FAIL: transform_normal4 differs from transform_normal in %llu components\n", (unsigned long long)bad);
+            return 1;
+        }
+    }
     const uint64_t expected = 0xb7621216ed859811ull;
     if (h != expected) {
         std::fprintf(stderr, "FAIL: checksum %016llx, expected %016llx\n", (unsigned long long)h, (unsigned long long)expected);

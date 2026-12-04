@@ -71,6 +71,9 @@ void light_vertex4(const LightingSetup& setup, int n, const float vertex_color[4
 // The same from XF memory (xf: at least 0x1100 words; floats are stored as their bit patterns): prepares and lights one vertex.
 void light_vertex(const uint32_t* xf, const float vertex_color[2][4], const float view_pos[3], const float normal[3], float out[2][4]);
 
+// transform_normal() for up to four vertices (index[i], model_normal[i] -> out[i]), bit for bit, four at a time (SSE2).
+void transform_normal4(const uint32_t* xf, int n, const uint32_t index[4], const float model_normal[4][3], float out[4][3]);
+
 // Transforms a model-space normal by the 3x3 normal matrix `index` (the vertex's position matrix
 // index) and normalizes it.
 void transform_normal(const uint32_t* xf, uint32_t index, const float model_normal[3], float out[3]);
