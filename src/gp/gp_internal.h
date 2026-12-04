@@ -50,6 +50,7 @@ struct DrawCall {
     Primitive primitive;
     uint32_t vertex_count;
     const float* vertices;  // vertex_count * kVertexFloats
+    bool retain = false;    // the vertices stay valid until the renderer's batch is drawn (the GL thread's queue record): no copy needed
 };
 
 struct CopyRequest {

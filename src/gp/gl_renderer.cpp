@@ -31,6 +31,7 @@
 #include "gp_decode.h"
 #include "gp_internal.h"
 #include "gp_pipeline.h"
+#include "gp_queue.h"
 #include "texture_variants.h"
 #include "input.h"
 #include "diag.h"
@@ -1556,15 +1557,43 @@ struct Batch {
     std::vector<std::array<float, 4>> boxes;  // clip-space boxes of the draws of an early-Z group
     VertexBuffer verts;
     std::vector<uint32_t> idx;
+    // With a GL thread behind the parser's queue the draws' vertices are drawn from the queue's records (DrawCall::retain): the
+    // batch lists them and the queue is told to keep them until the batch is drawn; `verts` is then only a gathering area.
+    std::vector<std::pair<const float*, uint32_t>> segs;  // vertices, count
+    bool retained = false;
+    size_t floats = 0;  // floats of all the draws collected
 } g_batch;
 size_t g_ring_used = 0;
 bool g_in_draw = false;
+
+// What a batch drew is done with: forget its vertices, and let the queue have the records back.
+static void batch_forget() {
+    g_batch.verts.clear();
+    g_batch.segs.clear();
+    g_batch.floats = 0;
+    if (g_batch.retained) {
+        g_batch.retained = false;
+        gcrecomp::gp::queue::release();
+    }
+}
+
+// The vertices of the batch in one block (a retained batch gathers them).
+static const float* batch_contiguous() {
+    if (!g_batch.retained) return g_batch.verts.data();
+    g_batch.verts.clear();
+    g_batch.verts.reserve_more(g_batch.floats);
+    for (const auto& seg : g_batch.segs) {
+        std::memcpy(g_batch.verts.tail(), seg.first, size_t(seg.second) * kVertexFloats * sizeof(float));
+        g_batch.verts.used += size_t(seg.second) * kVertexFloats;
+    }
+    return g_batch.verts.data();
+}
 
 void flush_batch(int why) {
     if (!g_batch.open) return;
     g_batch.open = false;
     if (g_batch.idx.empty()) {
-        g_batch.verts.clear();
+        batch_forget();
         g_batch.ndraws = 0;
         return;
     }
@@ -1575,10 +1604,10 @@ void flush_batch(int why) {
     bench::ScopedNs timer(g_in_draw ? nested_ns : g_render_stats.draw_ns);
     constexpr size_t kVertexBytes = kVertexFloats * sizeof(float);
     constexpr size_t kRingBytes = (16u << 20) / kVertexBytes * kVertexBytes;
-    const size_t bytes = g_batch.verts.size() * sizeof(float);
+    const size_t bytes = g_batch.floats * sizeof(float);
     GLint first = 0;
     if (bytes > kRingBytes) {
-        glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(bytes), g_batch.verts.data(), GL_STREAM_DRAW);
+        glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(bytes), batch_contiguous(), GL_STREAM_DRAW);
         g_ring_valid = false;
     } else {
         if (!g_ring_valid || g_ring_used + bytes > kRingBytes) {
@@ -1589,11 +1618,19 @@ void flush_batch(int why) {
         // Unsynchronized: the range written is never one a queued draw still reads (the ring only moves forward).
         void* dst = glMapBufferRange(GL_ARRAY_BUFFER, GLsizeiptr(g_ring_used), GLsizeiptr(bytes),
                                      GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
-        if (dst) {
+        if (dst && g_batch.retained) {
+            uint8_t* out = static_cast<uint8_t*>(dst);
+            for (const auto& seg : g_batch.segs) {  // the queue's vertices go to the GL buffer: the one copy
+                const size_t n = size_t(seg.second) * kVertexFloats * sizeof(float);
+                std::memcpy(out, seg.first, n);
+                out += n;
+            }
+            glUnmapBuffer(GL_ARRAY_BUFFER);
+        } else if (dst) {
             std::memcpy(dst, g_batch.verts.data(), bytes);
             glUnmapBuffer(GL_ARRAY_BUFFER);
         } else {
-            glBufferSubData(GL_ARRAY_BUFFER, GLsizeiptr(g_ring_used), GLsizeiptr(bytes), g_batch.verts.data());
+            glBufferSubData(GL_ARRAY_BUFFER, GLsizeiptr(g_ring_used), GLsizeiptr(bytes), batch_contiguous());
         }
         first = GLint(g_ring_used / kVertexBytes);
         g_ring_used += bytes;
@@ -1618,7 +1655,7 @@ void flush_batch(int why) {
         glUniform2ui(g_loc.alpha_cmp, cmp0, cmp1);
         if (!g_sh.alpha_cmp.valid) g_applied_gen = ~0u;
     }
-    g_batch.verts.clear();
+    batch_forget();
     g_batch.idx.clear();
     g_batch.boxes.clear();
     g_batch.ndraws = 0;
@@ -1629,7 +1666,9 @@ void batch_add(const DrawCall& call, const State& s) {
     ++g_render_stats.draws_batched;
     VertexBuffer& verts = g_batch.verts;
     std::vector<uint32_t>& idx = g_batch.idx;
-    if (g_batch.open && (verts.size() * sizeof(float) > (8u << 20) || (g_batch.early_z && g_batch.boxes.size() >= 64))) flush_batch(kWhySize);
+    if (g_batch.open && (g_batch.floats * sizeof(float) > (8u << 20) || (g_batch.early_z && g_batch.boxes.size() >= 64) ||
+                         (g_batch.floats && g_batch.retained != call.retain)))
+        flush_batch(kWhySize);
     const bool early_z = needs_replay(s);
     if (early_z) {
         // The box of the draw in clip space (a vertex at or behind the eye plane: the whole screen), a little widened.
@@ -1663,20 +1702,28 @@ void batch_add(const DrawCall& call, const State& s) {
     }
     g_batch.early_z = early_z;
     ++g_batch.ndraws;
-    const uint32_t base = uint32_t(verts.size() / kVertexFloats), n = call.vertex_count;
+    const uint32_t base = uint32_t(g_batch.floats / kVertexFloats), n = call.vertex_count;
     {
-        // The parser decoded the vertices into the tail of the batch (vertex_storage()). Where the tail is now is another place
-        // when the batch was drawn since (a state change, an overlap): move them down to where the batch starts again.
         const size_t floats = size_t(n) * kVertexFloats;
-        if (call.vertices != verts.tail()) {
-            if (verts.holds(call.vertices)) {
-                std::memmove(verts.tail(), call.vertices, floats * sizeof(float));  // room was made for it by vertex_storage()
-            } else {
-                verts.reserve_more(floats);
-                std::memcpy(verts.tail(), call.vertices, floats * sizeof(float));
+        if (call.retain) {
+            // The vertices stay in the queue's record until the batch is drawn.
+            gcrecomp::gp::queue::retain_current();
+            g_batch.retained = true;
+            g_batch.segs.emplace_back(call.vertices, n);
+        } else {
+            // The parser decoded the vertices into the tail of the batch (vertex_storage()). Where the tail is now is another place
+            // when the batch was drawn since (a state change, an overlap): move them down to where the batch starts again.
+            if (call.vertices != verts.tail()) {
+                if (verts.holds(call.vertices)) {
+                    std::memmove(verts.tail(), call.vertices, floats * sizeof(float));  // room was made for it by vertex_storage()
+                } else {
+                    verts.reserve_more(floats);
+                    std::memcpy(verts.tail(), call.vertices, floats * sizeof(float));
+                }
             }
+            verts.used += floats;
         }
-        verts.used += floats;
+        g_batch.floats += floats;
     }
     switch (call.primitive) {
         case kTriangles:
@@ -2207,7 +2254,12 @@ void acquire_context() {
 
 void release_context() { SDL_GL_MakeCurrent(g_window, nullptr); }
 
-void idle_tick() { apply_swap_interval(); }
+void idle_tick() {
+    apply_swap_interval();
+    // A batch that keeps the queue's records waits for the next state change or copy to be drawn; nothing is coming: draw it, so
+    // the parse thread is never held up for room by records this thread is holding.
+    if (g_batch.retained) flush_batch(kWhyOther);
+}
 
 void attach_settings(settings::Store& store, const char* manifest) {
     g_store = &store;
