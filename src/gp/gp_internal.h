@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <string>
 
 #include <atomic>
 #include <cstddef>
@@ -57,6 +58,8 @@ struct CopyRequest {
     bool to_xfb;  // copy to the external frame buffer (a frame is complete)
     bool clear;   // clear the EFB afterwards
     int x, y, w, h;
+    // The frame timeline (bench.h): the stream position of this copy, when the parse thread began the frame and met the copy.
+    uint64_t stream_end = 0, parse_first_ns = 0, parse_end_ns = 0;
     bool diag = false;  // a diagnostic bundle is recording this frame (diag.h): the renderer keeps the EFB picture of the copy
 };
 
@@ -67,6 +70,7 @@ extern Stats g_stats;
 extern RenderStats g_render_stats;  // written by the renderer
 extern std::atomic<uint64_t> g_frames;
 extern bool g_graphics;
+extern std::string (*g_timeline_text)();
 
 // The render thread (gp_pipeline.h). start_pipeline() takes the GL context from the calling thread and gives it to the new
 // thread; stop_pipeline() waits for the stream to drain and takes it back. While it runs, feed() only queues the bytes and

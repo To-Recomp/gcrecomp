@@ -26,6 +26,8 @@ bool on_render_thread();
 
 // The producer side (any guest thread, one at a time): appends to the stream. Blocks while the ring is full.
 void write(const uint8_t* data, size_t n);
+// Called by the producer after each write with the new length of the stream (GCRECOMP_BENCH's frame timeline); null: none.
+void set_write_hook(void (*hook)(uint64_t stream_len));
 // Waits until every byte written so far has been consumed.
 void sync();
 // Runs fn(arg) on the render thread once every byte written so far has been consumed, and waits for it to return.

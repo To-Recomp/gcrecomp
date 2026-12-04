@@ -4,14 +4,18 @@
 #include "gcrecomp/bench.h"
 #include "gp_pipeline.h"
 #include "gp_queue.h"
+#include "gp_internal.h"
 #include "gcrecomp/vi.h"
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <cstdlib>
 #include <map>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -27,6 +31,113 @@
 
 namespace gcrecomp::bench {
 
+namespace frames {
+namespace {
+
+constexpr size_t kMarks = 1 << 14;  // 4 KB steps: 64 MB of stream, far more than the ring holds
+std::atomic<uint64_t> g_mark_len[kMarks], g_mark_ns[kMarks];
+std::atomic<uint64_t> g_marks{0};
+uint64_t g_last_page = 0;
+
+struct Rec {
+    uint64_t t_prev_end = 0, t_end = 0, parse_first = 0, parse_end = 0, gl_first = 0, gl_end = 0, swap_end = 0, wait_ns = 0;
+};
+constexpr int kRecs = 256;
+Rec g_recs[kRecs];
+uint64_t g_n = 0;
+uint64_t g_prev_end = 0, g_prev_sync = 0;
+std::mutex g_recs_mu;  // present()/swapped() on the GL thread, text() on whichever thread finishes a diagnostic bundle
+
+struct Sums {
+    std::atomic<uint64_t> frames{0}, guest{0}, wait{0}, parse{0}, gl{0}, overlap{0}, ahead{0}, swap{0}, lat{0};
+} g_sums;
+
+// When the guest had written the stream up to `len` (the first mark at or after it); 0 when the mark is gone or not yet there.
+uint64_t time_of(uint64_t len) {
+    const uint64_t n = g_marks.load(std::memory_order_acquire);
+    uint64_t lo = n > kMarks ? n - kMarks : 0, hi = n;  // first index in [lo, n) whose length >= len
+    while (lo < hi) {
+        const uint64_t mid = lo + (hi - lo) / 2;
+        if (g_mark_len[mid % kMarks].load(std::memory_order_relaxed) >= len) hi = mid;
+        else lo = mid + 1;
+    }
+    return lo < n ? g_mark_ns[lo % kMarks].load(std::memory_order_relaxed) : 0;
+}
+
+}  // namespace
+
+void write_mark(uint64_t len) {
+    const uint64_t page = len >> 12;
+    if (page == g_last_page) return;
+    g_last_page = page;
+    const uint64_t i = g_marks.load(std::memory_order_relaxed);
+    g_mark_len[i % kMarks].store(len, std::memory_order_relaxed);
+    g_mark_ns[i % kMarks].store(now_ns(), std::memory_order_relaxed);
+    g_marks.store(i + 1, std::memory_order_release);
+}
+
+void present(const Stamp& s, uint64_t sync_ns) {
+    const uint64_t gl_end = now_ns();
+    std::lock_guard<std::mutex> lock(g_recs_mu);
+    Rec r;
+    r.t_end = s.stream_end ? time_of(s.stream_end) : 0;
+    r.parse_first = s.parse_first, r.parse_end = s.parse_end, r.gl_first = s.gl_first, r.gl_end = gl_end;
+    r.t_prev_end = g_prev_end;
+    r.wait_ns = sync_ns - g_prev_sync;
+    g_prev_sync = sync_ns;
+    if (r.t_end) g_prev_end = r.t_end;
+    if (r.t_end && r.t_prev_end && r.parse_end && r.gl_first && r.parse_end >= r.t_end) {
+        auto add = [](std::atomic<uint64_t>& a, uint64_t v) { a.store(a.load(std::memory_order_relaxed) + v, std::memory_order_relaxed); };
+        add(g_sums.frames, 1);
+        add(g_sums.guest, r.t_end - r.t_prev_end);
+        add(g_sums.wait, r.wait_ns);
+        add(g_sums.parse, r.parse_end - r.t_end);
+        add(g_sums.gl, gl_end > r.parse_end ? gl_end - r.parse_end : 0);
+        const uint64_t p_span = r.parse_end - r.parse_first, g_span = gl_end > r.gl_first ? gl_end - r.gl_first : 0;
+        const uint64_t union_span = std::max(gl_end, r.parse_end) - std::min(r.parse_first, r.gl_first);
+        add(g_sums.overlap, p_span + g_span > union_span ? p_span + g_span - union_span : 0);
+        add(g_sums.ahead, r.t_end > r.parse_first ? r.t_end - r.parse_first : 0);
+        add(g_sums.lat, gl_end - r.t_end);
+    }
+    g_recs[g_n++ % kRecs] = r;
+}
+
+void swapped() {
+    std::lock_guard<std::mutex> lock(g_recs_mu);
+    if (g_n == 0) return;
+    Rec& r = g_recs[(g_n - 1) % kRecs];
+    r.swap_end = now_ns();
+    const uint64_t d = r.swap_end - r.gl_end;
+    g_sums.swap.store(g_sums.swap.load(std::memory_order_relaxed) + d, std::memory_order_relaxed);
+}
+
+void snapshot(uint64_t* out) {
+    const std::atomic<uint64_t>* a[9] = {&g_sums.frames, &g_sums.guest, &g_sums.wait, &g_sums.parse, &g_sums.gl, &g_sums.overlap, &g_sums.ahead,
+                                         &g_sums.swap, &g_sums.lat};
+    for (int i = 0; i < 9; ++i) out[i] = a[i]->load(std::memory_order_relaxed);
+}
+
+std::string text() {
+    std::lock_guard<std::mutex> lock(g_recs_mu);
+    std::string out = "[TIMELINE] the last frames; times in ms from the end of the previous frame's commands (guest), g=guest wrote the frame's last command, "
+                      "p0/p1 = the parse thread's first and last command of the frame, l0/l1 = the GL thread's first draw and its submit before the swap, "
+                      "s = swap returned, wait = the guest's wait in syncs\n";
+    const uint64_t n = g_n, first = n > 128 ? n - 128 : 0;
+    char b[256];
+    for (uint64_t i = first; i < n; ++i) {
+        const Rec& r = g_recs[i % kRecs];
+        if (!r.t_end || !r.t_prev_end) continue;
+        const double o = double(r.t_prev_end);
+        auto ms = [&](uint64_t t) { return t ? (double(t) - o) * 1e-6 : 0.0; };
+        std::snprintf(b, sizeof b, "[TIMELINE] g=%.2f p0=%.2f p1=%.2f l0=%.2f l1=%.2f s=%.2f wait=%.2f\n", ms(r.t_end), ms(r.parse_first), ms(r.parse_end),
+                      ms(r.gl_first), ms(r.gl_end), ms(r.swap_end), double(r.wait_ns) * 1e-6);
+        out += b;
+    }
+    return out;
+}
+
+}  // namespace frames
+
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -37,6 +148,7 @@ struct Sample {
     gp::RenderStats render;
     gp::pipeline::Counters pipe;
     gp::queue::Counters queue;
+    uint64_t fr[9] = {};  // frames::g_sums
     std::map<std::string, double> cpu;  // CPU seconds per thread name
 };
 
@@ -94,6 +206,7 @@ Sample take(Clock::time_point t0) {
     s.render = gp::render_stats();
     s.pipe = gp::pipeline::counters();
     s.queue = gp::queue::counters();
+    frames::snapshot(s.fr);
     s.idle_ns = sched::idle_ns();
     s.cpu = thread_cpu();
     return s;
@@ -142,12 +255,14 @@ void report(const Sample& a, const Sample& b) {
         }
     }
     const double idle = double(b.idle_ns - a.idle_ns) * 1e-9;
+    // Per-frame averages of the timeline (bench.h, frames::): milliseconds per presented frame.
+    auto crit = [&](int i) { return b.fr[0] > a.fr[0] ? double(b.fr[i] - a.fr[i]) * 1e-6 / double(b.fr[0] - a.fr[0]) : 0.0; };
     std::fprintf(stderr,
                  "[bench] t=%.1f fps=%.2f retrace=%.2f vi_hz=%.2f presented=%llu retraces=%llu dispatch=%s/s memops=%s/s draws=%llu verts=%llu "
                  "texdec=%llu texdec_indexed=%llu textexels=%llu texhash=%llu texhash_bytes=%s efbmem=%llu efbmem_px=%s efbgpu=%llu efbgpu_hits=%llu efbflush=%llu efbguard=%llu "
                  "gldraws=%llu batches=%llu batched=%llu direct=%llu replayed=%llu earlyprog=%llu flush_state=%llu flush_tex=%llu flush_prog=%llu flush_size=%llu flush_overlap=%llu flush_direct=%llu flush_other=%llu "
                  "ez_late=%llu ez_notest=%llu ez_nowrite=%llu ez_noreject=%llu apply_ms=%.0f add_ms=%.0f flush_ms=%.0f "
-                 "parse_ms=%.0f draw_ms=%.0f readback_ms=%.0f swap_ms=%.0f pipe_full_ms=%.0f pipe_sync_ms=%.0f pipe_syncs=%llu pipe_mb=%.1f q_full_ms=%.0f q_mb=%.1f cpu=%.0f%% idle=%.0f%% threads=%s blended=%llu tevstages=%llu clock=%s\n",
+                 "parse_ms=%.0f draw_ms=%.0f readback_ms=%.0f swap_ms=%.0f pipe_full_ms=%.0f pipe_sync_ms=%.0f pipe_syncs=%llu pipe_mb=%.1f q_full_ms=%.0f q_mb=%.1f cpu=%.0f%% idle=%.0f%% threads=%s blended=%llu tevstages=%llu ring_waits=%llu ringwait_ms=%.1f crit_frames=%llu crit_guest_ms=%.2f crit_wait_ms=%.2f crit_parse_ms=%.2f crit_gl_ms=%.2f overlap_ms=%.2f ahead_ms=%.2f crit_swap_ms=%.2f crit_lat_ms=%.2f clock=%s\n",
                  b.t, double(b.presented - a.presented) / dt, double(b.retraces - a.retraces) / dt, vi_hz(), (unsigned long long)b.presented,
                  (unsigned long long)b.retraces, human(double(b.dispatch - a.dispatch) / dt).c_str(),
                  human(double(b.memops - a.memops) / dt).c_str(), (unsigned long long)(b.draws - a.draws),
@@ -179,7 +294,8 @@ void report(const Sample& a, const Sample& b) {
                  double(b.queue.full_ns - a.queue.full_ns) * 1e-6 / dt, double(b.queue.bytes - a.queue.bytes) / dt * 1e-6,
                  100.0 * cpu_total / dt,
                  100.0 * idle / dt, threads.c_str(), (unsigned long long)(b.render.draws_blended - a.render.draws_blended),
-                 (unsigned long long)(b.render.draw_tev_stages - a.render.draw_tev_stages), utc_clock().c_str());
+                 (unsigned long long)(b.render.draw_tev_stages - a.render.draw_tev_stages), (unsigned long long)(b.render.ring_waits - a.render.ring_waits), double(b.render.ring_wait_ns - a.render.ring_wait_ns) * 1e-6 / dt, (unsigned long long)(b.fr[0] - a.fr[0]), crit(1), crit(2), crit(3),
+                 crit(4), crit(5), crit(6), crit(7), crit(8), utc_clock().c_str());
 }
 
 }  // namespace
@@ -190,6 +306,8 @@ void start() {
     if (started || !env || !*env) return;
     started = true;
     g_timing = true;
+    gp::pipeline::set_write_hook(&frames::write_mark);
+    gp::g_timeline_text = &frames::text;
     double interval = std::atof(env);
     if (interval <= 0) interval = 1;
     std::thread([interval] {

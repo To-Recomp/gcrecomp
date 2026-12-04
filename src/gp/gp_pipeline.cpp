@@ -181,6 +181,9 @@ void stop() {
     g.buf.reset();
 }
 
+void (*g_write_hook)(uint64_t) = nullptr;
+void set_write_hook(void (*hook)(uint64_t stream_len)) { g_write_hook = hook; }
+
 void write(const uint8_t* data, size_t n) {
     if (GCRECOMP_PIPE_UNLIKELY(n > g.cap / 2)) {  // more than the ring can hold at once: in pieces
         const size_t piece = g.cap / 2;
@@ -207,6 +210,7 @@ void write(const uint8_t* data, size_t n) {
         std::memcpy(g.buf.get(), data + first, n - first);
     }
     g.head.store(h + n, std::memory_order_release);
+    if (GCRECOMP_PIPE_UNLIKELY(g_write_hook != nullptr)) g_write_hook(h + n);
     if (GCRECOMP_PIPE_UNLIKELY(g.asleep.load(std::memory_order_relaxed)) && g.asleep.exchange(false)) {
         std::lock_guard<std::mutex> lock(g.wake_mu);
         g.wake_cv.notify_one();
