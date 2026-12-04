@@ -29,6 +29,7 @@ stderr (`src/gp/bench.cpp`, `include/gcrecomp/bench.h`). It costs nothing when t
 | `flush_state`, `flush_tex`, `flush_prog`, `flush_size`, `flush_overlap`, `flush_direct`, `flush_other` | Why batches ended: the register state changed, a texture binding/contents/sampler changed, the program changed, the batch was full, pixels overlapped (replay fallback only), a direct draw came, other (an EFB copy). Many batches for few draws: look at the dominant reason. |
 | `ez_late`, `ez_notest`, `ez_nowrite`, `ez_noreject` | Draws that need no early-Z depth write, by the first reason: Z compare after texturing (`ez_late`), no depth test, no depth write, an alpha test that rejects nothing. The others of `draws` need it (`earlyprog` or `replayed`). |
 | `apply_ms`, `add_ms`, `flush_ms` | Wall milliseconds a second in `apply_state` (register translation and texture validation), in collecting draws into batches, and in drawing batches (upload, `glDrawElements`); parts of `draw_ms`. |
+| `blended`, `tevstages`, `clock` | draws a second with alpha blending on (translucent effects, fades, full-screen layers: fill-rate cost on the GPU, not on the CPU), the TEV stages of all draws summed (divide by `draws`: the fragment shader's length), and the wall clock of the line in UTC `HH:MM:SS`, the same clock that names the F10 bundles (`diag-N-YYYYMMDD-HHMMSS`). |
 | `cpu` | CPU time of the whole process over wall time (100% = one core). `threads` lists the threads above 1%: the guest/main thread, the GL driver threads (`gdrv`, `gl`), audio. |
 | `idle` | share of wall time every guest thread was blocked waiting for the retrace or an alarm (`sched::idle_ns`). High: the VI clock throttles the game, the host has CPU to spare. About 0 with `fps` below 60: flat out, the host is the limit. |
 
@@ -423,3 +424,31 @@ memory, and busy percentage and VRAM of each AMD GPU. Press **Enter** while the 
 `perf_event_paranoid` 2 refuses call graphs); `perf-N-hot.txt` lists the hottest functions of that moment. Press Enter again
 at a fast moment to compare. Ctrl-C prints a summary (seconds with a thread over 90% of a core, GPU peaks). Note the clock
 times of what is on screen as you go, they line up with the CSV.
+
+## Capturing a slow moment yourself (a cutscene, a battle)
+
+A dip the player sees but a script cannot reach (a scene far into a save) is captured in the player's own session, from a
+terminal, with the instance's own files; nothing is written outside the instance and the capture folder:
+
+```
+cd INSTANCE/data                                    # the launcher's data folder of the game
+mkdir -p ~/capture
+RECOMPLAUNCHER_DATA=$PWD GCRECOMP_BENCH=1 GCRECOMP_BENCH_VSYNC=1 GCRECOMP_DIAG_DIR=~/capture \
+    ../../../release/tos-start 2> ~/capture/bench.log   # the launcher's games/tos/release folder
+```
+
+`GCRECOMP_BENCH_VSYNC=1` keeps the vsync setting, so the numbers are those of normal play. Play to the scene; at a moment when the
+picture is slow press **F10** (a bundle `diag-N-YYYYMMDD-HHMMSS` lands in `~/capture`, its `summary.txt` counts draws, vertices, EFB
+copies, alpha-blended draws and features of that frame) once in a slow moment and once in a fast one of the same scene. Keep
+`bench.log`, the `diag-*` folders and a note of which was which. The reading, from `bench.log` (one line a second, `clock=` matches
+the bundle names):
+
+| In the slow seconds | It means |
+| --- | --- |
+| `fps` near 30, `idle` 30% or more, `retrace` 59.9 | the game halved its rate: a frame cost more than 16.7 ms of the main thread. Look at `parse_ms`, `draws`, `verts` (decode and lighting), `texdec`/`textexels` (textures decoded again), `efbmem`/`readback_ms` (EFB copies read back), `memops` and `dispatch` (guest code) |
+| `fps` below 60, `idle` near 0, `cpu` near 100% | the main thread is the limit |
+| `fps` below 60 and `cpu` low, `swap_ms` large | the wait is in the swap: the display/vsync, not the game |
+| `blended` and `tevstages/draws` high with low `cpu` | fill-rate bound on the GPU (large translucent layers) |
+| `texdec` high in every second of the scene | a texture is rewritten every frame (a movie, an EFB copy) or sampled with palettes beyond the 16 kept (`GP_TRACE_TEX=1` says which) |
+
+(`blended=`, `tevstages=` and `clock=` and the extra bundle counts exist from the release after rc.12.)

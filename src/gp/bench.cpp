@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <cstdlib>
 #include <map>
 #include <string>
@@ -107,6 +108,21 @@ std::string human(double v) {
 // The field rate the guest programmed into the VI (what retrace= should read, up to host scheduling).
 double vi_hz() { return 1e9 / double(vi::retrace_timer().period().count()); }
 
+// The wall clock (UTC, HH:MM:SS) of the line: the diagnostic bundles (F10) are named with the same clock, so a dip in fps and
+// the picture the player saw can be matched.
+std::string utc_clock() {
+    const std::time_t now = std::time(nullptr);
+    std::tm tm{};
+#if defined(_WIN32)
+    gmtime_s(&tm, &now);
+#else
+    gmtime_r(&now, &tm);
+#endif
+    char b[16];
+    std::strftime(b, sizeof b, "%H:%M:%S", &tm);
+    return b;
+}
+
 void report(const Sample& a, const Sample& b) {
     const double dt = b.t - a.t;
     if (dt <= 0) return;
@@ -128,7 +144,7 @@ void report(const Sample& a, const Sample& b) {
                  "texdec=%llu texdec_indexed=%llu textexels=%llu texhash=%llu texhash_bytes=%s efbmem=%llu efbmem_px=%s efbgpu=%llu efbgpu_hits=%llu efbflush=%llu efbguard=%llu "
                  "gldraws=%llu batches=%llu batched=%llu direct=%llu replayed=%llu earlyprog=%llu flush_state=%llu flush_tex=%llu flush_prog=%llu flush_size=%llu flush_overlap=%llu flush_direct=%llu flush_other=%llu "
                  "ez_late=%llu ez_notest=%llu ez_nowrite=%llu ez_noreject=%llu apply_ms=%.0f add_ms=%.0f flush_ms=%.0f "
-                 "parse_ms=%.0f draw_ms=%.0f readback_ms=%.0f swap_ms=%.0f pipe_full_ms=%.0f pipe_sync_ms=%.0f pipe_syncs=%llu pipe_mb=%.1f cpu=%.0f%% idle=%.0f%% threads=%s\n",
+                 "parse_ms=%.0f draw_ms=%.0f readback_ms=%.0f swap_ms=%.0f pipe_full_ms=%.0f pipe_sync_ms=%.0f pipe_syncs=%llu pipe_mb=%.1f cpu=%.0f%% idle=%.0f%% threads=%s blended=%llu tevstages=%llu clock=%s\n",
                  b.t, double(b.presented - a.presented) / dt, double(b.retraces - a.retraces) / dt, vi_hz(), (unsigned long long)b.presented,
                  (unsigned long long)b.retraces, human(double(b.dispatch - a.dispatch) / dt).c_str(),
                  human(double(b.memops - a.memops) / dt).c_str(), (unsigned long long)(b.draws - a.draws),
@@ -158,7 +174,8 @@ void report(const Sample& a, const Sample& b) {
                  double(b.pipe.full_ns - a.pipe.full_ns) * 1e-6 / dt, double(b.pipe.sync_ns - a.pipe.sync_ns) * 1e-6 / dt,
                  (unsigned long long)(b.pipe.syncs - a.pipe.syncs), double(b.pipe.bytes - a.pipe.bytes) / dt * 1e-6,
                  100.0 * cpu_total / dt,
-                 100.0 * idle / dt, threads.c_str());
+                 100.0 * idle / dt, threads.c_str(), (unsigned long long)(b.render.draws_blended - a.render.draws_blended),
+                 (unsigned long long)(b.render.draw_tev_stages - a.render.draw_tev_stages), utc_clock().c_str());
 }
 
 }  // namespace

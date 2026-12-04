@@ -1878,6 +1878,8 @@ void draw(const DrawCall& call, const State& s) {
         bench::ScopedNs apply_timer(g_render_stats.apply_ns);
         apply_state(s);
     }
+    if (s.bp[0x41] & 1) ++g_render_stats.draws_blended;
+    g_render_stats.draw_tev_stages += ((s.bp[0x00] >> 10) & 0xF) + 1;
     // Why this draw does, or does not, need the depth write of alpha-rejected pixels (the first reason that applies).
     if (!((s.bp[0x43] >> 6) & 1)) ++g_render_stats.ez_late;
     else if (!(s.bp[0x40] & 1)) ++g_render_stats.ez_no_depth_test;
