@@ -103,6 +103,7 @@ struct RenderStats {
     uint64_t draw_ns = 0;              // renderer::draw: state, vertex upload, glDrawArrays
     uint64_t readback_ns = 0;          // glReadPixels of EFB-to-memory copies (the wait for the GPU)
     uint64_t apply_ns = 0;             // the part of renderer::draw that translates state and validates textures (apply_state)
+    uint64_t gpu_ns = 0, gpu_frames = 0;  // GPU time of the frames' draws (GL timer queries, GCRECOMP_BENCH only) and the frames measured
     uint64_t ring_wait_ns = 0;         // ... and the time it waited
     uint64_t add_ns = 0;               // collecting a draw into the batch
     uint64_t flush_ns = 0;             // drawing a batch (vertex upload, glDrawElements)

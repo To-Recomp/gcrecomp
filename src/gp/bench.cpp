@@ -37,7 +37,6 @@ namespace {
 constexpr size_t kMarks = 1 << 14;  // 4 KB steps: 64 MB of stream, far more than the ring holds
 std::atomic<uint64_t> g_mark_len[kMarks], g_mark_ns[kMarks];
 std::atomic<uint64_t> g_marks{0};
-uint64_t g_last_page = 0;
 
 struct Rec {
     uint64_t t_prev_end = 0, t_end = 0, parse_first = 0, parse_end = 0, gl_first = 0, gl_end = 0, swap_end = 0, wait_ns = 0;
@@ -67,9 +66,6 @@ uint64_t time_of(uint64_t len) {
 }  // namespace
 
 void write_mark(uint64_t len) {
-    const uint64_t page = len >> 12;
-    if (page == g_last_page) return;
-    g_last_page = page;
     const uint64_t i = g_marks.load(std::memory_order_relaxed);
     g_mark_len[i % kMarks].store(len, std::memory_order_relaxed);
     g_mark_ns[i % kMarks].store(now_ns(), std::memory_order_relaxed);
@@ -86,18 +82,21 @@ void present(const Stamp& s, uint64_t sync_ns) {
     r.wait_ns = sync_ns - g_prev_sync;
     g_prev_sync = sync_ns;
     if (r.t_end) g_prev_end = r.t_end;
-    if (r.t_end && r.t_prev_end && r.parse_end && r.gl_first && r.parse_end >= r.t_end) {
+    // The guest's mark is made just after the bytes are published, so a parse thread that was waiting for them can have the copy
+    // a little before the mark's time: that is no lag (clamped to 0).
+    if (r.t_end && r.t_prev_end && r.parse_end && r.gl_first) {
         auto add = [](std::atomic<uint64_t>& a, uint64_t v) { a.store(a.load(std::memory_order_relaxed) + v, std::memory_order_relaxed); };
+        auto pos = [](uint64_t a, uint64_t b) { return a > b ? a - b : uint64_t(0); };  // a - b, not below 0
         add(g_sums.frames, 1);
-        add(g_sums.guest, r.t_end - r.t_prev_end);
+        add(g_sums.guest, pos(r.t_end, r.t_prev_end));
         add(g_sums.wait, r.wait_ns);
-        add(g_sums.parse, r.parse_end - r.t_end);
-        add(g_sums.gl, gl_end > r.parse_end ? gl_end - r.parse_end : 0);
-        const uint64_t p_span = r.parse_end - r.parse_first, g_span = gl_end > r.gl_first ? gl_end - r.gl_first : 0;
-        const uint64_t union_span = std::max(gl_end, r.parse_end) - std::min(r.parse_first, r.gl_first);
-        add(g_sums.overlap, p_span + g_span > union_span ? p_span + g_span - union_span : 0);
-        add(g_sums.ahead, r.t_end > r.parse_first ? r.t_end - r.parse_first : 0);
-        add(g_sums.lat, gl_end - r.t_end);
+        add(g_sums.parse, pos(r.parse_end, r.t_end));
+        add(g_sums.gl, pos(gl_end, r.parse_end));
+        const uint64_t p_span = pos(r.parse_end, r.parse_first), g_span = pos(gl_end, r.gl_first);
+        const uint64_t union_span = pos(std::max(gl_end, r.parse_end), std::min(r.parse_first, r.gl_first));
+        add(g_sums.overlap, pos(p_span + g_span, union_span));
+        add(g_sums.ahead, pos(r.t_end, r.parse_first));
+        add(g_sums.lat, pos(gl_end, r.t_end));
     }
     g_recs[g_n++ % kRecs] = r;
 }
@@ -262,7 +261,7 @@ void report(const Sample& a, const Sample& b) {
                  "texdec=%llu texdec_indexed=%llu textexels=%llu texhash=%llu texhash_bytes=%s efbmem=%llu efbmem_px=%s efbgpu=%llu efbgpu_hits=%llu efbflush=%llu efbguard=%llu "
                  "gldraws=%llu batches=%llu batched=%llu direct=%llu replayed=%llu earlyprog=%llu flush_state=%llu flush_tex=%llu flush_prog=%llu flush_size=%llu flush_overlap=%llu flush_direct=%llu flush_other=%llu "
                  "ez_late=%llu ez_notest=%llu ez_nowrite=%llu ez_noreject=%llu apply_ms=%.0f add_ms=%.0f flush_ms=%.0f "
-                 "parse_ms=%.0f draw_ms=%.0f readback_ms=%.0f swap_ms=%.0f pipe_full_ms=%.0f pipe_sync_ms=%.0f pipe_syncs=%llu pipe_mb=%.1f q_full_ms=%.0f q_mb=%.1f cpu=%.0f%% idle=%.0f%% threads=%s blended=%llu tevstages=%llu ring_waits=%llu ringwait_ms=%.1f crit_frames=%llu crit_guest_ms=%.2f crit_wait_ms=%.2f crit_parse_ms=%.2f crit_gl_ms=%.2f overlap_ms=%.2f ahead_ms=%.2f crit_swap_ms=%.2f crit_lat_ms=%.2f clock=%s\n",
+                 "parse_ms=%.0f draw_ms=%.0f readback_ms=%.0f swap_ms=%.0f pipe_full_ms=%.0f pipe_sync_ms=%.0f pipe_syncs=%llu pipe_mb=%.1f q_full_ms=%.0f q_mb=%.1f cpu=%.0f%% idle=%.0f%% threads=%s blended=%llu tevstages=%llu gpu_ms=%.2f ring_waits=%llu ringwait_ms=%.1f crit_frames=%llu crit_guest_ms=%.2f crit_wait_ms=%.2f crit_parse_ms=%.2f crit_gl_ms=%.2f overlap_ms=%.2f ahead_ms=%.2f crit_swap_ms=%.2f crit_lat_ms=%.2f clock=%s\n",
                  b.t, double(b.presented - a.presented) / dt, double(b.retraces - a.retraces) / dt, vi_hz(), (unsigned long long)b.presented,
                  (unsigned long long)b.retraces, human(double(b.dispatch - a.dispatch) / dt).c_str(),
                  human(double(b.memops - a.memops) / dt).c_str(), (unsigned long long)(b.draws - a.draws),
@@ -294,7 +293,8 @@ void report(const Sample& a, const Sample& b) {
                  double(b.queue.full_ns - a.queue.full_ns) * 1e-6 / dt, double(b.queue.bytes - a.queue.bytes) / dt * 1e-6,
                  100.0 * cpu_total / dt,
                  100.0 * idle / dt, threads.c_str(), (unsigned long long)(b.render.draws_blended - a.render.draws_blended),
-                 (unsigned long long)(b.render.draw_tev_stages - a.render.draw_tev_stages), (unsigned long long)(b.render.ring_waits - a.render.ring_waits), double(b.render.ring_wait_ns - a.render.ring_wait_ns) * 1e-6 / dt, (unsigned long long)(b.fr[0] - a.fr[0]), crit(1), crit(2), crit(3),
+                 (unsigned long long)(b.render.draw_tev_stages - a.render.draw_tev_stages), (b.render.gpu_frames > a.render.gpu_frames ? double(b.render.gpu_ns - a.render.gpu_ns) * 1e-6 / double(b.render.gpu_frames - a.render.gpu_frames) : 0.0),
+                 (unsigned long long)(b.render.ring_waits - a.render.ring_waits), double(b.render.ring_wait_ns - a.render.ring_wait_ns) * 1e-6 / dt, (unsigned long long)(b.fr[0] - a.fr[0]), crit(1), crit(2), crit(3),
                  crit(4), crit(5), crit(6), crit(7), crit(8), utc_clock().c_str());
 }
 

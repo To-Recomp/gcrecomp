@@ -210,7 +210,8 @@ void write(const uint8_t* data, size_t n) {
         std::memcpy(g.buf.get(), data + first, n - first);
     }
     g.head.store(h + n, std::memory_order_release);
-    if (GCRECOMP_PIPE_UNLIKELY(g_write_hook != nullptr)) g_write_hook(h + n);
+    // The hook (GCRECOMP_BENCH's frame timeline) wants one call per 4 KB of stream, not one per store of a few bytes.
+    if (GCRECOMP_PIPE_UNLIKELY(g_write_hook != nullptr) && ((h ^ (h + n)) >> 12) != 0) g_write_hook(h + n);
     if (GCRECOMP_PIPE_UNLIKELY(g.asleep.load(std::memory_order_relaxed)) && g.asleep.exchange(false)) {
         std::lock_guard<std::mutex> lock(g.wake_mu);
         g.wake_cv.notify_one();
