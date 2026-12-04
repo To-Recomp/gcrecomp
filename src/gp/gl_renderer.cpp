@@ -55,6 +55,48 @@ constexpr int kEfbHeight = 528;
 SDL_Window* g_window = nullptr;
 SDL_GLContext g_context = nullptr;
 int g_window_w = 0, g_window_h = 0;
+// GPU time of the frame's draws (GCRECOMP_BENCH): one GL_TIME_ELAPSED query from the frame's first draw to its presentation, read back a
+// few frames later so that it never waits. `gpu_ms` in the bench line; tells a GPU-bound frame from a CPU-bound one on a machine
+// where the GPU is the weak part (an integrated one).
+struct GpuTimer {
+    static constexpr int kQueries = 6;
+    GLuint q[kQueries] = {};
+    bool pending[kQueries] = {};
+    int open = -1;
+    bool inited = false;
+    void begin() {
+        if (open >= 0) return;
+        if (!inited) {
+            glGenQueries(kQueries, q);
+            inited = true;
+        }
+        for (int i = 0; i < kQueries; ++i)
+            if (!pending[i]) {
+                glBeginQuery(GL_TIME_ELAPSED, q[i]);
+                open = i;
+                return;
+            }
+    }
+    void end() {
+        if (open < 0) return;
+        glEndQuery(GL_TIME_ELAPSED);
+        pending[open] = true;
+        open = -1;
+    }
+    void poll() {
+        for (int i = 0; i < kQueries; ++i) {
+            if (!pending[i]) continue;
+            GLint ready = 0;
+            glGetQueryObjectiv(q[i], GL_QUERY_RESULT_AVAILABLE, &ready);
+            if (!ready) continue;
+            GLuint64 ns = 0;
+            glGetQueryObjectui64v(q[i], GL_QUERY_RESULT, &ns);
+            g_render_stats.gpu_ns += ns;
+            ++g_render_stats.gpu_frames;
+            pending[i] = false;
+        }
+    }
+} g_gpu_timer;
 uint64_t g_frame_gl_first_ns = 0;  // the first draw of the frame in progress (GCRECOMP_BENCH timeline)
 uint64_t g_presented = 0;  // frames presented, counted by the thread that draws (the parser's g_frames may be ahead of it)
 bool g_closed = false;
@@ -2013,7 +2055,10 @@ void draw(const DrawCall& call, const State& s) {
     // GP_SKIP_DRAW=1: the draws are parsed and decoded but not given to GL (isolates the cost of the renderer and the GPU).
     static const bool skip_draw = std::getenv("GP_SKIP_DRAW") != nullptr;
     if (skip_draw) return;
-    if (bench::g_timing && !g_frame_gl_first_ns) g_frame_gl_first_ns = bench::now_ns();
+    if (bench::g_timing && !g_frame_gl_first_ns) {
+        g_frame_gl_first_ns = bench::now_ns();
+        g_gpu_timer.begin();
+    }
     bench::ScopedNs timer(g_render_stats.draw_ns);
     struct InDraw {
         InDraw() { g_in_draw = true; }
@@ -2304,6 +2349,8 @@ void copy_efb(const CopyRequest& r, const State& s) {
             st.stream_end = r.stream_end, st.parse_first = r.parse_first_ns, st.parse_end = r.parse_end_ns, st.gl_first = g_frame_gl_first_ns;
             bench::frames::present(st, gcrecomp::gp::pipeline::counters().sync_ns);
             g_frame_gl_first_ns = 0;
+            g_gpu_timer.end();
+            g_gpu_timer.poll();
         }
         // Blit the copied EFB region to the window and present.
         bench::ScopedNs timer(g_render_stats.swap_ns);
