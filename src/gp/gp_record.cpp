@@ -18,6 +18,16 @@
 #include "gp_queue.h"
 #include <ctime>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 namespace gcrecomp::gp::record {
 
 namespace {
@@ -121,6 +131,24 @@ void on_feed_done(bool idle) {
     std::fprintf(stderr, "[record] recording %d frames to %s\n", g_rec.frames, g_rec.path.c_str());
 }
 
+#if defined(_WIN32)
+static double filetime_seconds(const FILETIME& a, const FILETIME& b) {
+    ULARGE_INTEGER k, u;
+    k.LowPart = a.dwLowDateTime, k.HighPart = a.dwHighDateTime;
+    u.LowPart = b.dwLowDateTime, u.HighPart = b.dwHighDateTime;
+    return double(k.QuadPart + u.QuadPart) * 1e-7;  // 100 ns units, kernel + user time
+}
+static double thread_cpu_seconds() {
+    FILETIME creation, exit_time, kernel, user;
+    GetThreadTimes(GetCurrentThread(), &creation, &exit_time, &kernel, &user);
+    return filetime_seconds(kernel, user);
+}
+static double process_cpu_seconds() {
+    FILETIME creation, exit_time, kernel, user;
+    GetProcessTimes(GetCurrentProcess(), &creation, &exit_time, &kernel, &user);
+    return filetime_seconds(kernel, user);
+}
+#else
 static double thread_cpu_seconds() {
     timespec ts;
     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
@@ -131,6 +159,7 @@ static double process_cpu_seconds() {
     clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
     return double(ts.tv_sec) + double(ts.tv_nsec) * 1e-9;
 }
+#endif
 
 bool replay(const char* path, int loops, bool hash, bool verify) {
     std::FILE* f = std::fopen(path, "rb");
