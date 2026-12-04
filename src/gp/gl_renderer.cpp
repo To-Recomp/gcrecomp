@@ -142,6 +142,8 @@ int g_shot_count = 0;
 
 GLuint g_fbo = 0, g_color = 0, g_depth = 0;
 GLuint g_vao = 0, g_vbo = 0, g_program = 0;
+GLuint g_vao_layout[9] = {};  // vertex arrays by the number of texcoord sets a vertex carries (DrawCall::ntex); g_vao is the full one
+int g_layout = 8;             // the one bound
 // The same shader with early fragment tests (GL_ARB_shader_image_load_store): the depth test AND the depth write happen before the shader, so a
 // fragment it discards has written its depth: GX's "Z compare before texturing" with an alpha test, in one pass (0: not available, the draw is
 // replayed depth-only instead, see flush_batch). g_active is the program in use.
@@ -1638,12 +1640,34 @@ bool init(int window_w, int window_h, const char* screenshot_dir, int max_screen
         }
         std::fprintf(stderr, "[GL] vertex and index upload: %s\n", g_vring.ok() ? "persistent mapped rings (GL_ARB_buffer_storage)" : "glMapBufferRange per batch");
     }
-    const GLsizei stride = kVertexFloats * sizeof(float);
-    glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, stride, (void*)0);
-    glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, stride, (void*)(4 * sizeof(float)));
-    glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, stride, (void*)(8 * sizeof(float)));
-    for (int i = 0; i < 8; ++i) glVertexAttribPointer(3 + i, 3, GL_FLOAT, GL_FALSE, stride, (void*)((12 + 3 * i) * sizeof(float)));
-    for (int i = 0; i < 11; ++i) glEnableVertexAttribArray(i);
+    // One vertex array per number of texcoord sets in a vertex: the vertex is the clip position, two colours and that many sets
+    // (DrawCall::stride); the attributes of the sets that are not there stay disabled, and GL gives them the constant (0, 0, 1) the full
+    // vertex held. g_vao_layout[8] is the full vertex (and g_vao).
+    g_vao_layout[8] = g_vao;
+    for (int nt = 0; nt <= 8; ++nt) {
+        if (nt != 8) {
+            glGenVertexArrays(1, &g_vao_layout[nt]);
+            glBindVertexArray(g_vao_layout[nt]);
+            glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+        } else {
+            glBindVertexArray(g_vao_layout[nt]);
+        }
+        const GLsizei stride = GLsizei((kVertexHeadFloats + 3 * nt) * sizeof(float));
+        glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, stride, (void*)0);
+        glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, stride, (void*)(4 * sizeof(float)));
+        glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, stride, (void*)(8 * sizeof(float)));
+        for (int i = 0; i < nt; ++i) glVertexAttribPointer(3 + i, 3, GL_FLOAT, GL_FALSE, stride, (void*)((12 + 3 * i) * sizeof(float)));
+        for (int i = 0; i < 3 + nt; ++i) glEnableVertexAttribArray(i);
+    }
+    for (int i = 0; i < 8; ++i) glVertexAttrib3f(3 + i, 0.0f, 0.0f, 1.0f);  // what a disabled texcoord attribute reads
+    glBindVertexArray(g_vao_layout[8]);
+    g_layout = 8;
+    {
+        const char* env = std::getenv("GCRECOMP_GP_COMPACT");
+        gcrecomp::gp::g_compact_vertices = !env || std::atoi(env) != 0;
+        std::fprintf(stderr, "[GL] vertices: %s\n", gcrecomp::gp::g_compact_vertices ? "compact (the texcoord sets the draw uses)" : "full (8 texcoord sets, GCRECOMP_GP_COMPACT=0)");
+    }
 
     const uint8_t white[4] = {255, 255, 255, 255};
     glGenTextures(1, &g_white);
@@ -1716,9 +1740,17 @@ struct Batch {
     std::vector<std::pair<const float*, uint32_t>> segs;  // vertices, count
     bool retained = false;
     size_t floats = 0;  // floats of all the draws collected
+    uint32_t stride = kVertexFloats;  // floats a vertex of the batch has (all draws of a batch have the same layout)
 } g_batch;
 size_t g_ring_used = 0;
 bool g_in_draw = false;
+bool g_draw_sampled = false;  // this draw is one of those the per-draw timers measure
+
+void bind_layout(int ntex) {
+    if (g_layout == ntex) return;
+    glBindVertexArray(g_vao_layout[ntex]);
+    g_layout = ntex;
+}
 
 // What a batch drew is done with: forget its vertices, and let the queue have the records back.
 static void batch_forget() {
@@ -1737,8 +1769,8 @@ static const float* batch_contiguous() {
     g_batch.verts.clear();
     g_batch.verts.reserve_more(g_batch.floats);
     for (const auto& seg : g_batch.segs) {
-        std::memcpy(g_batch.verts.tail(), seg.first, size_t(seg.second) * kVertexFloats * sizeof(float));
-        g_batch.verts.used += size_t(seg.second) * kVertexFloats;
+        std::memcpy(g_batch.verts.tail(), seg.first, size_t(seg.second) * g_batch.stride * sizeof(float));
+        g_batch.verts.used += size_t(seg.second) * g_batch.stride;
     }
     return g_batch.verts.data();
 }
@@ -1756,9 +1788,10 @@ void flush_batch(int why) {
     ++g_render_stats.flush_why[why];
     static uint64_t nested_ns = 0;  // renderer::draw's own timer already counts a flush it makes
     bench::ScopedNs timer(g_in_draw ? nested_ns : g_render_stats.draw_ns);
-    constexpr size_t kVertexBytes = kVertexFloats * sizeof(float);
-    constexpr size_t kRingBytes = (16u << 20) / kVertexBytes * kVertexBytes;
+    const size_t kVertexBytes = size_t(g_batch.stride) * sizeof(float);
+    const size_t kRingBytes = (16u << 20) / kVertexBytes * kVertexBytes;
     const size_t bytes = g_batch.floats * sizeof(float);
+    bind_layout(int((g_batch.stride - kVertexHeadFloats) / 3));
     GLint first = 0;
     size_t vring_off = 0, iring_off = 0;
     const size_t idx_bytes = g_batch.idx.size() * sizeof(uint32_t);
@@ -1767,7 +1800,7 @@ void flush_batch(int why) {
         if (g_batch.retained) {
             uint8_t* out = g_vring.ptr + vring_off;
             for (const auto& seg : g_batch.segs) {  // the queue's vertices go to the GL buffer: the one copy
-                const size_t n = size_t(seg.second) * kVertexFloats * sizeof(float);
+                const size_t n = size_t(seg.second) * g_batch.stride * sizeof(float);
                 std::memcpy(out, seg.first, n);
                 out += n;
             }
@@ -1781,6 +1814,7 @@ void flush_batch(int why) {
         glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(bytes), batch_contiguous(), GL_STREAM_DRAW);
         g_ring_valid = false;
     } else {
+        if (g_ring_used % kVertexBytes) g_ring_used += kVertexBytes - g_ring_used % kVertexBytes;  // a whole number of this layout's vertices in
         if (!g_ring_valid || g_ring_used + bytes > kRingBytes) {
             glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(kRingBytes), nullptr, GL_STREAM_DRAW);
             g_ring_valid = true;
@@ -1792,7 +1826,7 @@ void flush_batch(int why) {
         if (dst && g_batch.retained) {
             uint8_t* out = static_cast<uint8_t*>(dst);
             for (const auto& seg : g_batch.segs) {  // the queue's vertices go to the GL buffer: the one copy
-                const size_t n = size_t(seg.second) * kVertexFloats * sizeof(float);
+                const size_t n = size_t(seg.second) * g_batch.stride * sizeof(float);
                 std::memcpy(out, seg.first, n);
                 out += n;
             }
@@ -1838,10 +1872,12 @@ void flush_batch(int why) {
 }
 
 void batch_add(const DrawCall& call, const State& s) {
-    bench::ScopedNs add_timer(g_render_stats.add_ns);
+    bench::ScopedNs add_timer(g_render_stats.add_ns, g_draw_sampled);
     ++g_render_stats.draws_batched;
     VertexBuffer& verts = g_batch.verts;
     std::vector<uint32_t>& idx = g_batch.idx;
+    if (g_batch.open && g_batch.floats && g_batch.stride != call.stride) flush_batch(kWhySize);  // another vertex layout
+    if (!g_batch.floats) g_batch.stride = call.stride;
     if (g_batch.open && (g_batch.floats * sizeof(float) > (8u << 20) || (g_batch.early_z && g_batch.boxes.size() >= 64) ||
                          (g_batch.floats && g_batch.retained != call.retain)))
         flush_batch(kWhySize);
@@ -1851,7 +1887,7 @@ void batch_add(const DrawCall& call, const State& s) {
         // The box of the draw in clip space (a vertex at or behind the eye plane: the whole screen), a little widened.
         float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
         for (uint32_t v = 0; v < call.vertex_count; ++v) {
-            const float* f = call.vertices + size_t(v) * kVertexFloats;
+            const float* f = call.vertices + size_t(v) * call.stride;
             if (!(f[3] > 0.0f)) {
                 x0 = y0 = -1e30f;
                 x1 = y1 = 1e30f;
@@ -1877,9 +1913,9 @@ void batch_add(const DrawCall& call, const State& s) {
     }
     g_batch.early_z = early_z;
     ++g_batch.ndraws;
-    const uint32_t base = uint32_t(g_batch.floats / kVertexFloats), n = call.vertex_count;
+    const uint32_t base = uint32_t(g_batch.floats / g_batch.stride), n = call.vertex_count;
     {
-        const size_t floats = size_t(n) * kVertexFloats;
+        const size_t floats = size_t(n) * call.stride;
         if (call.retain) {
             // The vertices stay in the queue's record until the batch is drawn.
             gcrecomp::gp::queue::retain_current();
@@ -1954,8 +1990,9 @@ static void draw_direct(const DrawCall& call, const State& s) {
     if (count == 0) return;
     // Vertices go to the next free part of one big buffer (glBufferData per draw allocated a new buffer each time);
     // when it is full the buffer is orphaned and filling starts over.
-    constexpr size_t kVertexBytes = kVertexFloats * sizeof(float);
-    constexpr size_t kRingBytes = (16u << 20) / kVertexBytes * kVertexBytes;  // a whole number of vertices
+    const size_t kVertexBytes = size_t(call.stride) * sizeof(float);
+    const size_t kRingBytes = (16u << 20) / kVertexBytes * kVertexBytes;  // a whole number of vertices
+    bind_layout(int(call.ntex()));
     size_t& ring_used = g_ring_used;
     static std::vector<uint8_t> oversized;  // only for a draw larger than the ring
     const size_t bytes = size_t(count) * kVertexBytes;
@@ -1968,7 +2005,7 @@ static void draw_direct(const DrawCall& call, const State& s) {
         static const int order[6] = {0, 1, 2, 0, 2, 3};
         for (uint32_t q = 0; q + 3 < call.vertex_count; q += 4)
             for (int k : order) {
-                std::memcpy(dst, data + size_t(q + k) * kVertexFloats, kVertexBytes);
+                std::memcpy(dst, data + size_t(q + k) * call.stride, kVertexBytes);
                 dst += kVertexBytes;
             }
     };
@@ -1984,6 +2021,7 @@ static void draw_direct(const DrawCall& call, const State& s) {
         glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(bytes), oversized.data(), GL_STREAM_DRAW);
         g_ring_valid = false;
     } else {
+        if (ring_used % kVertexBytes) ring_used += kVertexBytes - ring_used % kVertexBytes;
         if (!g_ring_valid || ring_used + bytes > kRingBytes) {
             glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(kRingBytes), nullptr, GL_STREAM_DRAW);
             g_ring_valid = true;
@@ -2008,8 +2046,8 @@ static void draw_direct(const DrawCall& call, const State& s) {
         static float minx = 1e9f, maxx = -1e9f, miny = 1e9f, maxy = -1e9f;
         static int frame_draws = 0;
         for (uint32_t v = 0; v < call.vertex_count; ++v) {
-            const float w = data[size_t(v) * kVertexFloats + 3];
-            const float cx = data[size_t(v) * kVertexFloats] / w, cy = data[size_t(v) * kVertexFloats + 1] / w;
+            const float w = data[size_t(v) * call.stride + 3];
+            const float cx = data[size_t(v) * call.stride] / w, cy = data[size_t(v) * call.stride + 1] / w;
             minx = std::min(minx, cx); maxx = std::max(maxx, cx); miny = std::min(miny, cy); maxy = std::max(maxy, cy);
         }
         ++frame_draws;
@@ -2040,14 +2078,17 @@ static void draw_direct(const DrawCall& call, const State& s) {
     if (g_vring.ok()) g_vring.issued(vring_off, bytes);
 }
 
-float* vertex_storage(Primitive primitive, uint32_t count) {
+float* vertex_storage(Primitive primitive, uint32_t count, uint32_t stride) {
     static const bool merge = std::getenv("GP_DRAW_MERGE") == nullptr || std::atoi(std::getenv("GP_DRAW_MERGE")) != 0;
     if (merge && (primitive == kQuads || primitive == kTriangles || primitive == kTriangleStrip || primitive == kTriangleFan)) {
-        g_batch.verts.reserve_more(size_t(count) * kVertexFloats);
+        // The vertices are decoded into the tail of the batch: a draw with another layout starts a new batch (drawn now, with the
+        // state its draws were made under: nothing has changed since).
+        if (g_batch.open && g_batch.floats && g_batch.stride != stride) flush_batch(kWhySize);
+        g_batch.verts.reserve_more(size_t(count) * stride);
         return g_batch.verts.tail();
     }
     static std::vector<float> scratch;  // drawn at once: lines, points, batching off
-    if (scratch.size() < size_t(count) * kVertexFloats) scratch.resize(size_t(count) * kVertexFloats);
+    if (scratch.size() < size_t(count) * stride) scratch.resize(size_t(count) * stride);
     return scratch.data();
 }
 
@@ -2059,7 +2100,11 @@ void draw(const DrawCall& call, const State& s) {
         g_frame_gl_first_ns = bench::now_ns();
         g_gpu_timer.begin();
     }
-    bench::ScopedNs timer(g_render_stats.draw_ns);
+    // The per-draw timers (draw, apply, add) time one draw in eight and count it eight times: eight clock reads a draw were a tenth of the
+    // GL thread's cycles. (The flush timers, one per batch, are exact.)
+    static uint32_t sample_counter = 0;
+    g_draw_sampled = (++sample_counter & (bench::ScopedNs::kSample - 1)) == 0;
+    bench::ScopedNs timer(g_render_stats.draw_ns, g_draw_sampled);
     struct InDraw {
         InDraw() { g_in_draw = true; }
         ~InDraw() { g_in_draw = false; }
@@ -2080,9 +2125,9 @@ void draw(const DrawCall& call, const State& s) {
             std::fprintf(stderr, "[GL]   stage %d: color=%06X alpha=%06X tref=%06X ksel=%06X\n", i, s.bp[0xC0 + 2 * i], s.bp[0xC1 + 2 * i],
                          s.bp[0x28 + i / 2], s.bp[0xF6 + i / 2]);
         for (uint32_t v = 0; v < call.vertex_count && v < 4; ++v) {
-            const float* f = call.vertices + size_t(v) * kVertexFloats;
+            const float* f = call.vertices + size_t(v) * call.stride;
             std::fprintf(stderr, "[GL]   v%u clip=(%g %g %g %g) c0=(%g %g %g %g) uv0=(%g %g %g)\n", v, f[0], f[1], f[2], f[3], f[4], f[5],
-                         f[6], f[7], f[12], f[13], f[14]);
+                         f[6], f[7], call.ntex() ? f[12] : 0.0f, call.ntex() ? f[13] : 0.0f, call.ntex() ? f[14] : 1.0f);
         }
         std::fprintf(stderr, "[GL]   tex0 img0=%06X img3=%06X mode0=%06X\n", s.bp[0x88], s.bp[0x94], s.bp[0x80]);
     }
@@ -2115,7 +2160,7 @@ void draw(const DrawCall& call, const State& s) {
         batch_gen = s.gen;
     }
     {
-        bench::ScopedNs apply_timer(g_render_stats.apply_ns);
+        bench::ScopedNs apply_timer(g_render_stats.apply_ns, g_draw_sampled);
         apply_state(s);
     }
     if (s.bp[0x41] & 1) ++g_render_stats.draws_blended;
@@ -2174,7 +2219,7 @@ static void present_filtered(const CopyRequest& r, const State& s, const CopyFil
     glUniform4f(g_present_loc.weights, float(f.above) / 64.0f, float(f.centre) / 64.0f, float(f.below) / 64.0f, 0.0f);
     glDrawArrays(GL_TRIANGLES, 0, 3);
     bind_unit_texture(kEfbUnit, g_white);  // the draws' sampler for this unit must not read the texture they render to
-    glBindVertexArray(g_vao);
+    glBindVertexArray(g_vao_layout[g_layout]);
     glUseProgram(g_active);
 }
 
@@ -2234,7 +2279,7 @@ static bool copy_to_gpu(const EfbCopyParams& p, uint32_t addr, uint32_t extent) 
     glUniform2i(g_copy_mode_loc, p.half_scale ? 1 : 0, p.format == uint8_t(EfbCopyFormat::RGBA8) ? 1 : 0);
     glDrawArrays(GL_TRIANGLES, 0, 3);
     bind_unit_texture(kEfbUnit, g_white);
-    glBindVertexArray(g_vao);
+    glBindVertexArray(g_vao_layout[g_layout]);
     glUseProgram(g_active);
     glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
     invalidate_shadow();  // viewport, scissor, blend, depth, cull and colour mask were changed here

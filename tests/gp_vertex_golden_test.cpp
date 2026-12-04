@@ -30,9 +30,9 @@ namespace gcrecomp::gp::renderer {
 bool init(int, int, const char*, int) { return true; }
 void shutdown() {}
 void flush_copies() {}
-float* vertex_storage(Primitive, uint32_t count) {
+float* vertex_storage(Primitive, uint32_t count, uint32_t stride) {
     static std::vector<float> storage;
-    storage.resize(size_t(count) * kVertexFloats);
+    storage.resize(size_t(count) * stride);
     return storage.data();
 }
 void draw(const DrawCall& call, const State&) {
@@ -42,11 +42,18 @@ void draw(const DrawCall& call, const State&) {
     mix(head, sizeof head);
     // The bits of every float, except that any NaN counts as one: which payload a NaN keeps depends on the operand order the
     // compiler picked for a commutative add or multiply, and a NaN vertex is garbage whatever its payload.
-    for (size_t i = 0, n = size_t(call.vertex_count) * kVertexFloats; i < n; ++i) {
-        uint32_t w;
-        std::memcpy(&w, call.vertices + i, 4);
-        if (call.vertices[i] != call.vertices[i]) w = 0x7FC00000u;
-        mix(&w, 4);
+    // A compact vertex (DrawCall::stride) stands for the full one: the texcoord sets it leaves out are (0, 0, 1).
+    for (uint32_t v = 0; v < call.vertex_count; ++v) {
+        const float* f = call.vertices + size_t(v) * call.stride;
+        for (uint32_t i = 0; i < uint32_t(kVertexFloats); ++i) {
+            uint32_t w;
+            float x;
+            if (i < call.stride) x = f[i];
+            else x = (i - kVertexHeadFloats) % 3 == 2 ? 1.0f : 0.0f;
+            std::memcpy(&w, &x, 4);
+            if (x != x) w = 0x7FC00000u;
+            mix(&w, 4);
+        }
     }
 }
 void copy_efb(const CopyRequest&, const State&) {}
@@ -329,16 +336,20 @@ int main() {
         int stages;  // 0: synchronous, 1: one render thread, 2: parse thread and GL thread
         bool chunked;
         size_t ring;
+        bool compact = false;  // the vertices carry only the texcoord sets the draw uses (g_compact_vertices)
     };
     // Synchronous (the old path), on the render thread with a ring of 1 MB, and on the render thread with the smallest ring, which
     // makes the producer wait for room all the time and the ring wrap.
     const Mode modes[] = {{"synchronous", 0, false, 0},       {"synchronous, chunked", 0, true, 0},    {"render thread", 1, false, 1 << 20},
                           {"render thread, chunked", 1, true, 1 << 20}, {"render thread, 64 KB ring", 1, true, 1 << 16},
                           {"parse + GL thread", 2, false, 1 << 20}, {"parse + GL thread, chunked", 2, true, 1 << 20},
-                          {"parse + GL thread, 64 KB ring", 2, true, 1 << 16}};
+                          {"parse + GL thread, 64 KB ring", 2, true, 1 << 16},
+                          {"synchronous, compact vertices", 0, false, 0, true}, {"render thread, compact vertices", 1, true, 1 << 20, true},
+                          {"parse + GL thread, compact vertices", 2, true, 1 << 20, true}};
     int failed = 0;
     for (const Mode& m : modes) {
         uint64_t h = 0;
+        g_compact_vertices = m.compact;
         if (!run(m.stages, m.chunked, m.ring, &h)) return 1;
         std::printf("%-26s draws %llu vertices %llu hash %016llx\n", m.name, (unsigned long long)g_draws, (unsigned long long)g_vertices,
                     (unsigned long long)h);

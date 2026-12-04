@@ -46,12 +46,20 @@ enum Primitive : uint32_t { kQuads = 0, kTriangles = 2, kTriangleStrip = 3, kTri
 
 // Floats per vertex handed to the renderer: clip position (4), two colors (4+4), eight texcoords (3 each).
 constexpr int kVertexFloats = 4 + 4 + 4 + 8 * 3;
+// A draw that uses fewer texcoord sets than the generators it has (BP genmode) carries only those: its vertices are the first
+// 12 + 3 * ntex floats of the full vertex, the sets after them are the defaults (0, 0, 1) (the real renderer's per-layout vertex
+// arrays leave them disabled, so GL supplies that constant). 150 000 vertices of 144 bytes a frame were 21 MB written by the parse
+// thread, copied and read again; one set is 60 bytes. Off (the full vertex) until the renderer asks for it: g_compact_vertices.
+constexpr int kVertexHeadFloats = 4 + 4 + 4;
+extern bool g_compact_vertices;
 
 struct DrawCall {
     Primitive primitive;
     uint32_t vertex_count;
-    const float* vertices;  // vertex_count * kVertexFloats
+    const float* vertices;  // vertex_count * stride
     bool retain = false;    // the vertices stay valid until the renderer's batch is drawn (the GL thread's queue record): no copy needed
+    uint32_t stride = kVertexFloats;  // floats from one vertex to the next: kVertexHeadFloats + 3 * texcoord sets stored
+    uint32_t ntex() const { return (stride - kVertexHeadFloats) / 3; }
 };
 
 struct CopyRequest {
@@ -91,10 +99,10 @@ void feed(const uint8_t* data, size_t n);
 namespace renderer {
 bool init(int window_w, int window_h, const char* screenshot_dir, int max_screenshots);
 void shutdown();
-// Room for the vertices of the next draw(): count * kVertexFloats floats, which the parser fills and passes as DrawCall::vertices.
+// Room for the vertices of the next draw(): count * `stride` floats (kVertexFloats unless the renderer asked for compact vertices), which the parser fills and passes as DrawCall::vertices.
 // The renderer may hand out the tail of the batch it is collecting, so that the vertices are decoded where they stay; the pointer
 // is valid until the next call into the renderer, which must be that draw() (or none: the vertices are then dropped).
-float* vertex_storage(Primitive primitive, uint32_t count);
+float* vertex_storage(Primitive primitive, uint32_t count, uint32_t stride);
 void draw(const DrawCall& call, const State& state);
 void copy_efb(const CopyRequest& request, const State& state);
 // The game synchronised with the GPU (draw-sync token, draw done): copies kept on the GPU are written to guest memory.
