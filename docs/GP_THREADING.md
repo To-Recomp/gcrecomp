@@ -2,16 +2,27 @@
 
 The guest's stores to the write-gather pipe (0xCC008000) used to be parsed, decoded, lit, batched and drawn by the thread that
 made them, inside the store. In a heavy scene that is most of a frame (a battle: 12 000 draws, 108 000 vertices; a cutscene
-20 000 draws) on top of the game's own code, all on one core. Now the stores only go into a ring buffer, and a second thread,
-**gp-render**, takes the bytes out in order and does everything else: the command parser, the register state, vertex decode and
-lighting, texture decoding and upload, batching, every GL call, the EFB copies, the presentation of the frame and the overlay.
-`GCRECOMP_GP_THREADS=0` runs the old path (all of it inside the store, on the guest thread) for A/B comparisons and bisecting;
-`GCRECOMP_GP_RING_MB=N` sizes the ring (default 8 MB, about three heavy frames of commands).
+20 000 draws) on top of the game's own code, all on one core. Now the stores only go into a ring buffer and two more threads do
+the rest, in two stages:
+
+* **gp-render (the parse thread)** takes the bytes out in order and runs the command parser, the register state and the vertex
+  decode and lighting (about two thirds of the cost of a draw). It writes what the next stage needs into a second queue: the
+  register state the renderer reads whenever it changed, TLUT loads, the draws with their vertices decoded in place, EFB copies,
+  the token, the sync points.
+* **gp-gl (the GL thread)** owns the GL context and the window's swap: state translation, texture validation and decoding,
+  batching, every GL call, the EFB copies, the presentation of the frame, the overlay.
+
+`GCRECOMP_GP_THREADS` chooses: `2` (default) both stages, `1` one render thread for both (the first version of this work: the
+parse and the GL calls on the same thread), `0` everything inside the store on the guest thread, as before (A/B comparisons,
+bisecting, exact `GP_RECORD` snapshots). `GCRECOMP_GP_RING_MB=N` sizes the first ring (default 8 MB, about three heavy frames of
+commands); the second queue is 32 MB.
 
 ```
-guest thread(s) --wgp_write--> ring buffer (SPSC, bytes) --> gp-render: parser -> decode -> batch -> GL -> swap
-        ^                                                          |
-        +---- run_sync()/guard hook: wait for the render thread ---+
+guest thread(s) --wgp_write--> ring 1 (bytes) --> gp-render: parser, XF/BP/CP state, decode, lighting
+                                                        |   queue 2 (records: state snapshots, TLUT, draws with their vertices,
+                                                        v   copies, tokens, requests)
+                                               gp-gl: apply state, textures, batches, GL, EFB copies, swap, overlay
+       ^---- run_sync()/the guard hook: wait for both -------------^
 ```
 
 This is the model of Dolphin's dual-core mode, and of the console itself: the command processor reads the FIFO asynchronously
@@ -19,17 +30,20 @@ behind the CPU, and a program that is correct on the console synchronises with t
 
 ## What stays ordered, and how
 
-The render thread executes the stream strictly in the order the guest wrote it, so everything that is *a function of the stream*
-needs nothing else: BP/XF/CP register state (each draw runs with the state of its place in the stream), display lists called from
-the stream, TLUT loads, the token written by BP 0x47/0x48, EFB copies, the XFB copy that presents a frame. The state lives in
-`g_state` and is touched only by the render thread (and by `gp::reset()` after `sync_pipeline()`).
+Both queues are in stream order, so everything that is *a function of the stream* needs nothing else: BP/XF/CP register state
+(each draw runs with the state of its place in the stream), display lists called from the stream, TLUT loads, the token written by
+BP 0x47/0x48, EFB copies, the XFB copy that presents a frame. The state lives in `g_state`, touched only by the parse thread (and
+by `gp::reset()` after `sync_pipeline()`). The GL thread has its own copy of the part the renderer reads (BP, the TEV colours,
+the XF registers, the TLUT): the parse thread sends a snapshot (about 2.2 KB) before the first draw or copy after `State::gen`
+changed (the renderer already keys its caches on `gen`, so it is exactly the set of changes the renderer can see), and each TLUT
+load as a delta. A diagnostic bundle (F10) waits for the GL thread before it is finished.
 
 What the guest can observe of the GP, and what it does there:
 
 | Observed by the guest | How |
 | --- | --- |
 | `GXDrawDone` (HLE: "the GPU has finished") | `run_sync()`: runs `flush_copies()` on the render thread after every byte written so far, and waits. EFB copies kept on the GPU are in guest memory when it returns, as before. |
-| The draw-sync token (PE register 0xCC00100E, `GXReadDrawSync`) | written by the render thread when it reaches BP 0x47/0x48, as one 16-bit store; a guest that polls it simply sees it later. Reads of bytes of an EFB copy that is still on the GPU: the read guard (below). |
+| The draw-sync token (PE register 0xCC00100E, `GXReadDrawSync`) | written by the thread that owns GL when it reaches BP 0x47/0x48 (a record behind the draws before it in queue 2, so it appears only when they are drawn), as one 16-bit atomic store; a guest that polls it simply sees it later. Reads of bytes of an EFB copy that is still on the GPU: the read guard (below). |
 | Bytes of an EFB-to-memory copy | The guard (`Memory::read_guard_hook`) is hit by the guest thread: the hook runs `flush_overlapping()` on the render thread through `run_sync()` and waits, so the copy is written first. A read *before the render thread has even reached the copy command* is not caught: on the console that read is a race with the GPU too, and a correct game waits for a token or draw-done first. |
 | FIFO pointers, status registers | Not modelled before, not now: the stream is consumed as it is written; the write pointer is only kept while the game records a display list (the guest-side path of `wgp_write`, which does not go through the render thread). |
 | Presentation / retrace | The VI retrace clock is wall time and does not depend on the GP. The swap (with the player's vsync) now blocks the render thread, not the guest; the ring is the back-pressure. |
@@ -54,17 +68,18 @@ the read guard.
 ## The GL context, the window, the overlay
 
 * The context is created by `gp::init` on the caller's thread (so is the window, `SDL_PumpEvents` stays there), released, and made
-  current on gp-render for its whole life. `stop_pipeline()` drains, joins and makes it current on the caller again for
-  `renderer::shutdown()`. Only gp-render calls GL.
+  current on the GL thread (gp-gl; gp-render with `GCRECOMP_GP_THREADS=1`) for its whole life. `stop_pipeline()` drains, joins and makes it current on the caller again for
+  `renderer::shutdown()`. Only that thread calls GL.
 * Window events, the input state and the settings are handled by `pump_events()` on the guest thread at every retrace, as before.
   The overlay (Dear ImGui) is fed events there and drawn on the render thread: both under one mutex. Settings that need the GL
   context (the swap interval) are stored as an atomic and applied by gp-render before the next swap or when it is idle
   (`idle_tick`); fullscreen, aspect, stick dead zone and the audio sink are applied on the guest thread. The input module has its
   own mutex (events and frame update were already two threads' business).
-* Screenshots and signatures a script asks for are taken by gp-render at presentation (`write_screenshot`), as the next frame it
-  presents; the diagnostic bundle (F10) is armed by an atomic and recorded on gp-render. `GCRECOMP_BENCH` counters are written
+* Screenshots and signatures a script asks for are taken by the GL thread at presentation (`write_screenshot`), as the next frame it
+  presents; the diagnostic bundle (F10) is armed by an atomic and recorded on the GL thread. `GCRECOMP_BENCH` counters are written
   by whoever owns them; the bench thread reads them as before, plus `pipe_full_ms` (the guest waited for room in the ring),
-  `pipe_sync_ms` and `pipe_syncs` (waits in `run_sync`) and `pipe_mb` (stream MB/s).
+  `pipe_sync_ms` and `pipe_syncs` (waits in `run_sync`) and `pipe_mb` (stream MB/s). With two stages `parse_ms` is the parse
+  thread's work (parse, decode, lighting) and no longer contains the renderer: `draw_ms` and the GL-side counters are the GL thread's.
 * `GP_RECORD`: the snapshot of guest RAM is taken when gp-render reaches the frame, by which time the guest has run on. Record
   with `GCRECOMP_GP_THREADS=0` when the snapshot must be exact (the replay shows the same costs either way).
 
@@ -83,8 +98,10 @@ the read guard.
 
 * `gp_pipeline_test`: ordering of bytes and requests across ring sizes (64 KB, 1 MB), writes larger than the ring, a slow
   consumer, producers on different threads taking turns, start/stop.
-* `gp_vertex_golden_test`: the same random scenes in five modes (synchronous, chunked into 1-11 byte stores, render thread with a
-  1 MB ring, chunked, 64 KB ring) must give one checksum.
+* `gp_vertex_golden_test`: the same random scenes in eight modes (synchronous, one render thread, parse + GL thread; each whole,
+  chunked into 1-11 byte stores, and with a 64 KB ring) must give one checksum.
+* `gp_threaded_order_test`: with a slow renderer, in every mode: the token appears only after the draws before it, GXDrawDone's
+  hook runs after all draws, copies reach the renderer between the same draws.
 * `gp_replay --hash` and `GP_SHOT_EVERY`: vertex hash and PPM frames of recorded scenes, `GCRECOMP_GP_THREADS=0` against the
   default, byte for byte (`tools/frames-compare.sh`).
 * ThreadSanitizer (`-fsanitize=thread`) on the unit tests and on the replay; see docs/BENCHMARK.md for the commands.

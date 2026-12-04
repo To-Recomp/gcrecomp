@@ -21,6 +21,7 @@
 #include "gcrecomp/runtime.h"
 #include "gp_internal.h"
 #include "gp_pipeline.h"
+#include "gp_queue.h"
 #include "diag.h"
 #include "efb_copy.h"
 #include "gp_decode.h"
@@ -261,6 +262,187 @@ void unpack_rgba8(uint32_t packed, float out[4]) {
     out[1] = ((packed >> 16) & 255) / 255.0f;
     out[2] = ((packed >> 8) & 255) / 255.0f;
     out[3] = (packed & 255) / 255.0f;
+}
+
+
+// ---- Where the draws go --------------------------------------------------------------------------------------------------
+// Without a second stage the renderer is called right here. With one (docs/GP_THREADING.md) the parser, which runs on the parse
+// thread, writes what the GL thread needs into the queue (gp_queue.h): the register state the renderer reads, whenever it
+// changed (State::gen), the TLUT loads, the draws with their vertices decoded in place, the EFB copies and the sync points.
+bool g_two_stage = false;
+State* g_gl_state = nullptr;  // the GL thread's copy of the State fields the renderer reads
+uint32_t g_snap_gen = ~0u;    // State::gen of the last snapshot sent
+bool g_snap_full = true;      // the next snapshot carries the whole TLUT (after a reset or a state restore)
+
+struct SnapshotRec {
+    queue::Header h;
+    uint32_t gen, tlut_gen, pad[4];
+    uint32_t bp[256];
+    float tev_reg[4][4], tev_konst[4][4];
+    uint32_t xf[0x100];  // XF registers 0x1000..0x10FF
+};
+struct TlutRec {
+    queue::Header h;
+    uint32_t offset, bytes, pad[4];
+    // bytes follow
+};
+struct DrawRec {
+    queue::Header h;
+    uint32_t prim, count, pad[4];
+    // count * kVertexFloats floats follow
+};
+struct CopyRec {
+    queue::Header h;
+    CopyRequest r;
+};
+static_assert(sizeof(SnapshotRec) % 16 == 0 && sizeof(TlutRec) % 16 == 0 && sizeof(DrawRec) % 16 == 0, "records are 16-byte units");
+constexpr size_t kTlutChunk = 32768;
+
+size_t round16(size_t n) { return (n + 15) & ~size_t(15); }
+
+void sink_tlut(uint32_t offset, const uint8_t* data, uint32_t bytes) {
+    for (uint32_t done = 0; done < bytes;) {
+        const uint32_t n = std::min<uint32_t>(bytes - done, kTlutChunk);
+        const size_t size = round16(sizeof(TlutRec) + n);
+        TlutRec* r = reinterpret_cast<TlutRec*>(queue::reserve(size));
+        r->h = {queue::kTlut, uint32_t(size)};
+        r->offset = offset + done;
+        r->bytes = n;
+        std::memcpy(reinterpret_cast<uint8_t*>(r) + sizeof(TlutRec), data + done, n);
+        queue::commit(size);
+        done += n;
+    }
+}
+
+// The renderer's view of the register state is the one of the draw it is about to get: send it when it changed.
+void sink_snapshot() {
+    const State& s = g_state;
+    if (!g_snap_full && g_snap_gen == s.gen) return;
+    if (g_snap_full) {
+        sink_tlut(0, s.tlut, sizeof s.tlut);
+        g_snap_full = false;
+    }
+    SnapshotRec* r = reinterpret_cast<SnapshotRec*>(queue::reserve(sizeof(SnapshotRec)));
+    r->h = {queue::kSnapshot, uint32_t(sizeof(SnapshotRec))};
+    r->gen = s.gen;
+    r->tlut_gen = s.tlut_gen;
+    std::memcpy(r->bp, s.bp, sizeof r->bp);
+    std::memcpy(r->tev_reg, s.tev_reg, sizeof r->tev_reg);
+    std::memcpy(r->tev_konst, s.tev_konst, sizeof r->tev_konst);
+    std::memcpy(r->xf, s.xf + 0x1000, sizeof r->xf);
+    queue::commit(sizeof(SnapshotRec));
+    g_snap_gen = s.gen;
+}
+
+uint8_t* g_draw_rec = nullptr;  // the record reserved by sink_vertex_storage(), for sink_draw()
+
+float* sink_vertex_storage(Primitive prim, uint32_t count) {
+    if (!g_two_stage) return renderer::vertex_storage(prim, count);
+    sink_snapshot();
+    g_draw_rec = queue::reserve(round16(sizeof(DrawRec) + size_t(count) * kVertexFloats * sizeof(float)));
+    return reinterpret_cast<float*>(g_draw_rec + sizeof(DrawRec));
+}
+
+void sink_draw(const DrawCall& call) {
+    if (!g_two_stage) {
+        renderer::draw(call, g_state);
+        return;
+    }
+    const size_t size = round16(sizeof(DrawRec) + size_t(call.vertex_count) * kVertexFloats * sizeof(float));
+    DrawRec* r = reinterpret_cast<DrawRec*>(g_draw_rec);
+    r->h = {queue::kDraw, uint32_t(size)};
+    r->prim = uint32_t(call.primitive);
+    r->count = call.vertex_count;
+    queue::commit(size);
+}
+
+void sink_copy_efb(const CopyRequest& req) {
+    if (!g_two_stage) {
+        renderer::copy_efb(req, g_state);
+        return;
+    }
+    sink_snapshot();
+    CopyRec* r = reinterpret_cast<CopyRec*>(queue::reserve(round16(sizeof(CopyRec))));
+    r->h = {queue::kCopy, uint32_t(round16(sizeof(CopyRec)))};
+    r->r = req;
+    queue::commit(round16(sizeof(CopyRec)));
+}
+
+void write_token(uint32_t value) {
+    uint8_t* pe = g_mem.hw_regs + (0xCC00100E - Memory::HW_REG_BASE);
+    const uint16_t token = uint16_t(((value >> 8) & 0xFF) | ((value & 0xFF) << 8));  // big-endian in memory
+    __atomic_store_n(reinterpret_cast<uint16_t*>(pe), token, __ATOMIC_RELAXED);  // one store: the guest may read it meanwhile
+}
+
+struct TokenRec {
+    queue::Header h;
+    uint32_t value, pad[5];
+};
+
+void sink_token(uint32_t value) {
+    if (!g_two_stage) {
+        write_token(value);
+        renderer::flush_copies();
+        return;
+    }
+    TokenRec* r = reinterpret_cast<TokenRec*>(queue::reserve(sizeof(TokenRec)));
+    r->h = {queue::kToken, uint32_t(sizeof(TokenRec))};
+    r->value = value;
+    queue::commit(sizeof(TokenRec));
+}
+
+void sink_flush_copies() {
+    if (!g_two_stage) {
+        renderer::flush_copies();
+        return;
+    }
+    queue::Header* r = reinterpret_cast<queue::Header*>(queue::reserve(16));
+    *r = {queue::kFlushCopies, 16};
+    queue::commit(16);
+}
+
+// Everything given to the GL thread so far has been done.
+void sink_sync() {
+    if (g_two_stage) queue::run_sync([](void*) {}, nullptr);
+}
+
+void gl_thread_handle(const queue::Header* h) {
+    State& s = *g_gl_state;
+    switch (h->type) {
+        case queue::kSnapshot: {
+            const SnapshotRec* r = reinterpret_cast<const SnapshotRec*>(h);
+            s.gen = r->gen;
+            s.tlut_gen = r->tlut_gen;
+            std::memcpy(s.bp, r->bp, sizeof r->bp);
+            std::memcpy(s.tev_reg, r->tev_reg, sizeof r->tev_reg);
+            std::memcpy(s.tev_konst, r->tev_konst, sizeof r->tev_konst);
+            std::memcpy(s.xf + 0x1000, r->xf, sizeof r->xf);
+            break;
+        }
+        case queue::kTlut: {
+            const TlutRec* r = reinterpret_cast<const TlutRec*>(h);
+            std::memcpy(s.tlut + r->offset, reinterpret_cast<const uint8_t*>(r) + sizeof(TlutRec), r->bytes);
+            break;
+        }
+        case queue::kDraw: {
+            const DrawRec* r = reinterpret_cast<const DrawRec*>(h);
+            const DrawCall call{Primitive(r->prim), r->count, reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(r) + sizeof(DrawRec))};
+            renderer::draw(call, s);
+            break;
+        }
+        case queue::kCopy:
+            renderer::copy_efb(reinterpret_cast<const CopyRec*>(h)->r, s);
+            break;
+        case queue::kFlushCopies:
+            renderer::flush_copies();
+            break;
+        case queue::kToken:
+            write_token(reinterpret_cast<const TokenRec*>(h)->value);
+            renderer::flush_copies();
+            break;
+        default:
+            break;
+    }
 }
 
 class Parser {
@@ -533,18 +715,18 @@ private:
             const uint32_t bytes = ((value >> 10) & 0x7FF) * 32;
             if (offset + bytes <= sizeof(s.tlut)) {
                 std::memcpy(s.tlut + offset, g_mem.gp_ptr(src), bytes);
+                if (g_two_stage && !g_snap_full) sink_tlut(offset, s.tlut + offset, bytes);
                 ++s.tlut_gen;
             ++s.gen;
             }
         }
         if (reg == 0x47 || reg == 0x48) {
-            // Draw-sync token: GXReadDrawSync reads it from the PE register at 0xCC00100E.
-            uint8_t* pe = g_mem.hw_regs + (0xCC00100E - Memory::HW_REG_BASE);
-            const uint16_t token = uint16_t(((value >> 8) & 0xFF) | ((value & 0xFF) << 8));  // big-endian in memory
-            std::memcpy(pe, &token, 2);  // one store: the guest may read it while the render thread writes it
-            if (g_graphics) renderer::flush_copies();
+            // Draw-sync token: GXReadDrawSync reads it from the PE register at 0xCC00100E. It is written where the draws before it
+            // are done: by the GL thread when there is one.
+            if (g_graphics) sink_token(value);
+            else write_token(value);
         } else if (reg == 0x45) {
-            if (g_graphics) renderer::flush_copies();  // GXSetDrawDone
+            if (g_graphics) sink_flush_copies();  // GXSetDrawDone
         } else if (reg == 0x52) {
             efb_copy(value);
         }
@@ -606,8 +788,11 @@ private:
                 diag::note_copy_features(b, value, s.bp[0x53], s.bp[0x54], (s.bp[0x43] & 7) == 3);
             }
         }
-        if (g_graphics) renderer::copy_efb(r, g_state);
-        if (r.diag && edge == diag::Trigger::Edge::Finish) diag::finish(g_frames);
+        if (g_graphics) sink_copy_efb(r);
+        if (r.diag && edge == diag::Trigger::Edge::Finish) {
+            sink_sync();  // the GL thread has captured the pictures of the frame
+            diag::finish(g_frames);
+        }
         if (r.to_xfb) {
             ++g_frames;
             record::on_frame_end();
@@ -704,7 +889,7 @@ private:
         bench::ScopedNs timer(g_render_stats.parse_ns);
 
         const State& s = g_state;
-        float* const vertices = renderer::vertex_storage(prim, count);
+        float* const vertices = sink_vertex_storage(prim, count);
 
         // Projection (XF 0x1020..0x1026).
         const float p0 = s.xf_float(0x1020), p1 = s.xf_float(0x1021), p2 = s.xf_float(0x1022),
@@ -1023,7 +1208,7 @@ private:
         }
         DrawCall call{prim, count, vertices};
         if (g_hash_vertices) hash_draw(prim, count, call.vertices);
-        renderer::draw(call, g_state);
+        sink_draw(call);
     }
 };
 
@@ -1032,7 +1217,8 @@ Parser g_parser;
 }  // namespace
 
 void reset() {
-    pipeline::sync();  // the render thread is between commands while the state is cleared
+    sync_pipeline();  // the render thread is between commands while the state is cleared
+    g_snap_full = true;
     std::memset(&g_state, 0, sizeof(g_state));
     g_state.bp[0xFE] = 0xFFFFFF;
     g_stats = Stats{};
@@ -1056,14 +1242,38 @@ void feed(const uint8_t* data, size_t n) {
     else feed_now(data, n);
 }
 
-bool start_pipeline(size_t ring_bytes) {
-    pipeline::Hooks hooks;
+bool start_pipeline(size_t ring_bytes, int stages) {
+    pipeline::Hooks hooks{};
     hooks.consume = &feed_now;
-    hooks.acquire = &renderer::acquire_context;
-    hooks.release = &renderer::release_context;
-    hooks.idle = &renderer::idle_tick;
-    renderer::release_context();  // the caller's thread gives the context to the render thread
+    renderer::release_context();  // the caller's thread gives the context to the thread that will draw
+    if (stages >= 2) {
+        g_gl_state = new State();
+        g_snap_full = true;
+        g_snap_gen = ~0u;
+        queue::Hooks qh{};
+        qh.handle = &gl_thread_handle;
+        qh.acquire = &renderer::acquire_context;
+        qh.release = &renderer::release_context;
+        qh.idle = &renderer::idle_tick;
+        if (!queue::start(qh, size_t(32) << 20)) {
+            delete g_gl_state;
+            g_gl_state = nullptr;
+            renderer::acquire_context();
+            return false;
+        }
+        g_two_stage = true;
+    } else {
+        hooks.acquire = &renderer::acquire_context;
+        hooks.release = &renderer::release_context;
+        hooks.idle = &renderer::idle_tick;
+    }
     if (pipeline::start(hooks, ring_bytes)) return true;
+    if (g_two_stage) {
+        queue::stop();
+        g_two_stage = false;
+        delete g_gl_state;
+        g_gl_state = nullptr;
+    }
     renderer::acquire_context();
     return false;
 }
@@ -1071,12 +1281,34 @@ bool start_pipeline(size_t ring_bytes) {
 void stop_pipeline() {
     if (!pipeline::active()) return;
     pipeline::stop();
+    if (g_two_stage) {
+        queue::stop();
+        g_two_stage = false;
+        delete g_gl_state;
+        g_gl_state = nullptr;
+    }
     renderer::acquire_context();  // back to the caller's thread
 }
 
-void sync_pipeline() { pipeline::sync(); }
+void sync_pipeline() {
+    pipeline::sync();
+    sink_sync();
+}
 
-void run_on_render_thread(void (*fn)(void*), void* arg) { pipeline::run_sync(fn, arg); }
+void run_on_render_thread(void (*fn)(void*), void* arg) {
+    // In order after the commands fed so far (the parse thread gets there first), then on the thread that owns GL.
+    struct Call {
+        void (*fn)(void*);
+        void* arg;
+    } call{fn, arg};
+    pipeline::run_sync(
+        [](void* p) {
+            Call* c = static_cast<Call*>(p);
+            if (g_two_stage) queue::run_sync(c->fn, c->arg);
+            else c->fn(c->arg);
+        },
+        &call);
+}
 
 // Where a write-gather store goes depends on the FIFO registers. The CPU FIFO (PI registers at
 // 0xCC00300C base, 0xCC003010 end, 0xCC003014 write pointer) is where the hardware stores the

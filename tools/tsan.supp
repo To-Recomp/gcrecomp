@@ -1,9 +1,14 @@
 # ThreadSanitizer suppressions for running tools/gp_replay (a real GL driver) under -fsanitize=thread: Mesa's own threads
-# (glthread, shader compiler) synchronise through primitives TSan cannot see.
+# (glthread, shader compiler) synchronise through primitives TSan cannot see, and libGL/libGLX take their locks in SDL's
+# context handling in ways it misreports.
 called_from_lib:libgallium-*.so
 called_from_lib:libGLX_mesa.so*
 called_from_lib:libEGL_mesa.so*
 called_from_lib:libGLdispatch.so*
-called_from_lib:libdrm*.so*
-called_from_lib:libLLVM*.so*
 called_from_lib:libGLX.so*
+called_from_lib:libGL.so*
+called_from_lib:libdrm.so*
+called_from_lib:libdrm_amdgpu.so*
+called_from_lib:libLLVM.so*
+called_from_lib:libEGL.so*
+mutex:libGLdispatch.so*

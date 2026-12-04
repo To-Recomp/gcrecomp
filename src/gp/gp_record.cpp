@@ -15,6 +15,7 @@
 #include "gcrecomp/threads.h"
 #include "gp_internal.h"
 #include "gp_pipeline.h"
+#include "gp_queue.h"
 #include <ctime>
 
 namespace gcrecomp::gp::record {
@@ -172,6 +173,7 @@ bool replay(const char* path, int loops, bool hash, bool verify) {
     // --verify: the first loop runs on this thread (the synchronous path), the others on the render thread, and every loop must
     // produce the vertex checksum of the first.
     const bool was_threaded = pipeline::active();
+    const int stages = queue::active() ? 2 : 1;
     uint64_t reference = 0;
     int mismatches = 0;
     if (verify && was_threaded) stop_pipeline();
@@ -211,12 +213,12 @@ bool replay(const char* path, int loops, bool hash, bool verify) {
                     double(after.add_ns - before.add_ns) * 1e-6 / fr, double(after.flush_ns - before.flush_ns) * 1e-6 / fr,
                     double(after.readback_ns - before.readback_ns) * 1e-6 / fr, double(stats().vertices) / fr);
         auto per = [&](uint64_t RenderStats::*m) { return double(after.*m - before.*m) / fr; };
-        std::printf("        cpu per frame: feeding thread %.2f ms, whole process %.2f ms (%s)\n", main_cpu * 1e3 / fr, proc_cpu * 1e3 / fr, pipeline::active() ? "render thread" : "one thread");
+        std::printf("        cpu per frame: feeding thread %.2f ms, whole process %.2f ms (%s)\n", main_cpu * 1e3 / fr, proc_cpu * 1e3 / fr, queue::active() ? "parse thread + GL thread" : pipeline::active() ? "render thread" : "one thread");
         if (hash || verify) std::printf("        vertex hash %016llx\n", (unsigned long long)vertex_hash());
         if (verify) {
             if (loop == 0) {
                 reference = vertex_hash();
-                if (was_threaded) start_pipeline(size_t(8) << 20);
+                if (was_threaded) start_pipeline(size_t(8) << 20, stages);
             } else if (vertex_hash() != reference) {
                 std::printf("        MISMATCH: loop %d differs from the synchronous loop\n", loop + 1);
                 ++mismatches;

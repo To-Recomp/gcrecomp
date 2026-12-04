@@ -41,11 +41,13 @@ bool init(const Config& config) {
     record::configure_from_env();
     if (g_graphics) {
         // GCRECOMP_GP_THREADS=0: parse, decode and draw on the guest thread, as before (A/B comparisons, bisecting).
+        // 1: one render thread does the parsing, decoding and drawing; 2 (the default): a parse thread and a GL thread.
         const char* t = std::getenv("GCRECOMP_GP_THREADS");
-        if (!t || std::atoi(t) != 0) {
+        const int threads = t ? std::atoi(t) : 2;
+        if (threads >= 1) {
             size_t mb = 8;
             if (const char* r = std::getenv("GCRECOMP_GP_RING_MB")) mb = size_t(std::max(1, std::atoi(r)));
-            start_pipeline(mb << 20);
+            start_pipeline(mb << 20, threads >= 2 ? 2 : 1);
         }
     }
     bench::start();

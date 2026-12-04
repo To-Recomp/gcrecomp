@@ -220,7 +220,8 @@ static void send(const Bytes& b) {
 static uint32_t g_rng_start;
 
 // One run of every scene; returns the checksum.
-static bool run(bool threaded, bool chunked, size_t ring_bytes, uint64_t* hash_out) {
+static bool run(int stages, bool chunked, size_t ring_bytes, uint64_t* hash_out) {
+    const bool threaded = stages > 0;
     g_rng = g_rng_start;
     g_hash = 1469598103934665603ull;
     g_draws = g_vertices = 0;
@@ -230,7 +231,7 @@ static bool run(bool threaded, bool chunked, size_t ring_bytes, uint64_t* hash_o
     reset();
     g_graphics = true;
     std::memset(g_mem.hw_regs, 0, sizeof(g_mem.hw_regs));
-    if (threaded && !start_pipeline(ring_bytes)) {
+    if (threaded && !start_pipeline(ring_bytes, stages)) {
         std::fprintf(stderr, "FAIL: cannot start the render thread\n");
         return false;
     }
@@ -303,17 +304,20 @@ int main() {
     const uint64_t expected = 0xc26f650c56f1235aull;
     struct Mode {
         const char* name;
-        bool threaded, chunked;
+        int stages;  // 0: synchronous, 1: one render thread, 2: parse thread and GL thread
+        bool chunked;
         size_t ring;
     };
     // Synchronous (the old path), on the render thread with a ring of 1 MB, and on the render thread with the smallest ring, which
     // makes the producer wait for room all the time and the ring wrap.
-    const Mode modes[] = {{"synchronous", false, false, 0}, {"synchronous, chunked", false, true, 0}, {"render thread", true, false, 1 << 20},
-                          {"render thread, chunked", true, true, 1 << 20}, {"render thread, 64 KB ring", true, true, 1 << 16}};
+    const Mode modes[] = {{"synchronous", 0, false, 0},       {"synchronous, chunked", 0, true, 0},    {"render thread", 1, false, 1 << 20},
+                          {"render thread, chunked", 1, true, 1 << 20}, {"render thread, 64 KB ring", 1, true, 1 << 16},
+                          {"parse + GL thread", 2, false, 1 << 20}, {"parse + GL thread, chunked", 2, true, 1 << 20},
+                          {"parse + GL thread, 64 KB ring", 2, true, 1 << 16}};
     int failed = 0;
     for (const Mode& m : modes) {
         uint64_t h = 0;
-        if (!run(m.threaded, m.chunked, m.ring, &h)) return 1;
+        if (!run(m.stages, m.chunked, m.ring, &h)) return 1;
         std::printf("%-26s draws %llu vertices %llu hash %016llx\n", m.name, (unsigned long long)g_draws, (unsigned long long)g_vertices,
                     (unsigned long long)h);
         if (h != expected) {
