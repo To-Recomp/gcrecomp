@@ -71,8 +71,8 @@ static void triangle(Bytes& b) {
     for (int i = 0; i < 9; ++i) put32(b, 0x3F800000u);  // nine floats of 1.0
 }
 static uint16_t token_register() {
-    const uint16_t* pe = reinterpret_cast<const uint16_t*>(g_mem.hw_regs + (0xCC00100E - Memory::HW_REG_BASE));
-    const uint16_t v = __atomic_load_n(pe, __ATOMIC_RELAXED);
+    uint16_t* pe = reinterpret_cast<uint16_t*>(g_mem.hw_regs + (0xCC00100E - Memory::HW_REG_BASE));
+    const uint16_t v = std::atomic_ref<uint16_t>(*pe).load(std::memory_order_relaxed);
     return uint16_t(((v & 0xFF) << 8) | (v >> 8));  // big-endian in memory
 }
 

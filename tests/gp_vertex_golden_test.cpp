@@ -73,6 +73,16 @@ static uint32_t next() {
 }
 static uint32_t rnd(uint32_t n) { return next() % n; }
 static float fl(float lo, float hi) { return lo + (hi - lo) * float(next() & 0xFFFF) / 65535.0f; }
+// next() << 8 | (next() & 255) as statements: the operands of | are unsequenced, GCC and clang draw them in opposite orders.
+static uint32_t pair() {
+    const uint32_t high = next();
+    const uint32_t low = next() & 255;
+    return high << 8 | low;
+}
+struct Fields {
+    uint32_t v = 0;
+    void add(uint32_t n, int shift) { v |= rnd(n) << shift; }
+};
 static uint32_t fbits(float f) {
     uint32_t v;
     std::memcpy(&v, &f, 4);
@@ -122,18 +132,20 @@ static uint32_t channel_ctrl(bool alpha, uint32_t shared) {
 static void random_lighting(Bytes& s) {
     for (int l = 0; l < 8; ++l) {
         std::vector<uint32_t> w(16);
-        w[3] = next() << 8 | (next() & 255);
+        w[3] = pair();
         for (int k = 4; k <= 9; ++k) w[k] = fbits(fl(-2, 2));
         for (int k = 10; k <= 12; ++k) w[k] = fbits(fl(-30, 30));
         for (int k = 13; k <= 15; ++k) w[k] = fbits(fl(-1, 1));
         if (rnd(5) == 0) w[10] = w[11] = w[12] = 0;  // a light at the origin: distance 0 for some vertices
         xf(s, 0x600 + l * 16, w);
     }
-    const uint32_t shared = (next() & 0x7FFF) | (rnd(4) ? 2u : 0u);
+    uint32_t shared = next() & 0x7FFF;
+    shared |= rnd(4) ? 2u : 0u;
     std::vector<uint32_t> ctrl = {channel_ctrl(false, shared), channel_ctrl(false, shared), channel_ctrl(true, shared), channel_ctrl(true, shared)};
     if (rnd(3) == 0) ctrl = {shared, shared, shared, shared};
     xf(s, 0x100E, ctrl);
-    xf(s, 0x100A, {next() << 8 | (next() & 255), next() << 8 | (next() & 255), next() << 8 | (next() & 255), next() << 8 | (next() & 255)});
+    const uint32_t amb0 = pair(), amb1 = pair(), amb2 = pair(), amb3 = pair();
+    xf(s, 0x100A, {amb0, amb1, amb2, amb3});
 }
 
 static void random_scene(Bytes& s, uint32_t& pos_stride) {
@@ -145,7 +157,12 @@ static void random_scene(Bytes& s, uint32_t& pos_stride) {
     xf(s, 0x1020, {fbits(fl(0.5f, 2)), fbits(fl(-1, 1)), fbits(fl(0.5f, 2)), fbits(fl(-1, 1)), fbits(fl(-1, 0)), fbits(fl(-1, 1)), ortho ? 1u : 0u});
     const uint32_t ntex = rnd(9);
     std::vector<uint32_t> tg(8);
-    for (auto& t : tg) t = (rnd(14) << 7) | (rnd(2) << 1) | (next() & 0x7C) | ((next() & 0x7) << 15);
+    for (auto& t : tg) {
+        t = rnd(14) << 7;
+        t |= rnd(2) << 1;
+        t |= next() & 0x7C;
+        t |= (next() & 0x7) << 15;
+    }
     xf(s, 0x1040, tg);
     bp(s, 0x00, ntex | (rnd(2) << 4));
     cp(s, 0x30, next() & 0x3FFFFFFF);
@@ -158,7 +175,11 @@ static void random_scene(Bytes& s, uint32_t& pos_stride) {
 }
 
 static void random_format(Bytes& s, uint32_t fmt) {
-    uint32_t lo = rnd(2) | ((rnd(256) & rnd(256)) << 1);  // matrix index flags: sparse
+    uint32_t lo = rnd(2);  // matrix index flags: sparse
+    {
+        const uint32_t first = rnd(256);
+        lo |= (first & rnd(256)) << 1;
+    }
     uint32_t hi = 0;
     lo &= 0x1FF;
     lo |= rnd(4) << 9;  // position: none, direct, index8, index16
@@ -168,17 +189,15 @@ static void random_format(Bytes& s, uint32_t fmt) {
     for (int i = 0; i < 8; ++i) hi |= rnd(4) << (2 * i);
     if (rnd(2)) lo = (lo & ~(3u << 9)) | (1u << 9);  // mostly direct positions
     if (rnd(3) == 0) hi &= 0x0F0F;
-    uint32_t a = rnd(2) | (rnd(5) << 1) | (rnd(32) << 4) | (rnd(2) << 9) | (rnd(5) << 10) | (rnd(2) << 13) | (rnd(6) << 14) | (rnd(2) << 17) | (rnd(6) << 18) |
-                 (rnd(2) << 21) | (rnd(5) << 22) | (rnd(32) << 25);
-    uint32_t b = rnd(2) | (rnd(5) << 1) | (rnd(32) << 4) | (rnd(2) << 9) | (rnd(5) << 10) | (rnd(32) << 13) | (rnd(2) << 18) | (rnd(5) << 19) |
-                 (rnd(32) << 22) | (rnd(2) << 27) | (rnd(5) << 28) | (rnd(2) << 31);
-    uint32_t c = rnd(16) | (rnd(2) << 4) | (rnd(5) << 5) | (rnd(32) << 8) | (rnd(2) << 13) | (rnd(5) << 14) | (rnd(32) << 17) | (rnd(2) << 22) | (rnd(5) << 23) |
-                 (rnd(32) << 26);
+    Fields a, b, c;  // the bits are drawn one after the other, lowest first: the order of evaluation of a chain of | is unspecified
+    for (auto f : {std::pair<uint32_t, int>{2, 0}, {5, 1}, {32, 4}, {2, 9}, {5, 10}, {2, 13}, {6, 14}, {2, 17}, {6, 18}, {2, 21}, {5, 22}, {32, 25}}) a.add(f.first, f.second);
+    for (auto f : {std::pair<uint32_t, int>{2, 0}, {5, 1}, {32, 4}, {2, 9}, {5, 10}, {32, 13}, {2, 18}, {5, 19}, {32, 22}, {2, 27}, {5, 28}, {2, 31}}) b.add(f.first, f.second);
+    for (auto f : {std::pair<uint32_t, int>{16, 0}, {2, 4}, {5, 5}, {32, 8}, {2, 13}, {5, 14}, {32, 17}, {2, 22}, {5, 23}, {32, 26}}) c.add(f.first, f.second);
     cp(s, 0x50, lo);
     cp(s, 0x60, hi);
-    cp(s, uint8_t(0x70 + fmt), a);
-    cp(s, uint8_t(0x80 + fmt), b);
-    cp(s, uint8_t(0x90 + fmt), c);
+    cp(s, uint8_t(0x70 + fmt), a.v);
+    cp(s, uint8_t(0x80 + fmt), b.v);
+    cp(s, uint8_t(0x90 + fmt), c.v);
 }
 
 // Bytes a draw command carries for the layout (VCD/VAT of the State), computed from the register values like the hardware does.
@@ -249,8 +268,10 @@ static bool run(int stages, bool chunked, size_t ring_bytes, uint64_t* hash_out)
                 random_lighting(s);
             } else if (round == 4) {
                 // One light, loaded alone, and the ambient colour of one channel.
-                xf(s, 0x600 + rnd(8) * 16 + 3, {next() << 8 | (next() & 255)});
-                xf(s, 0x100A + rnd(2), {next() << 8 | (next() & 255)});
+                const uint32_t light_reg = 0x600 + rnd(8) * 16 + 3;
+                xf(s, light_reg, {pair()});
+                const uint32_t chan_reg = 0x100A + rnd(2);
+                xf(s, chan_reg, {pair()});
             } else if (round == 5) {
                 // Lights through an indexed XF load (array D, opcode 0x38): 16 words, one light.
                 const uint32_t light = rnd(8);
@@ -271,7 +292,8 @@ static bool run(int stages, bool chunked, size_t ring_bytes, uint64_t* hash_out)
                 if (d == 1 && (round & 1)) {
                     // The channel control of the lit draws changes between two draws of one format.
                     s.clear();
-                    xf(s, 0x100E + rnd(4), {next() & 0x7FFF});
+                    const uint32_t reg = 0x100E + rnd(4);  // statements, not arguments: the order of evaluation of arguments differs between compilers
+                    xf(s, reg, {next() & 0x7FFF});
                     send(s);
                 }
             }

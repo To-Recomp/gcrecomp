@@ -371,7 +371,7 @@ void sink_copy_efb(const CopyRequest& req) {
 void write_token(uint32_t value) {
     uint8_t* pe = g_mem.hw_regs + (0xCC00100E - Memory::HW_REG_BASE);
     const uint16_t token = uint16_t(((value >> 8) & 0xFF) | ((value & 0xFF) << 8));  // big-endian in memory
-    __atomic_store_n(reinterpret_cast<uint16_t*>(pe), token, __ATOMIC_RELAXED);  // one store: the guest may read it meanwhile
+    std::atomic_ref<uint16_t>(*reinterpret_cast<uint16_t*>(pe)).store(token, std::memory_order_relaxed);  // one store: the guest may read it meanwhile
 }
 
 struct TokenRec {
