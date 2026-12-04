@@ -1055,6 +1055,9 @@ private:
             for (int i = 0; i < 4; ++i) unlit_source[c][i] = ((i < 3 ? cc : ac) & 1) ? &color[c][i] : &mat_color[c][i];
         }
         uint32_t tex_mtx_own[8];
+        float lq_color[4][2][4], lq_view[4][3], lq_nrm[4][3];  // vertices waiting to be lit
+        float* lq_out[4];
+        int nq = 0;
         const uint8_t* p = data;
         for (uint32_t v = 0; v < count; ++v) {
             float* out = vertices + size_t(v) * kVertexFloats;
@@ -1132,7 +1135,21 @@ private:
             float(*const shaded)[4] = reinterpret_cast<float(*)[4]>(out + 4);
             float view_nrm[3] = {0, 0, 0};
             if (lit || trace) transform_normal(s.xf, pos_mtx, nrm, view_nrm);
-            if (lit) {
+            if (lit && !trace) {
+                // Four vertices are lit at a time (light_vertex4); the traces below want the result of this one at once.
+                // Element by element: the values were just stored one float at a time, and a wider load of them cannot be forwarded.
+                for (int c = 0; c < 2; ++c)
+                    for (int i = 0; i < 4; ++i) lq_color[nq][c][i] = color[c][i];
+                for (int i = 0; i < 3; ++i) {
+                    lq_view[nq][i] = view[i];
+                    lq_nrm[nq][i] = view_nrm[i];
+                }
+                lq_out[nq] = out + 4;
+                if (++nq == 4) {
+                    light_vertex4(light_, 4, lq_color, lq_view, lq_nrm, lq_out);
+                    nq = 0;
+                }
+            } else if (lit) {
                 light_vertex(light_, color, view, view_nrm, shaded);
             } else {
                 for (int c = 0; c < 2; ++c)
@@ -1201,6 +1218,7 @@ private:
                                s.xf_float(tm + 5), s.xf_float(tm + 6), s.xf_float(tm + 7));
             }
         }
+        if (nq) light_vertex4(light_, nq, lq_color, lq_view, lq_nrm, lq_out);
         // GP_TRACE_DRAWS=first-last[,first-last...]: in the traced frame, only draws numbered first..last (as printed) are
         // rendered, to see what a group of draws contributes. With several ranges, the k-th traced frame (script command
         // `trace-frame` repeated, one `shot` after each) renders the k-th range: one run shows several groups of draws.
