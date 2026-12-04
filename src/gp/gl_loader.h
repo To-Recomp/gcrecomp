@@ -149,6 +149,7 @@ typedef std::uint64_t GLuint64;
     X(void, glBlendFuncSeparate, (GLenum sfactorRGB, GLenum dfactorRGB, GLenum sfactorAlpha, GLenum dfactorAlpha)) \
     X(void, glBlitFramebuffer, (GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1, GLbitfield mask, GLenum filter)) \
     X(void, glGenQueries, (GLsizei n, GLuint *ids)) \
+    X(void, glVertexAttrib3f, (GLuint index, GLfloat x, GLfloat y, GLfloat z)) \
     X(void, glBeginQuery, (GLenum target, GLuint id)) \
     X(void, glEndQuery, (GLenum target)) \
     X(void, glGetQueryObjectiv, (GLuint id, GLenum pname, GLint *params)) \
