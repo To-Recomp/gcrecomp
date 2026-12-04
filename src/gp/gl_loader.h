@@ -44,6 +44,11 @@ typedef std::uint64_t GLuint64;
 #define GL_MAP_WRITE_BIT 0x0002
 #define GL_MAP_INVALIDATE_RANGE_BIT 0x0004
 #define GL_MAP_UNSYNCHRONIZED_BIT 0x0020
+#define GL_MAP_PERSISTENT_BIT 0x0040
+#define GL_TIME_ELAPSED 0x88BF
+#define GL_QUERY_RESULT 0x8866
+#define GL_QUERY_RESULT_AVAILABLE 0x8867
+#define GL_MAP_COHERENT_BIT 0x0080
 #define GL_BACK 0x0405
 #define GL_BLEND 0x0BE2
 #define GL_CLAMP_TO_EDGE 0x812F
@@ -143,6 +148,13 @@ typedef std::uint64_t GLuint64;
     X(void, glBlendFunc, (GLenum sfactor, GLenum dfactor)) \
     X(void, glBlendFuncSeparate, (GLenum sfactorRGB, GLenum dfactorRGB, GLenum sfactorAlpha, GLenum dfactorAlpha)) \
     X(void, glBlitFramebuffer, (GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1, GLbitfield mask, GLenum filter)) \
+    X(void, glGenQueries, (GLsizei n, GLuint *ids)) \
+    X(void, glVertexAttrib3f, (GLuint index, GLfloat x, GLfloat y, GLfloat z)) \
+    X(void, glBeginQuery, (GLenum target, GLuint id)) \
+    X(void, glEndQuery, (GLenum target)) \
+    X(void, glGetQueryObjectiv, (GLuint id, GLenum pname, GLint *params)) \
+    X(void, glGetQueryObjectui64v, (GLuint id, GLenum pname, GLuint64 *params)) \
+    X(void, glDeleteBuffers, (GLsizei n, const GLuint *buffers)) \
     X(void, glBufferData, (GLenum target, GLsizeiptr size, const void *data, GLenum usage)) \
     X(void, glBufferSubData, (GLenum target, GLsizeiptr offset, GLsizeiptr size, const void *data)) \
     X(void*, glMapBufferRange, (GLenum target, GLsizeiptr offset, GLsizeiptr length, GLbitfield access)) \
@@ -207,8 +219,13 @@ typedef std::uint64_t GLuint64;
     X(void, glVertexAttribPointer, (GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const void *pointer)) \
     X(void, glViewport, (GLint x, GLint y, GLsizei width, GLsizei height)) \
 
+// Entry points a context may lack (loaded, null when missing: the renderer checks the extension and the pointer before use).
+#define GCRECOMP_GL_OPTIONAL_FUNCTIONS(X) \
+    X(void, glBufferStorage, (GLenum target, GLsizeiptr size, const void *data, GLbitfield flags)) \
+
 #define GCRECOMP_GL_DECLARE(ret, name, params) extern "C++" ret(GCRECOMP_GLAPI* name) params;
 GCRECOMP_GL_FUNCTIONS(GCRECOMP_GL_DECLARE)
+GCRECOMP_GL_OPTIONAL_FUNCTIONS(GCRECOMP_GL_DECLARE)
 
 namespace gcrecomp::gp {
 // Resolves every entry point for the current context; returns false (and logs the first missing name) on failure.

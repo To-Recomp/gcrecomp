@@ -407,6 +407,133 @@ cmake --build build-tsan --target gp_replay gp_pipeline_test gp_vertex_golden_te
 SDL_VIDEO_DRIVER=offscreen TSAN_OPTIONS=suppressions=tools/tsan.supp build-tsan/gp_replay scene.gprec --loops 6 --verify   # also GCRECOMP_GP_THREADS=1
 ```
 
+## Less CPU in the threaded pipeline (hardware FMA, queue hold, sleeping consumers)
+
+Scripted late-game battle (`tos-battle-late.txt`) and the results screen, Zig-built game, two-stage threads, 1280x960 under
+gamescope, one run each, per-second `GCRECOMP_BENCH` lines (before = main at 7ae71bf, after = this branch). Both hold 59.9 fps.
+
+| | battle before | battle after | results before | results after |
+| --- | --- | --- | --- | --- |
+| process CPU | 94% | 82% / 83% | 84% | 72% / 73% |
+| `parse_ms` per second | 261 | 237 / 230 | 228 | 197 / 198 |
+| `draw_ms` per second | 197 | 163 / 158 | 182 | 144 / 145 |
+
+What the profile found and what changed:
+
+- The guest's software fma (compiler_rt fma plus the ldexp it calls) was 29% of the guest thread's samples: the recompiler now
+  emits `ppc_fma()` (FMA3 by inline assembly when CPUID reports it, `std::fma` for non-finite results; `GCRECOMP_HW_FMA=0`
+  turns it off). `tests/ppc_fma_test.cpp` compares it with `std::fma` on random and special operands, bit for bit. This
+  changes the generated code: game projects regenerate it (`tos-prepare`).
+- The consumers polled with 50 us sleeps; they now wait on a condition variable, notified once per sleep.
+- The GL thread copied each draw's vertices twice (queue to batch, batch to GL buffer); it now copies once, from the queue's records
+  (`queue::retain_current()`), 20% less `draw_ms`.
+- `Memory::guard_read_slow` took its lock before looking at the page bits; `advance_clock()` was a locked add with one writer.
+- `tools/benchmark.py` prints the profile per thread (`BENCH_PERF_HZ` sets the sampling rate).
+- The bench line has `q_full_ms` and `q_mb` for the parse-to-GL queue.
+
+Replay of the recorded battle: 5.8 ms/frame wall and 7.7 ms/frame CPU with `GCRECOMP_GP_THREADS=2`, as before: a replay has no
+guest and is limited by the parse thread, so these changes show in the live runs.
+
+## A weak machine: batches, upload, lighting, and the frame timeline (GCRECOMP_BENCH fields)
+
+A laptop with an Intel Core i3-1115G4 (2 cores / 4 threads, Mesa iris) measured, in the heavy cutscene frames (16 700 draws, 141 000
+vertices, 34 fps): parse 12.8 ms, GL thread 10.3 ms of which 5.8 ms flushing 165 batches (35 us each: the driver), the guest waiting 6 ms,
+and 150% process CPU on two cores. What was changed, with what a replay of the late-game battle (11 500 draws, 108 000 vertices a frame)
+and of the results screen on the development machine (Ryzen 7 9800X3D, RX 7800 XT) shows; `tools/frames-compare.sh` with
+`GCRECOMP_REF_BIN` (the commit before) found no frame and no vertex checksum different, with the threads 0, 1 and 2:
+
+| per frame | before | after | switch to go back |
+| --- | --- | --- | --- |
+| GL draw calls, battle / results | 383 / 403 | 170 / 296 | `GCRECOMP_GL_EAGER_FLUSH=1` |
+| user cycles, one thread (`GCRECOMP_GP_THREADS=0`), battle / results | 37.2 M / 31.2 M | 33.4 M / 27.7 M | |
+| user cycles, two stages, battle / results | 39.6 M / 33.3 M | 38.2 M / 31.1 M | |
+| instructions, battle / results | 143 M / 117 M | 124 M / 102 M | |
+| parse thread, battle replay | 71% of a core | 65% | `GCRECOMP_GP_SIMD_LIGHT=0` |
+
+* A batch is ended when GL state changes, not when a register changes: lighting and matrix registers (the parse thread's) and TEV writes
+  that repeat a value used to end it. Every GL state change (state, uniforms, texture binds and uploads) draws the batch first.
+* With GL_ARB_buffer_storage the vertices and indices are written into persistent coherent mappings (32 MB and 8 MB rings in segments,
+  a fence behind the draws of a segment when the write position leaves it): no glBufferData, glMapBufferRange or glUnmapBuffer per
+  batch. `GCRECOMP_GL_PERSISTENT=0` is the old path. Where a driver's calls are as cheap as the RX 7800 XT's (2.6 us a batch) this
+  changes little; the laptop's 35 us a batch is where it should show.
+* `light_vertex4()` lights four vertices at a time with SSE2, bit for bit (`tests/gp_lighting_golden_test.cpp`).
+* The bench line has `gpu_ms` (GPU time of a frame's draws, GL timer queries), `ring_waits`/`ringwait_ms` and the frame timeline:
+  `crit_guest_ms` (the guest's time between the end of one frame's commands and the next's), `crit_wait_ms` (of which it waited in
+  GXDrawDone and the other syncs), `crit_parse_ms` and `crit_gl_ms` (how long after the guest wrote the last command of a frame the parse
+  thread, then the GL thread, still worked on it), `overlap_ms` (parse and GL on the same frame at once), `ahead_ms` (the parse thread
+  began the frame before the guest ended it), `crit_swap_ms`, `crit_lat_ms` (last command written to frame submitted). F10 bundles
+  list the last 128 frames' timestamps as `[TIMELINE]` lines in diag.txt. A frame is guest-bound when crit_parse_ms + crit_gl_ms is
+  small, and pipeline-bound when it is large (the guest then waits: crit_wait_ms).
+* The EFB is rendered at its native 640x480 and scaled to the window by the present blit: the window size does not change the fill cost
+  of the draws. The TEV is one fragment shader that loops over the stages in uniforms (a blended layer costs the same on a weak GPU
+  whatever the stages); `gpu_ms` says whether a slow second is the GPU.
+
+## Per-draw cost (`tools/replay-phases.py`)
+
+The laptop run of the build with persistent buffers and lazy flushing (i3-1115G4, iris) changed nothing: 17 900 draws and 150 000
+vertices a frame, 8.4 vertices a draw, parse 0.72 us and GL thread 0.64 us per draw, the GPU idle for most of the frame. What a draw costs
+is what counts, and `GCRECOMP_BENCH` itself was part of it (eight `clock_gettime` calls a draw). Replay of the late-game battle
+(11 467 draws, 108 000 vertices a frame) on one thread, perf, per draw, before and after:
+
+| phase | instructions before | after | cycles before | after |
+| --- | --- | --- | --- | --- |
+| parse: command stream, registers, state | 585 | 555 | 293 | 329 |
+| parse: vertex decode | 2431 | 913 | 1056 | 454 |
+| parse: position, projection, depth, texgens (four at a time) | (in the decode) | 692 | (in the decode) | 312 |
+| parse: lighting | 659 | 589 | 301 | 354 |
+| GL thread: state, textures, batching | 271 | 408 | 225 | 224 |
+| memcpy | 83 | 145 | 300 | 215 |
+| EFB copy encode (this scene's copies to memory) | 302 | 373 | 125 | 130 |
+| GL driver and unresolved (the timers' `clock_gettime` before) | 812 | 255 | 723 | 172 |
+| **all** | **5144** | **3931** | **3025** | **2194** |
+
+Frames and vertex checksums are identical (`tools/frames-compare.sh` with `GCRECOMP_REF_BIN`, threads 0, 1, 2, with each switch below).
+What changed, and its switch:
+
+* **Compact vertices** (`GCRECOMP_GP_COMPACT=0` for the full ones). A vertex had 36 floats, 24 of them texcoord sets the draw does not
+  use: 21 MB a frame written by the parse thread, copied into the mapped buffer (6 ms on the laptop, 3.5 GB/s, whatever the number of
+  batches) and read by the GPU. A draw now carries the sets its generators write (12 + 3 sets floats: 60 bytes with one); the GL thread
+  has a vertex array per layout and a batch is of one layout.
+* **Timers**: `GCRECOMP_BENCH` reads the time stamp counter and times one draw in eight (counted eight times); the batch and frame
+  timers stay exact.
+* **Parser::draw**: the layout of a draw is worked out once with the layout (component sizes, present sets, arrays), each attribute has
+  its decoder (format and component count fixed), the material colours are unpacked when they change, 1/255 comes from a table, the stream's last 256
+  bytes are kept with two copies. The position matrix, projection, window depth, texgens, normal and lighting of four vertices are done
+  together with SSE2, each operation in the scalar code's order (`GCRECOMP_GP_SIMD_LIGHT=0` for one vertex at a time).
+* `GCRECOMP_GL_PERSISTENT=0` (the old buffer path) keeps its offsets a whole number of the layout's vertices (it did not, with two layouts).
+
+Live, the same scripted battle and results screen, Zig build, microseconds per draw (bench lines), before / after: parse 0.35 / 0.26 and
+GL thread 0.26 / 0.15 on all cores; with two cores and their SMT siblings (`taskset -c 0,1,8,9`) parse 0.41 / 0.36 and GL 0.28 / 0.19.
+The frame timeline fields (`crit_*`) and `gpu_ms` are described in the section above.
+
+## Lighting on the GPU (`GCRECOMP_GPU_LIGHT=1`, experimental, off by default)
+
+The lighting of lit vertices (`light_vertex4`) was a fifth of the parse thread's cycles. With the flag the vertex shader does it: the parse thread
+decodes the vertex colours, transforms position and normal to view space, and writes them (18 floats + 3 per texcoord set instead of the lit colours);
+the lighting state (8 lights, channel controls, ambient and material registers: `pack_lighting`, `LightingUniforms`) goes to the GL thread as a record
+when it changes and to the shader as uniforms; `kVertexShaderLit` repeats `light_vertex()` operation for operation (spot and specular attenuation,
+signed or clamped diffuse, the two clamps, material and ambient sources). The vertex shader needs nothing beyond GLSL 3.30.
+
+* Draws that stay on the CPU path: a traced draw, or with `GCRECOMP_GP_SIMD_LIGHT=0` / `GCRECOMP_GP_COMPACT=0` (counted in `gpulight_fallback_draws`;
+  `gpulight_draws` counts the others). Unlit draws always use the CPU path (their colours are a copy). A batch is of one layout; a change of the
+  lighting state, or of lit against unlit, ends it (gl draw calls a frame: battle 175 / 173 live, results 296 / 348).
+* Where the GPU result can differ from the CPU one: the division and the square root of a light's distance and direction (a GPU may round them within
+  1-2 ulp where the CPU rounds correctly), a shader compiler that fuses a multiply and an add into an FMA (`precise` needs GLSL 4.0; the CPU code is built
+  without FMA contraction), `min`/`max` on NaN (the CPU selects reproduce `std::min`/`std::max`; a GPU `max` may return the other operand), and the
+  vertex shader's linear interpolation of the colour is the same as before. There is no 8-bit quantisation of the lit colour on either path (the CPU
+  path keeps the colours as floats up to the fragment shader). On the radeonsi test machine no difference was measured.
+* Checking: `tools/gpu-light-compare.sh build/gp_replay scene.gprec [every] [outdir]` renders a recording with the CPU lighting (the reference) and with the flag
+  (threads 0, 1, 2) and `tools/frames-diff.py` compares the frames: maximum channel difference, mean absolute difference, share of pixels that differ and
+  that differ by more than 2 steps, the worst frames (difference pictures into outdir, never committed). Acceptance: no channel more than 4 steps off, at
+  most 0.1% of the pixels more than 2 steps off, mean difference at most 0.02. `tests/gp_lighting_golden_test.cpp` compares the shader's arithmetic on the
+  packed uniforms with `light_vertex` (bit for bit); `tests/gp_render_check.cpp` (needs GL, not in ctest) lights a triangle in the shader and on the CPU
+  for 40 random setups and compares the pixels.
+* Measured (Ryzen 7 9800X3D, RX 7800 XT, Zig build, scripted battle and results screen): the 40 recorded frames of both scenes are bit-identical to the
+  CPU lighting (max difference 0, in threads 0, 1 and 2). Replay, one thread, per draw: lighting 520 instructions / 327 cycles -> 147 / 89; all
+  3992 -> 3591 instructions, 2125 -> 1953 cycles; GL draw calls 60 000 -> 73 000 a second, GL thread +27% (uniform uploads, more batches); GPU time of a
+  frame 1.29 -> 1.30 ms. Live, microseconds per draw, flag off / on: parse 0.268 / 0.234 (all cores), 0.356 / 0.311 (two cores with SMT siblings);
+  GL thread 0.150 / 0.157 and 0.187 / 0.191; process CPU 71% / 68% and 91% / 84% in the battle; 60 fps both ways.
+
 ## Watching a game you are playing: `tools/perf-watch.py`
 
 When the slow moment is somewhere a script cannot reach (a long route from a save, a cutscene), play it yourself and let

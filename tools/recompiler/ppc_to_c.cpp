@@ -868,28 +868,28 @@ namespace gcrecomp {
             break;
 
         case PPCInsnType::FMADDS:
-            emit_fs(*this, insn.rd, "std::fma(ctx->f[%u], ctx->f[%u], ctx->f[%u])", insn.ra, insn.rc_reg, insn.rb);
+            emit_fs(*this, insn.rd, "ppc_fma(ctx->f[%u], ctx->f[%u], ctx->f[%u])", insn.ra, insn.rc_reg, insn.rb);
             break;
         case PPCInsnType::FMSUBS:
-            emit_fs(*this, insn.rd, "std::fma(ctx->f[%u], ctx->f[%u], -ctx->f[%u])", insn.ra, insn.rc_reg, insn.rb);
+            emit_fs(*this, insn.rd, "ppc_fma(ctx->f[%u], ctx->f[%u], -ctx->f[%u])", insn.ra, insn.rc_reg, insn.rb);
             break;
         case PPCInsnType::FNMSUBS:
-            emit_fs(*this, insn.rd, "-std::fma(ctx->f[%u], ctx->f[%u], -ctx->f[%u])", insn.ra, insn.rc_reg, insn.rb);
+            emit_fs(*this, insn.rd, "-ppc_fma(ctx->f[%u], ctx->f[%u], -ctx->f[%u])", insn.ra, insn.rc_reg, insn.rb);
             break;
         case PPCInsnType::FNMADDS:
-            emit_fs(*this, insn.rd, "-std::fma(ctx->f[%u], ctx->f[%u], ctx->f[%u])", insn.ra, insn.rc_reg, insn.rb);
+            emit_fs(*this, insn.rd, "-ppc_fma(ctx->f[%u], ctx->f[%u], ctx->f[%u])", insn.ra, insn.rc_reg, insn.rb);
             break;
         case PPCInsnType::FMADD:
-            emit("ctx->f[%u] = std::fma(ctx->f[%u], ctx->f[%u], ctx->f[%u]);", insn.rd, insn.ra, insn.rc_reg, insn.rb);
+            emit("ctx->f[%u] = ppc_fma(ctx->f[%u], ctx->f[%u], ctx->f[%u]);", insn.rd, insn.ra, insn.rc_reg, insn.rb);
             break;
         case PPCInsnType::FMSUB:
-            emit("ctx->f[%u] = std::fma(ctx->f[%u], ctx->f[%u], -ctx->f[%u]);", insn.rd, insn.ra, insn.rc_reg, insn.rb);
+            emit("ctx->f[%u] = ppc_fma(ctx->f[%u], ctx->f[%u], -ctx->f[%u]);", insn.rd, insn.ra, insn.rc_reg, insn.rb);
             break;
         case PPCInsnType::FNMADD:
-            emit("ctx->f[%u] = -std::fma(ctx->f[%u], ctx->f[%u], ctx->f[%u]);", insn.rd, insn.ra, insn.rc_reg, insn.rb);
+            emit("ctx->f[%u] = -ppc_fma(ctx->f[%u], ctx->f[%u], ctx->f[%u]);", insn.rd, insn.ra, insn.rc_reg, insn.rb);
             break;
         case PPCInsnType::FNMSUB:
-            emit("ctx->f[%u] = -std::fma(ctx->f[%u], ctx->f[%u], -ctx->f[%u]);", insn.rd, insn.ra, insn.rc_reg, insn.rb);
+            emit("ctx->f[%u] = -ppc_fma(ctx->f[%u], ctx->f[%u], -ctx->f[%u]);", insn.rd, insn.ra, insn.rc_reg, insn.rb);
             break;
 
         case PPCInsnType::FRES:

@@ -367,6 +367,10 @@ if(GCRECOMP_BUILD_TOOLS)
             target_include_directories(ps_semantics_test PRIVATE include tests ${CMAKE_CURRENT_BINARY_DIR})
             target_link_libraries(ps_semantics_test PRIVATE gcrecomp_runtime)
             add_test(NAME ps_semantics COMMAND ps_semantics_test)
+            add_executable(ppc_fma_test tests/ppc_fma_test.cpp)
+            target_include_directories(ppc_fma_test PRIVATE include)
+            target_link_libraries(ppc_fma_test PRIVATE gcrecomp_runtime)
+            add_test(NAME ppc_fma COMMAND ppc_fma_test)
             # ppc-diff: the code the recompiler emits against a reference CPU (Unicorn), see tools/ppc-diff/README.md.
             # Needs a vectors file (tools/ppc-diff/gen_vectors.py), so it only builds when one is given.
             set(GCRECOMP_PPC_DIFF_VECTORS "" CACHE FILEPATH "Vectors file for the ppc_diff differential test")

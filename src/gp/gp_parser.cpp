@@ -28,6 +28,12 @@
 #include "gp_record.h"
 #include "lighting.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#define GCRECOMP_PARSER_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define GCRECOMP_PARSER_UNLIKELY(x) (x)
+#endif
+
 namespace gcrecomp::gp {
 
 float State::xf_float(uint32_t addr) const {
@@ -43,6 +49,10 @@ std::atomic<uint64_t> g_frames{0};
 std::atomic<long> g_trace_request{-1};  // request_trace_frame(): the frame to trace, overrides GP_TRACE_FRAME
 bool g_graphics = false;
 
+bool g_compact_vertices = false;
+bool g_gpu_light = false;
+std::string (*g_timeline_text)() = nullptr;  // bench.cpp's frame timeline, when GCRECOMP_BENCH is set
+
 namespace {
 
 bool g_hash_vertices = false;
@@ -50,12 +60,22 @@ uint64_t g_vertex_hash = 0xcbf29ce484222325ull;
 
 // FNV-1a over 32-bit words: what a draw handed to the renderer, folded into g_vertex_hash. Any NaN counts as one value (which
 // payload a NaN keeps depends on the operand order the compiler picked).
-void hash_draw(Primitive prim, uint32_t count, const float* vertices) {
+// A compact vertex (DrawCall::stride) is hashed as the full vertex it stands for: the texcoord sets it leaves out are (0, 0, 1).
+void hash_draw(Primitive prim, uint32_t count, const float* vertices, uint32_t stride, bool gpu_light) {
     uint64_t h = g_vertex_hash;
     h = (h ^ uint32_t(prim)) * 0x100000001b3ull;
     h = (h ^ count) * 0x100000001b3ull;
-    const uint32_t* w = reinterpret_cast<const uint32_t*>(vertices);
-    for (size_t i = 0, n = size_t(count) * kVertexFloats; i < n; ++i) h = (h ^ (vertices[i] != vertices[i] ? 0x7FC00000u : w[i])) * 0x100000001b3ull;
+    auto fold = [&h](uint32_t word) { h = (h ^ word) * 0x100000001b3ull; };
+    for (uint32_t v = 0; v < count; ++v) {
+        const float* f = vertices + size_t(v) * stride;
+        for (uint32_t i = 0; i < stride; ++i) {
+            uint32_t w;
+            std::memcpy(&w, f + i, 4);
+            fold(f[i] != f[i] ? 0x7FC00000u : w);
+        }
+        if (!gpu_light)  // (a vertex the GPU lights has another layout: its hash is of the floats it has)
+            for (uint32_t i = stride; i < uint32_t(kVertexFloats); ++i) fold((i - kVertexHeadFloats) % 3 == 2 ? 0x3F800000u : 0u);
+    }
     g_vertex_hash = h;
 }
 
@@ -98,6 +118,21 @@ uint16_t be16(const uint8_t* p) { return uint16_t((p[0] << 8) | p[1]); }
 enum AttrMode : uint32_t { kNone = 0, kDirect = 1, kIndex8 = 2, kIndex16 = 3 };
 
 // Where each vertex attribute comes from, and its size inside the vertex, for one VCD/VAT pair.
+// 2^-n for n = 0..31, exact: v * 2^-n equals v / 2^n.
+struct InvPow2 {
+    float v[32];
+    constexpr InvPow2() : v() {
+        float f = 1.0f;
+        for (int i = 0; i < 32; ++i, f *= 0.5f) v[i] = f;
+    }
+    constexpr float operator[](uint32_t i) const { return v[i]; }
+};
+constexpr InvPow2 kInvPow2;
+
+// Converts the N components of one attribute (format fixed by the template) to floats, times `scale` (2^-shift, 1 when there is no shift:
+// a product with 1.0 is the value itself, so this is what the one-component-at-a-time code gave). Chosen once per layout.
+using DecodeFn = void (*)(const uint8_t* p, float scale, float* out);
+
 struct Layout {
     bool pmidx = false;
     bool texmidx[8] = {};
@@ -108,6 +143,14 @@ struct Layout {
     uint32_t tex_cnt[8] = {}, tex_fmt[8] = {}, tex_shift[8] = {};
     uint32_t size = 0;
     uint32_t fmt = 0;
+    // What a draw needs of the layout besides its fields, worked out once with it (make_layout), not per draw: component sizes,
+    // the directly stored sizes of each attribute, the texture coordinate sets that are present, the indexed arrays to resolve.
+    uint32_t pos_csize = 4, nrm_csize = 4, pos_direct = 0, nrm_direct = 0, nrm_shift = 0;
+    uint32_t tex_csize[8] = {}, tex_comps[8] = {}, tex_direct[8] = {}, tex_used[8] = {}, ntex_used = 0;
+    bool any_texmidx = false;
+    DecodeFn pos_dec = nullptr, nrm_dec = nullptr, tex_dec[8] = {};
+    float pos_scale = 1.0f, nrm_scale = 1.0f, tex_scale[8] = {};
+    uint8_t arrays[11] = {}, narrays = 0;  // the indexed arrays the vertices refer to (0 position, 1 normal, 2-3 colour, 4-11 texcoord)
 };
 
 uint32_t comp_size(uint32_t fmt) {
@@ -135,6 +178,33 @@ uint32_t attr_size(AttrMode m, uint32_t direct_size) {
         case kIndex8: return 1;
         case kIndex16: return 2;
         default: return 0;
+    }
+}
+
+template <int FMT, int N>
+void decode_comps(const uint8_t* p, float scale, float* out) {
+    for (int i = 0; i < N; ++i) {
+        if (FMT == 0) out[i] = float(p[i]) * scale;
+        else if (FMT == 1) out[i] = float(int8_t(p[i])) * scale;
+        else if (FMT == 2) out[i] = float(be16(p + 2 * i)) * scale;
+        else if (FMT == 3) out[i] = float(int16_t(be16(p + 2 * i))) * scale;
+        else {
+            const uint32_t bits = be32(p + 4 * i);
+            std::memcpy(out + i, &bits, 4);
+        }
+    }
+}
+template <int FMT>
+DecodeFn pick_n(uint32_t n) {
+    return n == 1 ? &decode_comps<FMT, 1> : n == 2 ? &decode_comps<FMT, 2> : &decode_comps<FMT, 3>;
+}
+DecodeFn pick_decode(uint32_t fmt, uint32_t n) {
+    switch (fmt) {
+        case 0: return pick_n<0>(n);
+        case 1: return pick_n<1>(n);
+        case 2: return pick_n<2>(n);
+        case 3: return pick_n<3>(n);
+        default: return pick_n<4>(n);
     }
 }
 
@@ -192,35 +262,47 @@ Layout make_layout(const State& s, uint32_t fmt) {
     for (int i = 0; i < 2; ++i) size += attr_size(l.col[i], color_size(l.col_fmt[i]));
     for (int i = 0; i < 8; ++i) size += attr_size(l.tex[i], (l.tex_cnt[i] + 1) * comp_size(l.tex_fmt[i]));
     l.size = size;
+    l.pos_csize = comp_size(l.pos_fmt);
+    l.nrm_csize = comp_size(l.nrm_fmt);
+    l.pos_direct = l.pos_cnt * l.pos_csize;
+    l.nrm_direct = l.nrm_cnt * l.nrm_csize;
+    l.nrm_shift = l.nrm_fmt >= 4 ? 0 : (l.nrm_csize == 1 ? 6 : 14);
+    for (uint32_t t = 0; t < 8; ++t) {
+        l.tex_csize[t] = comp_size(l.tex_fmt[t]);
+        l.tex_comps[t] = l.tex_cnt[t] + 1;
+        l.tex_direct[t] = l.tex_comps[t] * l.tex_csize[t];
+        if (l.tex[t] != kNone) l.tex_used[l.ntex_used++] = uint8_t(t);
+        l.any_texmidx |= l.texmidx[t];
+    }
+    auto scale_of = [](uint32_t f, uint32_t shift) { return f >= 4 || shift == 0 ? 1.0f : kInvPow2[shift & 31]; };
+    l.pos_dec = pick_decode(l.pos_fmt, l.pos_cnt);
+    l.pos_scale = scale_of(l.pos_fmt, l.pos_shift);
+    l.nrm_dec = pick_decode(l.nrm_fmt, 3);
+    l.nrm_scale = scale_of(l.nrm_fmt, l.nrm_shift);
+    for (uint32_t t = 0; t < 8; ++t) {
+        l.tex_dec[t] = pick_decode(l.tex_fmt[t], l.tex_comps[t]);
+        l.tex_scale[t] = scale_of(l.tex_fmt[t], l.tex_shift[t]);
+    }
+    auto indexed = [](AttrMode m) { return m == kIndex8 || m == kIndex16; };
+    if (indexed(l.pos)) l.arrays[l.narrays++] = 0;
+    if (indexed(l.nrm)) l.arrays[l.narrays++] = 1;
+    for (int c = 0; c < 2; ++c)
+        if (indexed(l.col[c])) l.arrays[l.narrays++] = uint8_t(2 + c);
+    for (int t = 0; t < 8; ++t)
+        if (indexed(l.tex[t])) l.arrays[l.narrays++] = uint8_t(4 + t);
     return l;
 }
 
-// 2^-n for n = 0..31, exact: v * 2^-n equals v / 2^n.
-struct InvPow2 {
-    float v[32];
-    constexpr InvPow2() : v() {
-        float f = 1.0f;
-        for (int i = 0; i < 32; ++i, f *= 0.5f) v[i] = f;
-    }
-    constexpr float operator[](uint32_t i) const { return v[i]; }
-};
-constexpr InvPow2 kInvPow2;
 
-float read_component(const uint8_t* p, uint32_t fmt, uint32_t shift) {
-    float v;
-    switch (fmt) {
-        case 0: v = float(p[0]); break;
-        case 1: v = float(int8_t(p[0])); break;
-        case 2: v = float(be16(p)); break;
-        case 3: v = float(int16_t(be16(p))); break;
-        default: {
-            uint32_t bits = be32(p);
-            std::memcpy(&v, &bits, 4);
-            return v;
-        }
+// n / 255.0f for n = 0..255 (the division, once: the same values).
+struct Div255 {
+    float v[256];
+    Div255() {
+        for (int i = 0; i < 256; ++i) v[i] = float(i) / 255.0f;
     }
-    return shift ? v * kInvPow2[shift & 31] : v;
-}
+    float operator[](uint32_t i) const { return v[i]; }
+};
+const Div255 kDiv255;
 
 void read_color(const uint8_t* p, uint32_t fmt, float out[4]) {
     uint32_t r = 255, g = 255, b = 255, a = 255;
@@ -251,10 +333,10 @@ void read_color(const uint8_t* p, uint32_t fmt, float out[4]) {
         }
         default: r = p[0]; g = p[1]; b = p[2]; a = p[3]; break;
     }
-    out[0] = r / 255.0f;
-    out[1] = g / 255.0f;
-    out[2] = b / 255.0f;
-    out[3] = a / 255.0f;
+    out[0] = kDiv255[r];
+    out[1] = kDiv255[g];
+    out[2] = kDiv255[b];
+    out[3] = kDiv255[a];
 }
 
 void unpack_rgba8(uint32_t packed, float out[4]) {
@@ -281,6 +363,12 @@ struct SnapshotRec {
     float tev_reg[4][4], tev_konst[4][4];
     uint32_t xf[0x100];  // XF registers 0x1000..0x10FF
 };
+struct LightRec {
+    queue::Header h;
+    uint32_t pad[2];
+    LightingSetup setup;
+};
+static_assert(sizeof(LightRec) % 4 == 0, "a record is a whole number of words");
 struct TlutRec {
     queue::Header h;
     uint32_t offset, bytes, pad[4];
@@ -289,7 +377,7 @@ struct TlutRec {
 struct DrawRec {
     queue::Header h;
     uint32_t prim, count, pad[4];
-    // count * kVertexFloats floats follow
+    // count * stride floats follow (stride in `pad[0]`)
 };
 struct CopyRec {
     queue::Header h;
@@ -334,12 +422,29 @@ void sink_snapshot() {
     g_snap_gen = s.gen;
 }
 
+uint32_t g_light_sent_gen = ~0u;  // the generation of the lighting state the GL side holds (Parser::light_gen_)
+
+// The lighting state the shader uses, sent when it changed and a draw is going to use it.
+void sink_lighting(const LightingSetup& setup, uint32_t gen) {
+    if (g_light_sent_gen == gen) return;
+    g_light_sent_gen = gen;
+    if (!g_two_stage) {
+        renderer::set_lighting(setup);
+        return;
+    }
+    const size_t size = round16(sizeof(LightRec));
+    LightRec* r = reinterpret_cast<LightRec*>(queue::reserve(size));
+    r->h = {queue::kLight, uint32_t(size)};
+    r->setup = setup;
+    queue::commit(size);
+}
+
 uint8_t* g_draw_rec = nullptr;  // the record reserved by sink_vertex_storage(), for sink_draw()
 
-float* sink_vertex_storage(Primitive prim, uint32_t count) {
-    if (!g_two_stage) return renderer::vertex_storage(prim, count);
+float* sink_vertex_storage(Primitive prim, uint32_t count, uint32_t stride, bool gpu_light) {
+    if (!g_two_stage) return renderer::vertex_storage(prim, count, stride, gpu_light);
     sink_snapshot();
-    g_draw_rec = queue::reserve(round16(sizeof(DrawRec) + size_t(count) * kVertexFloats * sizeof(float)));
+    g_draw_rec = queue::reserve(round16(sizeof(DrawRec) + size_t(count) * stride * sizeof(float)));
     return reinterpret_cast<float*>(g_draw_rec + sizeof(DrawRec));
 }
 
@@ -348,11 +453,13 @@ void sink_draw(const DrawCall& call) {
         renderer::draw(call, g_state);
         return;
     }
-    const size_t size = round16(sizeof(DrawRec) + size_t(call.vertex_count) * kVertexFloats * sizeof(float));
+    const size_t size = round16(sizeof(DrawRec) + size_t(call.vertex_count) * call.stride * sizeof(float));
     DrawRec* r = reinterpret_cast<DrawRec*>(g_draw_rec);
     r->h = {queue::kDraw, uint32_t(size)};
     r->prim = uint32_t(call.primitive);
     r->count = call.vertex_count;
+    r->pad[0] = call.stride;
+    r->pad[1] = call.gpu_light ? 1 : 0;
     queue::commit(size);
 }
 
@@ -426,7 +533,10 @@ void gl_thread_handle(const queue::Header* h) {
         }
         case queue::kDraw: {
             const DrawRec* r = reinterpret_cast<const DrawRec*>(h);
-            const DrawCall call{Primitive(r->prim), r->count, reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(r) + sizeof(DrawRec))};
+            DrawCall call{Primitive(r->prim), r->count, reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(r) + sizeof(DrawRec))};
+            call.retain = true;
+            call.stride = r->pad[0];
+            call.gpu_light = r->pad[1] != 0;
             renderer::draw(call, s);
             break;
         }
@@ -435,6 +545,9 @@ void gl_thread_handle(const queue::Header* h) {
             break;
         case queue::kFlushCopies:
             renderer::flush_copies();
+            break;
+        case queue::kLight:
+            renderer::set_lighting(reinterpret_cast<const LightRec*>(h)->setup);
             break;
         case queue::kToken:
             write_token(reinterpret_cast<const TokenRec*>(h)->value);
@@ -445,11 +558,170 @@ void gl_thread_handle(const queue::Header* h) {
     }
 }
 
+// Bytes of the stream handed to the parser by the render thread: the position in the writer's stream (gp_pipeline.h).
+uint64_t g_pipe_fed = 0;
+uint64_t g_parse_first_ns = 0;  // the first feed after the last frame's end (GCRECOMP_BENCH)
+
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#define GCRECOMP_PARSER_SSE2 1
+#endif
+
+#ifdef GCRECOMP_PARSER_SSE2
+// ---- Four vertices at a time ---------------------------------------------------------------------------------------------------
+// The decode of a vertex (fetch, format conversion) is scalar; what follows it -- the position matrix, the projection, the window depth,
+// the texture coordinate generators, the normal and the lighting -- is arithmetic on floats that does not depend on the other vertices,
+// and runs on four of them at once. Each operation of the scalar code is done on four lanes in the same order (the SSE2 operations round
+// like their scalar forms; the selects and the sign flip are exact), so every vertex gets the bits it got when it was done alone: the
+// vertex checksum of a replay is the same. A draw that is traced, and a target without SSE2, use the one-vertex path.
+struct BlockCtx {
+    const State* s;
+    bool ortho, lit, pmidx, any_texmidx, compact, gpu_light;
+    uint32_t uv_base;  // where the texcoord sets start in a vertex: 12, or 18 with the view position and normal of a vertex the GPU lights
+    float p[6], far_z, z_range;
+    const LightingSetup* light;
+    uint32_t ntexgens, base_pos_mtx, base_tex_mtx[8];
+    uint32_t row[8], projective[8];
+    bool unlit_from_vertex[2][4];  // without lighting, a channel component is the vertex colour (true) or the material register
+    float mat_color[2][4];
+    // Constants of the draw as vectors, made once: the projection, the depth mapping, and the coefficients of the position matrix and of
+    // each texgen's matrix when every vertex of the draw uses the same one (the usual case).
+    __m128 vp[6], vfar, vrange;
+    __m128 pm_coef[12];
+    __m128 tm_coef[8][12];
+};
+struct Block {
+    float pos[4][3], nrm[4][3], st[4][8][2], col[4][2][4];
+    uint32_t pmtx[4], tmtx[4][8];
+    float* out[4];
+};
+
+inline __m128 vquad(float a, float b, float c, float d) { return _mm_set_ps(d, c, b, a); }
+
+void process_block(const BlockCtx& c, const Block& b, int n) {
+    const State& s = *c.s;
+    int lane[4];
+    for (int i = 0; i < 4; ++i) lane[i] = i < n ? i : n - 1;  // lanes past n repeat the last vertex; their results are not stored
+    // A coefficient of the matrix at XF row `index` (the same for the four vertices, or one each).
+    auto coef = [&](const uint32_t idx[4], bool same, uint32_t off) -> __m128 {
+        if (same) return _mm_set1_ps(s.xf_float(idx[0] * 4 + off));  // (for the matrices of the draw see the pm_coef below)
+        return vquad(s.xf_float(idx[0] * 4 + off), s.xf_float(idx[1] * 4 + off), s.xf_float(idx[2] * 4 + off), s.xf_float(idx[3] * 4 + off));  // idx is per lane already
+    };
+    __m128 pos[3];
+    for (int k = 0; k < 3; ++k) pos[k] = vquad(b.pos[lane[0]][k], b.pos[lane[1]][k], b.pos[lane[2]][k], b.pos[lane[3]][k]);
+    uint32_t pm[4];
+    for (int i = 0; i < 4; ++i) pm[i] = c.pmidx ? b.pmtx[lane[i]] : c.base_pos_mtx;
+    const bool same_pm = !c.pmidx || (pm[0] == pm[1] && pm[0] == pm[2] && pm[0] == pm[3]);
+    // Position: the 3x4 model-view matrix, then the projection.
+    __m128 view[3];
+    for (int r = 0; r < 3; ++r) {
+        const uint32_t o = uint32_t(r * 4);
+        auto k = [&](uint32_t j) { return !c.pmidx ? c.pm_coef[o + j] : coef(pm, same_pm, o + j); };
+        view[r] = _mm_add_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(k(0), pos[0]), _mm_mul_ps(k(1), pos[1])), _mm_mul_ps(k(2), pos[2])), k(3));
+    }
+    const __m128 P0 = c.vp[0], P1 = c.vp[1], P2 = c.vp[2], P3 = c.vp[3], P4 = c.vp[4], P5 = c.vp[5];
+    __m128 cx, cy, cz, cw;
+    if (c.ortho) {
+        cx = _mm_add_ps(_mm_mul_ps(P0, view[0]), P1);
+        cy = _mm_add_ps(_mm_mul_ps(P2, view[1]), P3);
+        cz = _mm_add_ps(_mm_mul_ps(P4, view[2]), P5);
+        cw = _mm_set1_ps(1.0f);
+    } else {
+        cx = _mm_add_ps(_mm_mul_ps(P0, view[0]), _mm_mul_ps(P1, view[2]));
+        cy = _mm_add_ps(_mm_mul_ps(P2, view[1]), _mm_mul_ps(P3, view[2]));
+        cz = _mm_add_ps(_mm_mul_ps(P4, view[2]), P5);
+        cw = _mm_xor_ps(view[2], _mm_set1_ps(-0.0f));  // -view[2]
+    }
+    // The window depth: zgc = w != 0 ? z / w : 0; depth = (far + zgc * range) / 16777215; z = (2 * depth - 1) * w.
+    const __m128 zgc = _mm_and_ps(_mm_cmpneq_ps(cw, _mm_setzero_ps()), _mm_div_ps(cz, cw));
+    const __m128 depth = _mm_div_ps(_mm_add_ps(c.vfar, _mm_mul_ps(zgc, c.vrange)), _mm_set1_ps(16777215.0f));
+    const __m128 zout = _mm_mul_ps(_mm_sub_ps(_mm_mul_ps(_mm_set1_ps(2.0f), depth), _mm_set1_ps(1.0f)), cw);
+    // x y z w of the four vertices: a 4x4 transpose gives one vector per vertex.
+    __m128 t0 = cx, t1 = cy, t2 = zout, t3 = cw;
+    _MM_TRANSPOSE4_PS(t0, t1, t2, t3);
+    float* const out0[4] = {b.out[0], b.out[1], b.out[2], b.out[3]};
+    const __m128 rows[4] = {t0, t1, t2, t3};
+    for (int v = 0; v < n; ++v) _mm_storeu_ps(out0[v], rows[v]);
+
+    // Colours: lit (the normal, then the lights) or the material sources.
+    if (c.lit) {
+        float vp[4][3], nrm_view[4][3], mn[4][3];
+        alignas(16) float tmp[3][4];
+        for (int k = 0; k < 3; ++k) {
+            _mm_store_ps(tmp[k], view[k]);
+        }
+        for (int v = 0; v < 4; ++v)
+            for (int k = 0; k < 3; ++k) {
+                vp[v][k] = tmp[k][v];
+                mn[v][k] = b.nrm[lane[v]][k];
+            }
+        transform_normal4(s.xf, n, pm, mn, nrm_view);
+        if (c.gpu_light) {
+            // The vertex shader lights it: the colours as decoded, then the view-space position and normal.
+            for (int v = 0; v < n; ++v) {
+                float* o = b.out[v];
+                std::memcpy(o + 4, b.col[v], sizeof b.col[v]);
+                std::memcpy(o + 12, vp[v], sizeof vp[v]);
+                std::memcpy(o + 15, nrm_view[v], sizeof nrm_view[v]);
+            }
+        } else {
+        float* outs[4];
+        float cols[4][2][4];
+        for (int v = 0; v < 4; ++v) {
+            outs[v] = b.out[lane[v]] + 4;
+            std::memcpy(cols[v], b.col[lane[v]], sizeof cols[v]);
+        }
+        light_vertex4(*c.light, n, cols, vp, nrm_view, outs);
+        }
+    } else {
+        for (int v = 0; v < n; ++v) {
+            float* shaded = b.out[v] + 4;
+            for (int ch = 0; ch < 2; ++ch)
+                for (int i = 0; i < 4; ++i) shaded[ch * 4 + i] = c.unlit_from_vertex[ch][i] ? b.col[v][ch][i] : c.mat_color[ch][i];
+        }
+    }
+
+    // Texture coordinates: texgen i reads its source row and applies a 2x4 or 3x4 matrix.
+    const __m128 one = _mm_set1_ps(1.0f), zero = _mm_setzero_ps();
+    for (uint32_t i = 0; i < c.ntexgens; ++i) {
+        __m128 src[4] = {zero, zero, one, one};
+        const uint32_t row = c.row[i];
+        if (row == 0) {
+            src[0] = pos[0];
+            src[1] = pos[1];
+            src[2] = pos[2];
+        } else if (row >= 5 && row < 13) {
+            const int t = int(row) - 5;
+            src[0] = vquad(b.st[lane[0]][t][0], b.st[lane[1]][t][0], b.st[lane[2]][t][0], b.st[lane[3]][t][0]);
+            src[1] = vquad(b.st[lane[0]][t][1], b.st[lane[1]][t][1], b.st[lane[2]][t][1], b.st[lane[3]][t][1]);
+        }
+        uint32_t tm[4];
+        for (int v = 0; v < 4; ++v) tm[v] = c.any_texmidx ? b.tmtx[lane[v]][i] : c.base_tex_mtx[i];
+        const bool same_tm = !c.any_texmidx || (tm[0] == tm[1] && tm[0] == tm[2] && tm[0] == tm[3]);
+        auto dot4 = [&](uint32_t o) {
+            auto k = [&](uint32_t j) { return !c.any_texmidx ? c.tm_coef[i][o + j] : coef(tm, same_tm, o + j); };
+            return _mm_add_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(k(0), src[0]), _mm_mul_ps(k(1), src[1])), _mm_mul_ps(k(2), src[2])), _mm_mul_ps(k(3), src[3]));
+        };
+        const bool projective = c.projective[i] != 0;
+        // (u, v, w) of the four vertices -> one vector per vertex; two stores each (8 bytes and 4: a 16-byte store would run into the next set).
+        __m128 q0 = dot4(0), q1 = dot4(4), q2 = projective ? dot4(8) : one, q3 = zero;
+        _MM_TRANSPOSE4_PS(q0, q1, q2, q3);
+        const __m128 uvs[4] = {q0, q1, q2, q3};
+        for (int v = 0; v < n; ++v) {
+            float* uv = b.out[v] + c.uv_base + i * 3;
+            _mm_storel_pi(reinterpret_cast<__m64*>(uv), uvs[v]);
+            _mm_store_ss(uv + 2, _mm_movehl_ps(uvs[v], uvs[v]));
+        }
+    }
+}
+#endif
+
 class Parser {
 public:
     bool idle() const { return buf_size_ == 0; }
     void feed(const uint8_t* data, size_t n) {
         // The stores of the game arrive a few bytes at a time (the write-gather pipe: 1 to 8): a loop beats a library call.
+        if (bench::g_timing && !g_parse_first_ns) g_parse_first_ns = bench::now_ns();
         if (buf_size_ + n > buf_cap_) grow(buf_size_ + n);
         uint8_t* dst = buf_.get() + buf_size_;
         if (n <= 16) {
@@ -458,12 +730,20 @@ public:
             std::memcpy(dst, data, n);
         }
         buf_size_ += n;
-        for (size_t i = 0; i < n; ++i) raw_[raw_pos_++ & 255] = data[i];
+        {
+            // The last 256 bytes of the stream, for the dump of an unknown command: at most two copies, not one per byte.
+            const size_t keep = n < 256 ? n : 256;
+            const size_t start = (raw_pos_ + n - keep) & 255, first = std::min(keep, 256 - start);
+            std::memcpy(raw_ + start, data + (n - keep), first);
+            std::memcpy(raw_, data + (n - keep) + first, keep - first);
+            raw_pos_ += n;
+        }
         // A vertex command or XF load arrives a store at a time: do not decode its layout again until the bytes
         // the last attempt said it needs are there.
         if (buf_size_ < want_) return;
         size_t pos = 0;
         while (pos < buf_size_) {
+            cmd_pos_ = pos;
             const size_t used = parse_one(buf_.get() + pos, buf_size_ - pos);
             if (used == 0) break;
             want_ = 0;
@@ -487,6 +767,7 @@ private:
         buf_ = std::move(bigger);
         buf_cap_ = cap;
     }
+    size_t cmd_pos_ = 0;  // where in buf_ the command being parsed starts
     size_t want_ = 0;  // bytes the command at the head of buf_ needs (set by an incomplete parse_one), 0 = unknown
     int dl_depth_ = 0;
 
@@ -494,6 +775,10 @@ private:
     // the ambient, material and channel control registers, not per vertex or per draw.
     LightingSetup light_;
     bool light_valid_ = false;
+    uint32_t light_gen_ = 0;  // counts the rebuilds of light_ (what the GL side was sent)
+    uint32_t mat_words_[2] = {};
+    float mat_cache_[2][4] = {};
+    bool mat_valid_ = false;
     void xf_written(uint32_t addr, uint32_t count) {
         if ((addr < kXfLights + 128 && addr + count > kXfLights) || (addr < kXfColorCtrl0 + 4 && addr + count > kXfAmbient0)) light_valid_ = false;
     }
@@ -766,6 +1051,12 @@ private:
         const State& s = g_state;
         CopyRequest r;
         r.to_xfb = (value >> 14) & 1;
+        if (r.to_xfb && bench::g_timing) {
+            r.parse_end_ns = bench::now_ns();
+            r.parse_first_ns = g_parse_first_ns ? g_parse_first_ns : r.parse_end_ns;
+            g_parse_first_ns = 0;
+            r.stream_end = pipeline::on_render_thread() ? g_pipe_fed - buf_size_ + cmd_pos_ + 5 : 0;  // a BP command is 5 bytes
+        }
         r.clear = (value >> 11) & 1;
         const uint32_t tl = s.bp[0x49], br = s.bp[0x4A];
         r.x = int(tl & 0x3FF);
@@ -791,6 +1082,7 @@ private:
         if (g_graphics) sink_copy_efb(r);
         if (r.diag && edge == diag::Trigger::Edge::Finish) {
             sink_sync();  // the GL thread has captured the pictures of the frame
+            diag::g_bundle.trace += g_timeline_text ? g_timeline_text() : std::string("[TIMELINE] not recorded: start the game with GCRECOMP_BENCH=1\n");
             diag::finish(g_frames);
         }
         if (r.to_xfb) {
@@ -886,10 +1178,37 @@ private:
         ++g_stats.draws;
         g_stats.vertices += count;
         if (!g_graphics) return;
-        bench::ScopedNs timer(g_render_stats.parse_ns);
+        static uint32_t parse_sample_counter = 0;
+        bench::ScopedNs timer(g_render_stats.parse_ns, (++parse_sample_counter & (bench::ScopedNs::kSample - 1)) == 0);  // one draw in eight, counted eight times
 
         const State& s = g_state;
-        float* const vertices = sink_vertex_storage(prim, count);
+        const uint32_t num_texgens = s.bp[0x00] & 0xF;
+        const uint32_t ntexgens = std::min<uint32_t>(num_texgens, 8);
+        // Compact vertices: only the texcoord sets the generators write (see kVertexHeadFloats).
+        const bool compact = g_compact_vertices;
+        // The lighting state, once per draw that has any; a lit draw may be lit by the vertex shader (GCRECOMP_GPU_LIGHT): its vertices then carry
+        // the vertex colours as decoded and the view-space position and normal, 6 floats more.
+        static const bool g_simd = !std::getenv("GCRECOMP_GP_SIMD_LIGHT") || std::atoi(std::getenv("GCRECOMP_GP_SIMD_LIGHT")) != 0;  // =0: one vertex at a time (A/B)
+        const bool lit = ((s.xf[0x100E] | s.xf[0x100F] | s.xf[0x1010] | s.xf[0x1011]) & 2) != 0;
+        if (lit && !light_valid_) {
+            prepare_lighting(s.xf, light_);
+            light_valid_ = true;
+            ++light_gen_;
+        }
+        bool gpu_lit = false;
+        if (lit && g_gpu_light) {
+#ifdef GCRECOMP_PARSER_SSE2
+            gpu_lit = compact && g_simd && !tracing_frame() && !diag::g_trigger.capturing();  // the four-vertex block does it; a traced draw does not
+#endif
+            if (gpu_lit) {
+                ++g_stats.gpu_light_draws;
+                sink_lighting(light_, light_gen_);
+            } else {
+                ++g_stats.gpu_light_fallback_draws;
+            }
+        }
+        const uint32_t stride = (compact ? uint32_t(kVertexHeadFloats) + 3 * ntexgens : uint32_t(kVertexFloats)) + (gpu_lit ? 6u : 0u);
+        float* const vertices = sink_vertex_storage(prim, count, stride, gpu_lit);
 
         // Projection (XF 0x1020..0x1026).
         const float p0 = s.xf_float(0x1020), p1 = s.xf_float(0x1021), p2 = s.xf_float(0x1022),
@@ -898,11 +1217,17 @@ private:
         // Viewport depth mapping (XF 0x101C zRange, 0x101F far).
         const float z_range = s.xf_float(0x101C), far_z = s.xf_float(0x101F);
 
+        // The material colours as floats, unpacked again only when the registers change (eight divisions).
         float mat_color[2][4];
-        unpack_rgba8(s.xf[0x100C], mat_color[0]);
-        unpack_rgba8(s.xf[0x100D], mat_color[1]);
+        if (mat_words_[0] != s.xf[0x100C] || mat_words_[1] != s.xf[0x100D] || !mat_valid_) {
+            mat_words_[0] = s.xf[0x100C];
+            mat_words_[1] = s.xf[0x100D];
+            unpack_rgba8(mat_words_[0], mat_cache_[0]);
+            unpack_rgba8(mat_words_[1], mat_cache_[1]);
+            mat_valid_ = true;
+        }
+        std::memcpy(mat_color, mat_cache_, sizeof mat_color);
 
-        const uint32_t num_texgens = s.bp[0x00] & 0xF;
         const bool trace_stderr = tracing_frame();
         const bool trace_diag = diag::g_trigger.capturing();
         const bool trace = trace_stderr || trace_diag;
@@ -985,62 +1310,95 @@ private:
         for (int i = 0; i < 8; ++i)
             base_tex_mtx[i] = i < 4 ? (s.matidx_a >> (6 * (i + 1))) & 0x3F : (s.matidx_b >> (6 * (i - 4))) & 0x3F;
         // The normal only matters when one of the four channel controls (XF 0x100E..0x1011) has lighting enabled.
-        const bool lit = ((s.xf[0x100E] | s.xf[0x100F] | s.xf[0x1010] | s.xf[0x1011]) & 2) != 0;
-        if (lit && !light_valid_) {
-            prepare_lighting(s.xf, light_);
-            light_valid_ = true;
-        }
         // Indexed attribute arrays: the host address of each array once per draw (guest RAM is contiguous), not a
         // translation per vertex and attribute.
-        const uint8_t* array_ptr[16] = {};
-        auto resolve = [&](AttrMode mode, uint32_t array) {
-            if (mode == kIndex8 || mode == kIndex16) array_ptr[array] = g_mem.gp_ptr(s.array_base[array]);
-        };
-        resolve(l.pos, 0);
-        resolve(l.nrm, 1);
-        for (int c = 0; c < 2; ++c) resolve(l.col[c], 2 + c);
-        for (int t = 0; t < 8; ++t) resolve(l.tex[t], 4 + t);
+        const uint8_t* array_ptr[16];
+        for (uint32_t k = 0; k < l.narrays; ++k) array_ptr[l.arrays[k]] = g_mem.gp_ptr(s.array_base[l.arrays[k]]);
         // Texture coordinate generators: source row and projectivity of each, decoded once.
         struct TexGen { uint32_t row; bool projective; uint32_t info; };
-        TexGen texgens[8] = {};
-        for (uint32_t i = 0; i < num_texgens && i < 8; ++i) {
+        TexGen texgens[8];
+        for (uint32_t i = 0; i < ntexgens; ++i) {
             const uint32_t info = s.xf[0x1040 + i];
             texgens[i] = {(info >> 7) & 0x1F, bool((info >> 1) & 1), info};
         }
-        // What the layout fixes for every vertex of the draw, worked out once: component sizes, which attributes are present,
-        // the texture coordinate generators, and the values an absent attribute keeps (zero position and normal, the material
-        // colors, zero texture coordinates, texgens past the first num_texgens: (0, 0, 1)).
-        const uint32_t pos_csize = comp_size(l.pos_fmt), nrm_csize = comp_size(l.nrm_fmt);
-        const uint32_t pos_direct = l.pos_cnt * pos_csize, nrm_direct = l.nrm_cnt * nrm_csize;
-        const uint32_t nrm_shift = l.nrm_fmt >= 4 ? 0 : (nrm_csize == 1 ? 6 : 14);
-        uint32_t tex_csize[8], tex_comps[8], tex_direct[8], tex_used[8], ntex = 0;
-        for (uint32_t t = 0; t < 8; ++t) {
-            tex_csize[t] = comp_size(l.tex_fmt[t]);
-            tex_comps[t] = l.tex_cnt[t] + 1;
-            tex_direct[t] = tex_comps[t] * tex_csize[t];
-            if (l.tex[t] != kNone) tex_used[ntex++] = t;
-        }
-        bool any_texmidx = false;
-        for (int i = 0; i < 8; ++i) any_texmidx |= l.texmidx[i];
-        const uint32_t ntexgens = std::min<uint32_t>(num_texgens, 8);
-        float uv_default[8 * 3];
-        for (int i = 0; i < 8; ++i) {
-            uv_default[i * 3] = uv_default[i * 3 + 1] = 0.0f;
-            uv_default[i * 3 + 2] = 1.0f;
-        }
-        float pos[3] = {0, 0, 0}, nrm[3] = {0, 0, 0}, st[8][2] = {};
-        float color[2][4];
-        std::memcpy(color, mat_color, sizeof color);
+        // What the layout fixes for every vertex of the draw (make_layout): component sizes, which attributes are present.
+        const uint32_t pos_csize = l.pos_csize, nrm_csize = l.nrm_csize;
+        const uint32_t pos_direct = l.pos_direct, nrm_direct = l.nrm_direct;
+        const uint32_t nrm_shift = l.nrm_shift;
+        const uint32_t* const tex_csize = l.tex_csize;
+        const uint32_t* const tex_comps = l.tex_comps;
+        const uint32_t* const tex_direct = l.tex_direct;
+        const uint32_t* const tex_used = l.tex_used;
+        const uint32_t ntex = l.ntex_used;
+        const bool any_texmidx = l.any_texmidx;
+        // Absent texture coordinate sets keep (0, 0, 1) (a full vertex; a compact one leaves them out).
+        static const float uv_default[8 * 3] = {0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1};
+        float pos_one[3] = {0, 0, 0}, nrm_one[3] = {0, 0, 0}, st_one[8][2] = {};
+        float color_store[2][4];
+        std::memcpy(color_store, mat_color, sizeof color_store);
         // Without lighting each channel component is its material source: the vertex color or the register.
-        const float* unlit_source[2][4];
+        const float* unlit_source[2][4];  // (the one-vertex path: its colours are color_store)
         for (int c = 0; c < 2; ++c) {
             const uint32_t cc = s.xf[0x100E + c], ac = s.xf[0x1010 + c];
-            for (int i = 0; i < 4; ++i) unlit_source[c][i] = ((i < 3 ? cc : ac) & 1) ? &color[c][i] : &mat_color[c][i];
+            for (int i = 0; i < 4; ++i) unlit_source[c][i] = ((i < 3 ? cc : ac) & 1) ? &color_store[c][i] : &mat_color[c][i];
         }
         uint32_t tex_mtx_own[8];
+#ifdef GCRECOMP_PARSER_SSE2
+        const bool fast = !trace && g_simd;
+        BlockCtx bc;
+        Block blk;
+        int nq = 0;
+        if (fast) {
+            bc.s = &s;
+            bc.ortho = ortho;
+            bc.lit = lit;
+            bc.pmidx = l.pmidx;
+            bc.any_texmidx = any_texmidx;
+            bc.compact = compact;
+            bc.gpu_light = gpu_lit;
+            bc.uv_base = gpu_lit ? 18u : 12u;
+            bc.p[0] = p0, bc.p[1] = p1, bc.p[2] = p2, bc.p[3] = p3, bc.p[4] = p4, bc.p[5] = p5;
+            bc.far_z = far_z;
+            bc.z_range = z_range;
+            bc.light = &light_;
+            bc.ntexgens = ntexgens;
+            bc.base_pos_mtx = base_pos_mtx;
+            std::memcpy(bc.base_tex_mtx, base_tex_mtx, sizeof bc.base_tex_mtx);
+            for (uint32_t i = 0; i < ntexgens; ++i) bc.row[i] = texgens[i].row, bc.projective[i] = texgens[i].projective;
+            for (int c = 0; c < 2; ++c)
+                for (int i = 0; i < 4; ++i) bc.unlit_from_vertex[c][i] = (((i < 3 ? s.xf[0x100E + c] : s.xf[0x1010 + c]) & 1) != 0);
+            std::memcpy(bc.mat_color, mat_color, sizeof bc.mat_color);
+            for (int k = 0; k < 6; ++k) bc.vp[k] = _mm_set1_ps(bc.p[k]);
+            bc.vfar = _mm_set1_ps(far_z);
+            bc.vrange = _mm_set1_ps(z_range);
+            if (!l.pmidx)
+                for (uint32_t k = 0; k < 12; ++k) bc.pm_coef[k] = _mm_set1_ps(s.xf_float(base_pos_mtx * 4 + k));
+            if (!any_texmidx)
+                for (uint32_t i = 0; i < ntexgens; ++i)
+                    for (uint32_t k = 0; k < 12; ++k) bc.tm_coef[i][k] = _mm_set1_ps(s.xf_float(base_tex_mtx[i] * 4 + k));
+            std::memset(blk.pos, 0, sizeof blk.pos);
+            std::memset(blk.nrm, 0, sizeof blk.nrm);
+            std::memset(blk.st, 0, sizeof blk.st);
+            for (int q = 0; q < 4; ++q) std::memcpy(blk.col[q], mat_color, sizeof mat_color);
+        }
+#else
+        const bool fast = false;
+#endif
         const uint8_t* p = data;
         for (uint32_t v = 0; v < count; ++v) {
-            float* out = vertices + size_t(v) * kVertexFloats;
+            float* out = vertices + size_t(v) * stride;
+#ifdef GCRECOMP_PARSER_SSE2
+            // This vertex's slot in the block (the one-vertex path decodes into its own arrays).
+            float* const pos = fast ? blk.pos[nq] : pos_one;
+            float* const nrm = fast ? blk.nrm[nq] : nrm_one;
+            float (*const st)[2] = fast ? blk.st[nq] : st_one;
+            float (*const color)[4] = fast ? blk.col[nq] : color_store;
+#else
+            float* const pos = pos_one;
+            float* const nrm = nrm_one;
+            float (*const st)[2] = st_one;
+            float (*const color)[4] = color_store;
+#endif
             uint32_t pos_mtx = base_pos_mtx;
             const uint32_t* tex_mtx = base_tex_mtx;
             if (l.pmidx) pos_mtx = *p++ & 0x3F;
@@ -1068,12 +1426,12 @@ private:
 
             if (l.pos != kNone) {
                 const uint8_t* q = fetch(l.pos, 0, pos_direct);
-                for (uint32_t i = 0; i < l.pos_cnt; ++i) pos[i] = read_component(q + i * pos_csize, l.pos_fmt, l.pos_shift);
+                l.pos_dec(q, l.pos_scale, pos);
             }
             // Normal (the first three components; binormal and tangent of NBT are not used).
             if (l.nrm != kNone) {
                 const uint8_t* q = fetch(l.nrm, 1, nrm_direct);
-                for (uint32_t i = 0; i < 3; ++i) nrm[i] = read_component(q + i * nrm_csize, l.nrm_fmt, nrm_shift);
+                l.nrm_dec(q, l.nrm_scale, nrm);
             }
 
             // Vertex colors; the material registers stand in where the vertex has none.
@@ -1087,9 +1445,22 @@ private:
             for (uint32_t k = 0; k < ntex; ++k) {
                 const uint32_t t = tex_used[k];
                 const uint8_t* q = fetch(l.tex[t], 4 + t, tex_direct[t]);
-                for (uint32_t i = 0; i < tex_comps[t]; ++i) st[t][i] = read_component(q + i * tex_csize[t], l.tex_fmt[t], l.tex_shift[t]);
+                l.tex_dec[t](q, l.tex_scale[t], st[t]);
             }
 
+#ifdef GCRECOMP_PARSER_SSE2
+            if (fast) {
+                blk.pmtx[nq] = pos_mtx;
+                if (any_texmidx) std::memcpy(blk.tmtx[nq], tex_mtx, sizeof blk.tmtx[nq]);
+                blk.out[nq] = out;
+                if (!compact) std::memcpy(out + 12, uv_default, sizeof uv_default);
+                if (++nq == 4) {
+                    process_block(bc, blk, 4);
+                    nq = 0;
+                }
+                continue;
+            }
+#endif
             // Position: model-view (3x4 at XF row index pos_mtx), then projection.
             const uint32_t m = pos_mtx * 4;
             float view[3];
@@ -1121,7 +1492,8 @@ private:
                 for (int c = 0; c < 2; ++c)
                     for (int i = 0; i < 4; ++i) shaded[c][i] = *unlit_source[c][i];
             }
-            if (trace && trace_n <= 60 && v == 0) {
+            if (GCRECOMP_PARSER_UNLIKELY(trace)) {  // all the per-vertex traces behind one test
+            if (trace_n <= 60 && v == 0) {
                 trace_emit(trace_stderr, trace_diag, "[DRAW]   ndc=(%g %g %g) w=%g lit0=(%g %g %g %g) nrm=(%g %g %g) view_nrm=(%g %g %g) ctrl0=%X ctrl1=%X amb0=%08X mat0=%08X L0col=%08X L1col=%08X L0pos=(%g %g %g) L0dir=(%g %g %g) vcol=(%g %g %g %g)\n",
                            cx / cw, cy / cw, zgc, cw, shaded[0][0], shaded[0][1], shaded[0][2], shaded[0][3], nrm[0], nrm[1], nrm[2], view_nrm[0], view_nrm[1], view_nrm[2], s.xf[0x100E], s.xf[0x1010],
                            s.xf[0x100A], s.xf[0x100C], s.xf[0x603 + 0], s.xf[0x603 + 16], s.xf_float(0x60A), s.xf_float(0x60B), s.xf_float(0x60C),
@@ -1154,13 +1526,14 @@ private:
                            view[0], view[1], view[2], cx, cy, cz, cw, s.xf_float(m), s.xf_float(m + 1), s.xf_float(m + 2), s.xf_float(m + 3), s.xf_float(m + 4), s.xf_float(m + 5),
                            s.xf_float(m + 6), s.xf_float(m + 7), s.xf_float(m + 8), s.xf_float(m + 9), s.xf_float(m + 10), s.xf_float(m + 11));
             }
+            }
             out[0] = cx;
             out[1] = cy;
             out[2] = (2.0f * depth - 1.0f) * cw;
             out[3] = cw;
 
             // Texture coordinates: texgen i reads its source row and applies a 2x4 or 3x4 matrix.
-            std::memcpy(out + 12, uv_default, sizeof uv_default);
+            if (!compact) std::memcpy(out + 12, uv_default, sizeof uv_default);
             for (uint32_t i = 0; i < ntexgens; ++i) {
                 float* uv = out + 12 + i * 3;
                 const uint32_t info = texgens[i].info;
@@ -1178,12 +1551,17 @@ private:
                 // The third row only matters to a projective texgen.
                 if (projective)
                     uv[2] = s.xf_float(tm + 8) * src[0] + s.xf_float(tm + 9) * src[1] + s.xf_float(tm + 10) * src[2] + s.xf_float(tm + 11) * src[3];
+                else if (compact)
+                    uv[2] = 1.0f;
                 if (trace && trace_n <= 40 && v < 3 && i == 0)
                     trace_emit(trace_stderr, trace_diag, "[DRAW]   uv0 v%u=(%g %g %g) texgen0=%05X mtx=%u rows %g %g %g %g / %g %g %g %g\n", v, uv[0], uv[1], uv[2], info,
                                tex_mtx[0], s.xf_float(tm), s.xf_float(tm + 1), s.xf_float(tm + 2), s.xf_float(tm + 3), s.xf_float(tm + 4),
                                s.xf_float(tm + 5), s.xf_float(tm + 6), s.xf_float(tm + 7));
             }
         }
+#ifdef GCRECOMP_PARSER_SSE2
+        if (nq) process_block(bc, blk, nq);
+#endif
         // GP_TRACE_DRAWS=first-last[,first-last...]: in the traced frame, only draws numbered first..last (as printed) are
         // rendered, to see what a group of draws contributes. With several ranges, the k-th traced frame (script command
         // `trace-frame` repeated, one `shot` after each) renders the k-th range: one run shows several groups of draws.
@@ -1209,7 +1587,9 @@ private:
             }
         }
         DrawCall call{prim, count, vertices};
-        if (g_hash_vertices) hash_draw(prim, count, call.vertices);
+        call.stride = stride;
+        call.gpu_light = gpu_lit;
+        if (g_hash_vertices) hash_draw(prim, count, call.vertices, stride, gpu_lit);
         sink_draw(call);
     }
 };
@@ -1225,6 +1605,7 @@ void reset() {
     g_state.bp[0xFE] = 0xFFFFFF;
     g_stats = Stats{};
     g_frames = 0;
+    g_light_sent_gen = ~0u;  // the lighting state is sent again
     g_parser = Parser{};
     g_vertex_hash = 0xcbf29ce484222325ull;
 }
@@ -1234,6 +1615,7 @@ uint64_t vertex_hash() { return g_vertex_hash; }
 
 // The parser's side of the stream: runs on the render thread when there is one (gp_pipeline.h), else on the caller's.
 static void feed_now(const uint8_t* data, size_t n) {
+    g_pipe_fed += n;
     record::on_feed(data, n);
     g_parser.feed(data, n);
     record::on_feed_done(g_parser.idle());

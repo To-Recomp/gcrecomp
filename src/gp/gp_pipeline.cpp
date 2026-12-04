@@ -63,6 +63,9 @@ struct Ring {
     std::condition_variable rq_cv;  // a request finished
     std::deque<Request*> rq;
     std::atomic<bool> rq_pending{false};
+    std::atomic<bool> asleep{false};  // the consumer waits on wake_cv: the producer should notify it
+    std::mutex wake_mu;
+    std::condition_variable wake_cv;
 
     std::atomic<uint64_t> full_ns{0}, sync_ns{0}, syncs{0};
 } g;
@@ -70,6 +73,7 @@ struct Ring {
 void consumer_loop() {
     if (g.hooks.acquire) g.hooks.acquire();
     int idle_rounds = 0;
+    int sleep_us = 100;
     auto last_idle = Clock::now();
     for (;;) {
         const uint64_t head = g.head.load(std::memory_order_acquire);
@@ -90,6 +94,7 @@ void consumer_loop() {
                 continue;
             }
             idle_rounds = 0;
+            sleep_us = 100;
             while (tail < limit) {
                 const size_t off = size_t(tail & g.mask);
                 const size_t n = size_t(std::min<uint64_t>(limit - tail, g.cap - off));
@@ -112,15 +117,27 @@ void consumer_loop() {
             continue;
         }
         if (g.stopping.load(std::memory_order_acquire) && tail == g.head.load(std::memory_order_acquire) && !g.rq_pending.load()) break;
-        // Nothing to do: look again soon.
+        // Nothing to do: spin a moment, then sleep until the producer publishes (it notifies when it sees `asleep`; a notification
+        // it misses costs at most the timeout). The timeout grows while nothing comes, so an idle game does not poll.
         const auto now = Clock::now();
         if (now - last_idle >= std::chrono::milliseconds(4)) {
             last_idle = now;
             if (g.hooks.idle) g.hooks.idle();
         }
-        for (int i = 0; i < 200 && g.head.load(std::memory_order_relaxed) == head && !g.rq_pending.load(std::memory_order_relaxed); ++i) cpu_relax();
-        if (g.head.load(std::memory_order_relaxed) == head && !g.rq_pending.load(std::memory_order_relaxed))
-            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        for (int i = 0; i < 100 && g.head.load(std::memory_order_relaxed) == head && !g.rq_pending.load(std::memory_order_relaxed); ++i) cpu_relax();
+        if (g.head.load(std::memory_order_relaxed) == head && !g.rq_pending.load(std::memory_order_relaxed)) {
+            // The lock is taken before the flag is set and the queue looked at again: a producer that sees the flag locks too, so
+            // its notification cannot fall between the look and the wait.
+            std::unique_lock<std::mutex> lock(g.wake_mu);
+            g.asleep.store(true, std::memory_order_seq_cst);
+            if (g.head.load(std::memory_order_seq_cst) == head && !g.rq_pending.load(std::memory_order_seq_cst)) {
+                g.wake_cv.wait_for(lock, std::chrono::microseconds(sleep_us));
+                sleep_us = std::min(sleep_us * 2, 1000);
+            }
+            g.asleep.store(false, std::memory_order_relaxed);
+        } else {
+            sleep_us = 100;
+        }
     }
     if (g.hooks.release) g.hooks.release();
 }
@@ -164,6 +181,9 @@ void stop() {
     g.buf.reset();
 }
 
+void (*g_write_hook)(uint64_t) = nullptr;
+void set_write_hook(void (*hook)(uint64_t stream_len)) { g_write_hook = hook; }
+
 void write(const uint8_t* data, size_t n) {
     if (GCRECOMP_PIPE_UNLIKELY(n > g.cap / 2)) {  // more than the ring can hold at once: in pieces
         const size_t piece = g.cap / 2;
@@ -190,6 +210,12 @@ void write(const uint8_t* data, size_t n) {
         std::memcpy(g.buf.get(), data + first, n - first);
     }
     g.head.store(h + n, std::memory_order_release);
+    // The hook (GCRECOMP_BENCH's frame timeline) wants one call per 4 KB of stream, not one per store of a few bytes.
+    if (GCRECOMP_PIPE_UNLIKELY(g_write_hook != nullptr) && ((h ^ (h + n)) >> 12) != 0) g_write_hook(h + n);
+    if (GCRECOMP_PIPE_UNLIKELY(g.asleep.load(std::memory_order_relaxed)) && g.asleep.exchange(false)) {
+        std::lock_guard<std::mutex> lock(g.wake_mu);
+        g.wake_cv.notify_one();
+    }
 }
 
 void run_sync(void (*fn)(void*), void* arg) {
@@ -203,6 +229,10 @@ void run_sync(void (*fn)(void*), void* arg) {
         std::lock_guard<std::mutex> lock(g.rq_mu);
         g.rq.push_back(&r);
         g.rq_pending.store(true, std::memory_order_release);
+    }
+    {
+        std::lock_guard<std::mutex> lock(g.wake_mu);
+        g.wake_cv.notify_one();
     }
     {
         std::unique_lock<std::mutex> lock(g.rq_mu);

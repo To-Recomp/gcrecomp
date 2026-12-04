@@ -8,6 +8,7 @@
 
 #define GCRECOMP_GL_DEFINE(ret, name, params) ret(GCRECOMP_GLAPI* name) params = nullptr;
 GCRECOMP_GL_FUNCTIONS(GCRECOMP_GL_DEFINE)
+GCRECOMP_GL_OPTIONAL_FUNCTIONS(GCRECOMP_GL_DEFINE)
 
 namespace gcrecomp::gp {
 
@@ -21,6 +22,10 @@ bool gl_load_functions() {
     }
     GCRECOMP_GL_FUNCTIONS(GCRECOMP_GL_LOAD)
 #undef GCRECOMP_GL_LOAD
+#define GCRECOMP_GL_LOAD_OPTIONAL(ret, name, params) \
+    name = reinterpret_cast<decltype(name)>(reinterpret_cast<void*>(SDL_GL_GetProcAddress(#name)));
+    GCRECOMP_GL_OPTIONAL_FUNCTIONS(GCRECOMP_GL_LOAD_OPTIONAL)
+#undef GCRECOMP_GL_LOAD_OPTIONAL
     return ok;
 }
 

@@ -48,6 +48,23 @@ struct LightingSetup {
     float light_color[8][4];  // RGBA of each light, 0..1
 };
 
+// The lighting state laid out for the GPU path (GCRECOMP_GPU_LIGHT): the uniforms of the vertex shader in gl_renderer.cpp, which reads
+// exactly this. pack_lighting() fills it from a LightingSetup; light_vertex_packed() is the same arithmetic as the shader, in the same
+// order, on the packed data (the unit test compares it with light_vertex, which tests the packing and the shader's algorithm; the
+// GL result differs from it only by what the GPU does to a float operation).
+struct LightingUniforms {
+    int32_t nfactors = 0;
+    // Factor f: fa[4f] = (a0, a1, a2, attenuation function), fa[4f+1] = (k0, k1, k2, diffuse function), fa[4f+2] = position,
+    // fa[4f+3] = direction.
+    float fa[32 * 4][4] = {};
+    float lcolor[8][4] = {};      // light colours, RGBA 0..1
+    int32_t cmeta[4][4] = {};     // per channel control: flags (1 lit, 2 vertex material, 4 vertex ambient), lights, first component, components
+    float cmat[4][4] = {}, camb[4][4] = {};  // material and ambient registers
+    int32_t clf[32][4] = {};      // [control * 8 + n] = (light, factor) of the n-th light of the control
+};
+void pack_lighting(const LightingSetup& setup, LightingUniforms& out);
+void light_vertex_packed(const LightingUniforms& u, const float vertex_color[2][4], const float view_pos[3], const float normal[3], float out[2][4]);
+
 // Decodes XF lighting state (see LightingSetup).
 void prepare_lighting(const uint32_t* xf, LightingSetup& out);
 
@@ -62,8 +79,17 @@ void prepare_lighting(const uint32_t* xf, LightingSetup& out);
 void light_vertex(const LightingSetup& setup, const float vertex_color[2][4], const float view_pos[3], const float normal[3],
                   float out[2][4]);
 
+// Up to four vertices at once, bit for bit what `n` calls of light_vertex(setup, ...) give (the SSE2 version does each operation
+// of the scalar one on four vertices at a time, in the same order; the selects reproduce std::min / std::max, NaNs and signed
+// zeros included). vertex_color[i], view_pos[i], normal[i] are those of vertex i; out[i] points at its two RGBA channels.
+void light_vertex4(const LightingSetup& setup, int n, const float vertex_color[4][2][4], const float view_pos[4][3], const float normal[4][3],
+                   float* const out[4]);
+
 // The same from XF memory (xf: at least 0x1100 words; floats are stored as their bit patterns): prepares and lights one vertex.
 void light_vertex(const uint32_t* xf, const float vertex_color[2][4], const float view_pos[3], const float normal[3], float out[2][4]);
+
+// transform_normal() for up to four vertices (index[i], model_normal[i] -> out[i]), bit for bit, four at a time (SSE2).
+void transform_normal4(const uint32_t* xf, int n, const uint32_t index[4], const float model_normal[4][3], float out[4][3]);
 
 // Transforms a model-space normal by the 3x3 normal matrix `index` (the vertex's position matrix
 // index) and normalizes it.

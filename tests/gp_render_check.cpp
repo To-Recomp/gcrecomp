@@ -5,6 +5,8 @@
 // (it is not part of ctest because CI machines may have no EGL). Covers the blend-state features that
 // are only visible on screen: logic ops, constant alpha, fog, and the vertical copy filter of a presented frame (the frames
 // are written to a temporary directory and read back from there: the window is swapped by the copy).
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -188,10 +190,80 @@ static void check_indirect() {
     s.bp[0x10] = 0;
 }
 
+
+// GCRECOMP_GPU_LIGHT: a triangle with constant view position, normal and vertex colours, lit by the vertex shader from the uniforms of
+// set_lighting(), against the same triangle with the colours light_vertex() makes on the CPU: the pixel must be the same (within one
+// 8-bit step) for random lights and channel controls.
+static void check_gpu_light() {
+    uint32_t rng = 4242;
+    auto next = [&] {
+        rng = rng * 1664525u + 1013904223u;
+        return rng >> 8;
+    };
+    auto fl = [&](float lo, float hi) { return lo + (hi - lo) * float(next() & 0xFFFF) / 65535.0f; };
+    int bad = 0, worst = 0;
+    const int scenes = 40;
+    for (int scene = 0; scene < scenes; ++scene) {
+        std::vector<uint32_t> xf(0x1100);
+        for (auto& w : xf) w = next();
+        auto put = [&](uint32_t a, float f) { std::memcpy(&xf[a], &f, 4); };
+        for (int l = 0; l < 8; ++l)
+            for (int k = 4; k <= 15; ++k) put(0x600 + l * 16 + k, fl(-3, 3));
+        for (int c = 0; c < 2; ++c) {
+            xf[0x100E + c] = (next() & 0x7FFF) | 2;
+            xf[0x1010 + c] = (next() & 0x7FFF) | (scene & 1 ? 2 : 0);
+        }
+        LightingSetup setup;
+        prepare_lighting(xf.data(), setup);
+        float vc[2][4], view[3], nrm[3], lit[2][4];
+        for (auto& ch : vc)
+            for (float& x : ch) x = fl(0, 1);
+        for (float& x : view) x = fl(-4, 4);
+        for (float& x : nrm) x = fl(-1, 1);
+        const float len = std::sqrt(nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2]);
+        for (float& x : nrm) x /= len;
+        light_vertex(setup, vc, view, nrm, lit);
+        // CPU: the lit colour in the vertices
+        for (int i = 0; i < 3; ++i) {
+            std::memcpy(&verts[i * kVertexFloats + 4], lit, sizeof lit);
+        }
+        s.bp[0x41] = 8 | 0x10 | (3u << 12);
+        draw();
+        unsigned char want[4], got[4];
+        glReadPixels(320, 264, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, want);
+        // GPU: the same triangle, 18 floats a vertex
+        float gverts[3 * 18] = {};
+        const float pos[3][4] = {{-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1}};
+        for (int i = 0; i < 3; ++i) {
+            std::memcpy(&gverts[i * 18], pos[i], sizeof pos[i]);
+            std::memcpy(&gverts[i * 18 + 4], vc, sizeof vc);
+            std::memcpy(&gverts[i * 18 + 12], view, sizeof view);
+            std::memcpy(&gverts[i * 18 + 15], nrm, sizeof nrm);
+        }
+        renderer::set_lighting(setup);
+        ++s.gen;
+        DrawCall call{kTriangles, 3, gverts};
+        call.stride = 18;
+        call.gpu_light = true;
+        renderer::draw(call, s);
+        glReadPixels(320, 264, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, got);
+        int d = 0;
+        for (int c = 0; c < 4; ++c) d = std::max(d, std::abs(int(got[c]) - int(want[c])));
+        worst = std::max(worst, d);
+        if (d > 1) {
+            ++bad;
+            std::printf("FAIL gpu light scene %d: got %3d %3d %3d %3d, CPU %3d %3d %3d %3d\n", scene, got[0], got[1], got[2], got[3], want[0], want[1], want[2], want[3]);
+        }
+    }
+    std::printf("%s %-34s %d of %d scenes differ by more than one step (worst %d)\n", bad ? "FAIL" : "ok  ", "gpu lighting vs cpu lighting", bad, scenes, worst);
+    if (bad) ++g_failures;
+}
+
 int main() {
     if (!g_mem.init()) return 2;
     set_env("GP_COPY_FILTER", "on");  // off by default
     set_env("GP_DRAW_MERGE", "0");    // each draw is read back at once: no batching
+    set_env("GCRECOMP_GPU_LIGHT", "1");
     const std::filesystem::path shots = std::filesystem::temp_directory_path() / "gp_render_check_frames";
     std::filesystem::remove_all(shots);
     std::filesystem::create_directories(shots);
@@ -211,6 +283,8 @@ int main() {
     s.bp[0xF3] = (7 << 16) | (7 << 19);                                  // alpha test: always
     const uint32_t kUpdate = 8 | 0x10;                                   // color and alpha update
     const uint32_t kCopy = 3u << 12;
+
+    check_gpu_light();  // first: it needs the plain state set up above
 
     s.bp[0x41] = kUpdate | kCopy;
     set_color(0.2f, 0.4f, 0.6f, 1.0f);

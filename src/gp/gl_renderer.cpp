@@ -31,6 +31,7 @@
 #include "gp_decode.h"
 #include "gp_internal.h"
 #include "gp_pipeline.h"
+#include "gp_queue.h"
 #include "texture_variants.h"
 #include "input.h"
 #include "diag.h"
@@ -54,6 +55,49 @@ constexpr int kEfbHeight = 528;
 SDL_Window* g_window = nullptr;
 SDL_GLContext g_context = nullptr;
 int g_window_w = 0, g_window_h = 0;
+// GPU time of the frame's draws (GCRECOMP_BENCH): one GL_TIME_ELAPSED query from the frame's first draw to its presentation, read back a
+// few frames later so that it never waits. `gpu_ms` in the bench line; tells a GPU-bound frame from a CPU-bound one on a machine
+// where the GPU is the weak part (an integrated one).
+struct GpuTimer {
+    static constexpr int kQueries = 6;
+    GLuint q[kQueries] = {};
+    bool pending[kQueries] = {};
+    int open = -1;
+    bool inited = false;
+    void begin() {
+        if (open >= 0) return;
+        if (!inited) {
+            glGenQueries(kQueries, q);
+            inited = true;
+        }
+        for (int i = 0; i < kQueries; ++i)
+            if (!pending[i]) {
+                glBeginQuery(GL_TIME_ELAPSED, q[i]);
+                open = i;
+                return;
+            }
+    }
+    void end() {
+        if (open < 0) return;
+        glEndQuery(GL_TIME_ELAPSED);
+        pending[open] = true;
+        open = -1;
+    }
+    void poll() {
+        for (int i = 0; i < kQueries; ++i) {
+            if (!pending[i]) continue;
+            GLint ready = 0;
+            glGetQueryObjectiv(q[i], GL_QUERY_RESULT_AVAILABLE, &ready);
+            if (!ready) continue;
+            GLuint64 ns = 0;
+            glGetQueryObjectui64v(q[i], GL_QUERY_RESULT, &ns);
+            g_render_stats.gpu_ns += ns;
+            ++g_render_stats.gpu_frames;
+            pending[i] = false;
+        }
+    }
+} g_gpu_timer;
+uint64_t g_frame_gl_first_ns = 0;  // the first draw of the frame in progress (GCRECOMP_BENCH timeline)
 uint64_t g_presented = 0;  // frames presented, counted by the thread that draws (the parser's g_frames may be ahead of it)
 bool g_closed = false;
 std::mutex g_overlay_mutex;                 // the overlay (Dear ImGui) is fed events by the window thread and drawn by the render thread
@@ -98,6 +142,9 @@ int g_shot_count = 0;
 
 GLuint g_fbo = 0, g_color = 0, g_depth = 0;
 GLuint g_vao = 0, g_vbo = 0, g_program = 0;
+GLuint g_vao_layout[18] = {};  // vertex arrays by the number of texcoord sets a vertex carries (DrawCall::ntex); g_vao is the full one
+int g_layout = 8;             // the one bound: texcoord sets, plus 9 for a vertex with the view position and normal of GCRECOMP_GPU_LIGHT
+bool g_gpu_light_wanted = false;
 // The same shader with early fragment tests (GL_ARB_shader_image_load_store): the depth test AND the depth write happen before the shader, so a
 // fragment it discards has written its depth: GX's "Z compare before texturing" with an alpha test, in one pass (0: not available, the draw is
 // replayed depth-only instead, see flush_batch). g_active is the program in use.
@@ -109,6 +156,69 @@ struct PresentLocations {
 } g_present_loc;
 constexpr int kEfbUnit = 7;  // texture unit the EFB's colour texture is bound to while that pass samples it
 bool g_ring_valid = false;  // the vertex buffer holds the ring (an oversized draw replaced it)
+
+// A buffer mapped for good (GL_ARB_buffer_storage, GCRECOMP_GL_PERSISTENT=0 turns it off) that the batches' vertices and indices are
+// written into: no glBufferData / glMapBufferRange / glUnmapBuffer per batch, which on some drivers (Mesa iris) cost more than the
+// copy. The buffer is a ring in segments; a fence is put behind the draws that read a segment when the write position leaves it, and
+// the writer waits for it when it comes round to the segment again (the GPU is nearly always long done by then: a ring of 32 MB is
+// about 1.5 frames of a heavy scene).
+struct MappedRing {
+    static constexpr int kMaxSegments = 32;
+    uint8_t* ptr = nullptr;
+    size_t size = 0, seg_bytes = 0, pos = 0;
+    int nseg = 0;
+    GLsync fence[kMaxSegments] = {};
+    bool dirty[kMaxSegments] = {};
+    bool ok() const { return ptr != nullptr; }
+    // `buffer` is bound to `target`; its storage is created here (immutable) and mapped.
+    bool init(GLenum target, size_t bytes, size_t seg) {
+        glBufferStorage(target, GLsizeiptr(bytes), nullptr, GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT);
+        void* m = glMapBufferRange(target, 0, GLsizeiptr(bytes), GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT);
+        if (!m) return false;
+        ptr = static_cast<uint8_t*>(m);
+        size = bytes;
+        seg_bytes = seg;
+        nseg = int(bytes / seg);
+        pos = 0;
+        return nseg <= kMaxSegments;
+    }
+    int seg_of(size_t p) const { return int(p / seg_bytes); }
+    void put_fence(int s) {
+        if (!dirty[s] || fence[s]) return;
+        fence[s] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    }
+    // `n` bytes (a multiple of `align`, at most half the ring) the GPU is not reading: their offset.
+    size_t alloc(size_t n, size_t align) {
+        if (pos % align) pos += align - pos % align;
+        if (pos + n > size) {  // wrap: what was written before is behind draws already issued
+            for (int s = seg_of(pos ? pos - 1 : 0); s < nseg; ++s) put_fence(s);
+            pos = 0;
+        }
+        for (int s = seg_of(pos); s <= seg_of(pos + n - 1); ++s) {
+            if (fence[s]) {
+                const GLenum r = glClientWaitSync(fence[s], 0, 0);
+                if (r != GL_ALREADY_SIGNALED && r != GL_CONDITION_SATISFIED) {
+                    ++g_render_stats.ring_waits;
+                    bench::ScopedNs timer(g_render_stats.ring_wait_ns);
+                    glClientWaitSync(fence[s], GL_SYNC_FLUSH_COMMANDS_BIT, 2000000000ull);
+                }
+                glDeleteSync(fence[s]);
+                fence[s] = nullptr;
+            }
+            dirty[s] = false;
+        }
+        const size_t off = pos;
+        pos += n;
+        return off;
+    }
+    // The draws that read [from, from + n) are issued: segments the position has left get their fences.
+    void issued(size_t from, size_t n) {
+        const int last = seg_of(from + n - 1), cur = seg_of(pos < size ? pos : size - 1);
+        for (int s = seg_of(from); s <= last; ++s) dirty[s] = true;
+        for (int s = seg_of(from); s < cur && s <= last; ++s) put_fence(s);
+    }
+};
+MappedRing g_vring, g_iring;
 bool g_efb_bound = false;  // GL_FRAMEBUFFER is the EFB framebuffer (draw() binds it lazily; EFB copies unbind it)
 uint64_t g_indirect_draws = 0;
 // How often the game used the features that are only visible on screen, reported at shutdown.
@@ -135,6 +245,101 @@ void main() {
     gl_Position = a_pos;
     v_c0 = a_c0;
     v_c1 = a_c1;
+    v_uv[0] = a_uv0; v_uv[1] = a_uv1; v_uv[2] = a_uv2; v_uv[3] = a_uv3;
+    v_uv[4] = a_uv4; v_uv[5] = a_uv5; v_uv[6] = a_uv6; v_uv[7] = a_uv7;
+}
+)";
+
+// GCRECOMP_GPU_LIGHT: the vertex shader lights the vertex (the XF color/alpha channels), from the uniforms pack_lighting() makes, with
+// the arithmetic of light_vertex() in the same order (lighting.cpp). The vertex carries the vertex colours as they were decoded, the
+// view-space position and normal.
+const char* kVertexShaderLit = R"(#version 330 core
+layout(location = 0) in vec4 a_pos;
+layout(location = 1) in vec4 a_c0;
+layout(location = 2) in vec4 a_c1;
+layout(location = 3) in vec3 a_uv0;
+layout(location = 4) in vec3 a_uv1;
+layout(location = 5) in vec3 a_uv2;
+layout(location = 6) in vec3 a_uv3;
+layout(location = 7) in vec3 a_uv4;
+layout(location = 8) in vec3 a_uv5;
+layout(location = 9) in vec3 a_uv6;
+layout(location = 10) in vec3 a_uv7;
+layout(location = 11) in vec3 a_view;
+layout(location = 12) in vec3 a_nrm;
+uniform int u_gpu_light;
+uniform int u_nfactors;
+uniform vec4 u_fa[128];
+uniform vec4 u_lcolor[8];
+uniform ivec4 u_cmeta[4];
+uniform vec4 u_cmat[4];
+uniform vec4 u_camb[4];
+uniform ivec4 u_clf[32];
+out vec4 v_c0;
+out vec4 v_c1;
+out vec3 v_uv[8];
+float g_factor[32];
+float dot3(vec3 a, vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+float clamp01(float v) { return min(max(v, 0.0), 1.0); }
+float light_factor(int f, vec3 pos, vec3 nrm) {
+    vec4 A = u_fa[4 * f], K = u_fa[4 * f + 1];
+    vec3 fpos = u_fa[4 * f + 2].xyz, fdir = u_fa[4 * f + 3].xyz;
+    int attn_fn = int(A.w), diffuse = int(K.w);
+    vec3 tl = fpos - pos;
+    float dist2 = tl.x * tl.x + tl.y * tl.y + tl.z * tl.z;
+    float dist = sqrt(dist2);
+    if (dist > 0.0) { tl.x /= dist; tl.y /= dist; tl.z /= dist; }
+    float attn = 1.0;
+    if (attn_fn == 1) {
+        float n_l = dot3(tl, nrm);
+        float x = n_l >= 0.0 ? max(0.0, dot3(fdir, nrm)) : 0.0;
+        float num = A.x + A.y * x + A.z * x * x;
+        float den = K.x + K.y * x + K.z * x * x;
+        attn = den != 0.0 ? num / den : 0.0;
+    } else if (attn_fn == 3) {
+        float cos_angle = max(0.0, dot3(tl, fdir));
+        float cos_att = A.x + A.y * cos_angle + A.z * cos_angle * cos_angle;
+        float dist_att = K.x + K.y * dist + K.z * dist2;
+        attn = dist_att != 0.0 ? max(0.0, cos_att) / dist_att : 0.0;
+    } else if (dist == 0.0) {
+        tl = nrm;
+    }
+    if (diffuse == 0) return attn;
+    float ndl = dot3(tl, nrm);
+    return attn * (diffuse == 2 ? max(0.0, ndl) : ndl);
+}
+vec4 lit_channel(int ch, vec4 vc) {
+    vec4 result = vec4(0.0);
+    for (int part = 0; part < 2; ++part) {
+        int comp = ch * 2 + part;
+        ivec4 m = u_cmeta[comp];
+        for (int j = 0; j < m.w; ++j) {
+            int k = m.z + j;
+            float mat = (m.x & 2) != 0 ? vc[k] : u_cmat[comp][k];
+            float value = mat;
+            if ((m.x & 1) != 0) {
+                float sum = (m.x & 4) != 0 ? vc[k] : u_camb[comp][k];
+                for (int n = 0; n < m.y; ++n) {
+                    ivec4 lf = u_clf[comp * 8 + n];
+                    sum += u_lcolor[lf.x][k] * g_factor[lf.y];
+                }
+                value = clamp01(mat * clamp01(sum));
+            }
+            result[k] = value;
+        }
+    }
+    return result;
+}
+void main() {
+    gl_Position = a_pos;
+    if (u_gpu_light != 0) {
+        for (int f = 0; f < u_nfactors; ++f) g_factor[f] = light_factor(f, a_view, a_nrm);
+        v_c0 = lit_channel(0, a_c0);
+        v_c1 = lit_channel(1, a_c1);
+    } else {
+        v_c0 = a_c0;
+        v_c1 = a_c1;
+    }
     v_uv[0] = a_uv0; v_uv[1] = a_uv1; v_uv[2] = a_uv2; v_uv[3] = a_uv3;
     v_uv[4] = a_uv4; v_uv[5] = a_uv5; v_uv[6] = a_uv6; v_uv[7] = a_uv7;
 }
@@ -876,7 +1081,7 @@ GLenum compare_func(uint32_t f) {
 // Uniform locations, looked up once after the link (glGetUniformLocation by name per draw was a large share of a frame).
 struct UniformLocations {
     GLint nstages = -1, stage = -1, ind_stage = -1, ind_mtx = -1, swap = -1, reg = -1, konst = -1, alpha_cmp = -1, fog_f = -1, fog_i = -1, fog_color = -1,
-          const_alpha = -1;
+          const_alpha = -1, gpu = -1, nfactors = -1, fa = -1, lcolor = -1, cmeta = -1, cmat = -1, camb = -1, clf = -1;
 } g_loc;  // the locations in the program in use (g_active)
 UniformLocations g_locs[2];  // [0] g_program, [1] g_program_early
 
@@ -888,6 +1093,7 @@ struct UniformShadow {
     // Records `p` (N words); true when it differs from what the GL program holds.
     bool changed(const void* p) {
         if (valid && std::memcmp(w, p, N * sizeof(uint32_t)) == 0) return false;
+        flush_batch(kWhyState);  // the queued draws were made with the value the program holds
         std::memcpy(w, p, N * sizeof(uint32_t));
         valid = true;
         return true;
@@ -974,6 +1180,7 @@ void apply_register_state(const State& s) {
     if (vw > 0 && vh > 0) {
         const GLint vp[4] = {int(vx), int(kEfbHeight - (vy + vh)), int(vw), int(vh)};
         if (!g_sh.viewport_valid || !same(g_sh.viewport, vp)) {
+            flush_batch(kWhyState);
             glViewport(vp[0], vp[1], vp[2], vp[3]);
             std::memcpy(g_sh.viewport, vp, sizeof vp);
             g_sh.viewport_valid = true;
@@ -985,12 +1192,14 @@ void apply_register_state(const State& s) {
     const int sx2 = int((br >> 12) & 0x7FF) - 342, sy2 = int(br & 0x7FF) - 342;
     const int sw = sx2 - sx + 1, sh = sy2 - sy + 1;
     if (g_sh.scissor_on != 1) {
+        flush_batch(kWhyState);
         glEnable(GL_SCISSOR_TEST);
         g_sh.scissor_on = 1;
     }
     if (sw > 0 && sh > 0) {
         const GLint sc[4] = {sx, kEfbHeight - (sy + sh), sw, sh};
         if (!g_sh.scissor_valid || !same(g_sh.scissor, sc)) {
+            flush_batch(kWhyState);
             glScissor(sc[0], sc[1], sc[2], sc[3]);
             std::memcpy(g_sh.scissor, sc, sizeof sc);
             g_sh.scissor_valid = true;
@@ -1004,6 +1213,7 @@ void apply_register_state(const State& s) {
     // clip space y up, so a triangle GX sees counter-clockwise is clockwise here: the faces swap.
     const int cull_mode = cull == 0 ? 0 : int(cull == 1 ? GL_FRONT : cull == 2 ? GL_BACK : GL_FRONT_AND_BACK);
     if (g_sh.cull != cull_mode) {
+        flush_batch(kWhyState);
         if (cull_mode == 0) {
             glDisable(GL_CULL_FACE);
         } else {
@@ -1016,6 +1226,7 @@ void apply_register_state(const State& s) {
     const uint32_t zmode = s.bp[0x40];
     const int depth_test = zmode & 1;
     if (g_sh.depth_test != depth_test) {
+        flush_batch(kWhyState);
         if (depth_test) glEnable(GL_DEPTH_TEST);
         else glDisable(GL_DEPTH_TEST);
         g_sh.depth_test = depth_test;
@@ -1023,12 +1234,14 @@ void apply_register_state(const State& s) {
     if (depth_test) {
         const GLenum func = compare_func((zmode >> 1) & 7);
         if (g_sh.depth_func != func) {
+            flush_batch(kWhyState);
             glDepthFunc(func);
             g_sh.depth_func = func;
         }
     }
     const int depth_mask = (zmode & 0x10) ? 1 : 0;
     if (g_sh.depth_mask != depth_mask) {
+        flush_batch(kWhyState);
         glDepthMask(depth_mask ? GL_TRUE : GL_FALSE);
         g_sh.depth_mask = depth_mask;
     }
@@ -1044,12 +1257,14 @@ void apply_register_state(const State& s) {
     };
     if (blend.blend) {
         if (g_sh.blend_on != 1) {
+            flush_batch(kWhyState);
             glEnable(GL_BLEND);
             g_sh.blend_on = 1;
         }
         const GLenum src = factor(blend.src_factor, true), dst = factor(blend.dst_factor, false);
         const GLenum func[4] = {src, dst, const_alpha ? GLenum(GL_ONE) : src, const_alpha ? GLenum(GL_ZERO) : dst};
         if (!g_sh.blend_func_valid || std::memcmp(g_sh.blend_func, func, sizeof func) != 0) {
+            flush_batch(kWhyState);
             glBlendFuncSeparate(func[0], func[1], func[2], func[3]);
             std::memcpy(g_sh.blend_func, func, sizeof func);
             g_sh.blend_func_valid = true;
@@ -1057,11 +1272,13 @@ void apply_register_state(const State& s) {
         const GLenum rgb_eq = blend.subtract ? GL_FUNC_REVERSE_SUBTRACT : GL_FUNC_ADD;
         const GLenum eq[2] = {rgb_eq, const_alpha ? GLenum(GL_FUNC_ADD) : rgb_eq};
         if (!g_sh.blend_eq_valid || std::memcmp(g_sh.blend_eq, eq, sizeof eq) != 0) {
+            flush_batch(kWhyState);
             glBlendEquationSeparate(eq[0], eq[1]);
             std::memcpy(g_sh.blend_eq, eq, sizeof eq);
             g_sh.blend_eq_valid = true;
         }
     } else if (g_sh.blend_on != 0) {
+        flush_batch(kWhyState);
         glDisable(GL_BLEND);
         g_sh.blend_on = 0;
     }
@@ -1069,16 +1286,19 @@ void apply_register_state(const State& s) {
     if (blend.logic_op) {
         ++g_use.logic_op_draws;
         if (g_sh.logic_on != 1) {
+            flush_batch(kWhyState);
             glEnable(GL_COLOR_LOGIC_OP);
             g_sh.logic_on = 1;
         }
         const GLenum op = GL_CLEAR + blend.logic_mode;  // GX_LO_* follows the GL enum order
         if (!g_sh.logic_valid || g_sh.logic_op != op) {
+            flush_batch(kWhyState);
             glLogicOp(op);
             g_sh.logic_op = op;
             g_sh.logic_valid = true;
         }
     } else if (g_sh.logic_on != 0) {
+        flush_batch(kWhyState);
         glDisable(GL_COLOR_LOGIC_OP);
         g_sh.logic_on = 0;
     }
@@ -1086,6 +1306,7 @@ void apply_register_state(const State& s) {
     if (g_sh.const_alpha.changed(&const_alpha_value)) glUniform1f(g_loc.const_alpha, const_alpha_value);
     const int color_mask = (blend.color_update ? 7 : 0) | (blend.alpha_update ? 8 : 0);
     if (g_sh.color_mask != color_mask) {
+        flush_batch(kWhyState);
         glColorMask(blend.color_update, blend.color_update, blend.color_update, blend.alpha_update);
         g_sh.color_mask = color_mask;
     }
@@ -1344,7 +1565,14 @@ bool init(int window_w, int window_h, const char* screenshot_dir, int max_screen
     glClearDepth(1.0);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
-    const GLuint vs = compile(GL_VERTEX_SHADER, kVertexShader);
+    const char* gpu_env = std::getenv("GCRECOMP_GPU_LIGHT");
+    g_gpu_light_wanted = gpu_env && std::atoi(gpu_env) != 0;
+    GLuint vs = compile(GL_VERTEX_SHADER, g_gpu_light_wanted ? kVertexShaderLit : kVertexShader);
+    if (!vs && g_gpu_light_wanted) {
+        std::fprintf(stderr, "[GL] the lighting vertex shader did not build: GCRECOMP_GPU_LIGHT off\n");
+        g_gpu_light_wanted = false;
+        vs = compile(GL_VERTEX_SHADER, kVertexShader);
+    }
     const GLuint fs = compile(GL_FRAGMENT_SHADER, kFragmentShader);
     if (!vs || !fs) return false;
     g_program = glCreateProgram();
@@ -1373,6 +1601,16 @@ bool init(int window_w, int window_h, const char* screenshot_dir, int max_screen
         l.fog_i = glGetUniformLocation(prog, "u_fog_i");
         l.fog_color = glGetUniformLocation(prog, "u_fog_color");
         l.const_alpha = glGetUniformLocation(prog, "u_const_alpha");
+        if (g_gpu_light_wanted) {
+            l.gpu = glGetUniformLocation(prog, "u_gpu_light");
+            l.nfactors = glGetUniformLocation(prog, "u_nfactors");
+            l.fa = glGetUniformLocation(prog, "u_fa");
+            l.lcolor = glGetUniformLocation(prog, "u_lcolor");
+            l.cmeta = glGetUniformLocation(prog, "u_cmeta");
+            l.cmat = glGetUniformLocation(prog, "u_cmat");
+            l.camb = glGetUniformLocation(prog, "u_camb");
+            l.clf = glGetUniformLocation(prog, "u_clf");
+        }
         for (int m = 0; m < 8; ++m) {
             char name[16];
             std::snprintf(name, sizeof(name), "u_tex%d", m);
@@ -1482,12 +1720,78 @@ bool init(int window_w, int window_h, const char* screenshot_dir, int max_screen
     GLuint ibo = 0;
     glGenBuffers(1, &ibo);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);  // part of the VAO: the index list of a batch
-    const GLsizei stride = kVertexFloats * sizeof(float);
-    glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, stride, (void*)0);
-    glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, stride, (void*)(4 * sizeof(float)));
-    glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, stride, (void*)(8 * sizeof(float)));
-    for (int i = 0; i < 8; ++i) glVertexAttribPointer(3 + i, 3, GL_FLOAT, GL_FALSE, stride, (void*)((12 + 3 * i) * sizeof(float)));
-    for (int i = 0; i < 11; ++i) glEnableVertexAttribArray(i);
+    {
+        // Persistent mapped vertex and index rings (MappedRing) when the driver has GL_ARB_buffer_storage.
+        const char* env = std::getenv("GCRECOMP_GL_PERSISTENT");
+        bool want = (!env || std::atoi(env) != 0) && glBufferStorage != nullptr;
+        if (want) {
+            bool listed = false;
+            GLint n = 0;
+            glGetIntegerv(GL_NUM_EXTENSIONS, &n);
+            for (GLint i = 0; i < n && !listed; ++i) {
+                const char* e = reinterpret_cast<const char*>(glGetStringi(GL_EXTENSIONS, GLuint(i)));
+                listed = e && !std::strcmp(e, "GL_ARB_buffer_storage");
+            }
+            want = listed;
+        }
+        if (want) {
+            constexpr size_t kVertexBytes = kVertexFloats * sizeof(float);
+            const bool ok = g_vring.init(GL_ARRAY_BUFFER, kVertexBytes * 29127 * 8, kVertexBytes * 29127) &&
+                            g_iring.init(GL_ELEMENT_ARRAY_BUFFER, size_t(8) << 20, size_t(1) << 20);
+            if (!ok) {
+                // A buffer whose storage was fixed cannot be used the old way: new ones.
+                g_vring = MappedRing();
+                g_iring = MappedRing();
+                glBindVertexArray(g_vao);
+                glDeleteBuffers(1, &g_vbo);
+                glGenBuffers(1, &g_vbo);
+                glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
+                glDeleteBuffers(1, &ibo);
+                glGenBuffers(1, &ibo);
+                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+            }
+        }
+        std::fprintf(stderr, "[GL] vertex and index upload: %s\n", g_vring.ok() ? "persistent mapped rings (GL_ARB_buffer_storage)" : "glMapBufferRange per batch");
+    }
+    // One vertex array per number of texcoord sets in a vertex: the vertex is the clip position, two colours and that many sets
+    // (DrawCall::stride); the attributes of the sets that are not there stay disabled, and GL gives them the constant (0, 0, 1) the full
+    // vertex held. g_vao_layout[8] is the full vertex (and g_vao).
+    g_vao_layout[8] = g_vao;
+    for (int idx = 0; idx < (g_gpu_light_wanted ? 18 : 9); ++idx) {
+        const int nt = idx % 9;
+        const bool gpu = idx >= 9;  // with the view position and the normal after the colours (GCRECOMP_GPU_LIGHT)
+        if (idx != 8) {
+            glGenVertexArrays(1, &g_vao_layout[idx]);
+            glBindVertexArray(g_vao_layout[idx]);
+            glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+        } else {
+            glBindVertexArray(g_vao_layout[idx]);
+        }
+        const int head = kVertexHeadFloats + (gpu ? 6 : 0);
+        const GLsizei stride = GLsizei((head + 3 * nt) * sizeof(float));
+        glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, stride, (void*)0);
+        glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, stride, (void*)(4 * sizeof(float)));
+        glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, stride, (void*)(8 * sizeof(float)));
+        for (int i = 0; i < nt; ++i) glVertexAttribPointer(3 + i, 3, GL_FLOAT, GL_FALSE, stride, (void*)((head + 3 * i) * sizeof(float)));
+        for (int i = 0; i < 3 + nt; ++i) glEnableVertexAttribArray(i);
+        if (gpu) {
+            glVertexAttribPointer(11, 3, GL_FLOAT, GL_FALSE, stride, (void*)(12 * sizeof(float)));
+            glVertexAttribPointer(12, 3, GL_FLOAT, GL_FALSE, stride, (void*)(15 * sizeof(float)));
+            glEnableVertexAttribArray(11);
+            glEnableVertexAttribArray(12);
+        }
+    }
+    for (int i = 0; i < 8; ++i) glVertexAttrib3f(3 + i, 0.0f, 0.0f, 1.0f);  // what a disabled texcoord attribute reads
+    glBindVertexArray(g_vao_layout[8]);
+    g_layout = 8;
+    {
+        const char* env = std::getenv("GCRECOMP_GP_COMPACT");
+        gcrecomp::gp::g_compact_vertices = !env || std::atoi(env) != 0;
+        gcrecomp::gp::g_gpu_light = g_gpu_light_wanted;
+        if (g_gpu_light_wanted) std::fprintf(stderr, "[GL] lit vertices: lit by the vertex shader (GCRECOMP_GPU_LIGHT=1, experimental)\n");
+        std::fprintf(stderr, "[GL] vertices: %s\n", gcrecomp::gp::g_compact_vertices ? "compact (the texcoord sets the draw uses)" : "full (8 texcoord sets, GCRECOMP_GP_COMPACT=0)");
+    }
 
     const uint8_t white[4] = {255, 255, 255, 255};
     glGenTextures(1, &g_white);
@@ -1552,19 +1856,83 @@ struct Batch {
     bool open = false;
     uint32_t ndraws = 0;   // draws collected
     bool early_z = false;  // each draw needs the depth replay (below): the group must be pixel-disjoint
-    uint32_t gen = 0;
     std::vector<std::array<float, 4>> boxes;  // clip-space boxes of the draws of an early-Z group
     VertexBuffer verts;
     std::vector<uint32_t> idx;
+    // With a GL thread behind the parser's queue the draws' vertices are drawn from the queue's records (DrawCall::retain): the
+    // batch lists them and the queue is told to keep them until the batch is drawn; `verts` is then only a gathering area.
+    std::vector<std::pair<const float*, uint32_t>> segs;  // vertices, count
+    bool retained = false;
+    size_t floats = 0;  // floats of all the draws collected
+    uint32_t stride = kVertexFloats;  // floats a vertex of the batch has (all draws of a batch have the same layout)
+    bool gpu = false;                 // ... and the same lighting: lit by the shader (DrawCall::gpu_light) or not
 } g_batch;
 size_t g_ring_used = 0;
 bool g_in_draw = false;
+bool g_draw_sampled = false;  // this draw is one of those the per-draw timers measure
+
+void bind_layout(int layout) {
+    if (g_layout == layout) return;
+    glBindVertexArray(g_vao_layout[layout]);
+    g_layout = layout;
+}
+
+// ---- Lighting on the GPU (GCRECOMP_GPU_LIGHT) -------------------------------------------------------------------------------------
+LightingUniforms g_lighting;     // the lighting state of the draws that follow (set_lighting)
+bool g_light_uploaded[2] = {};   // per program (g_program, g_program_early): g_lighting is in its uniforms
+int g_gpu_uniform[2] = {-1, -1}; // u_gpu_light as last set, per program
+int active_program_index() { return g_active == g_program ? 0 : 1; }
+
+// Before a draw call whose vertices are lit by the shader (or are not): the program's uniforms say so and hold the lighting state.
+void prepare_gpu_light(bool gpu) {
+    if (!g_gpu_light_wanted) return;
+    const int pi = active_program_index();
+    if (g_gpu_uniform[pi] != int(gpu)) {
+        glUniform1i(g_loc.gpu, gpu ? 1 : 0);
+        g_gpu_uniform[pi] = gpu ? 1 : 0;
+    }
+    if (gpu && !g_light_uploaded[pi]) {
+        const LightingUniforms& u = g_lighting;
+        glUniform1i(g_loc.nfactors, u.nfactors);
+        if (u.nfactors > 0) glUniform4fv(g_loc.fa, u.nfactors * 4, &u.fa[0][0]);
+        glUniform4fv(g_loc.lcolor, 8, &u.lcolor[0][0]);
+        glUniform4iv(g_loc.cmeta, 4, &u.cmeta[0][0]);
+        glUniform4fv(g_loc.cmat, 4, &u.cmat[0][0]);
+        glUniform4fv(g_loc.camb, 4, &u.camb[0][0]);
+        glUniform4iv(g_loc.clf, 32, &u.clf[0][0]);
+        g_light_uploaded[pi] = true;
+    }
+}
+inline int layout_of(uint32_t stride, bool gpu) { return int((stride - kVertexHeadFloats - (gpu ? 6u : 0u)) / 3) + (gpu ? 9 : 0); }
+
+// What a batch drew is done with: forget its vertices, and let the queue have the records back.
+static void batch_forget() {
+    g_batch.verts.clear();
+    g_batch.segs.clear();
+    g_batch.floats = 0;
+    if (g_batch.retained) {
+        g_batch.retained = false;
+        gcrecomp::gp::queue::release();
+    }
+}
+
+// The vertices of the batch in one block (a retained batch gathers them).
+static const float* batch_contiguous() {
+    if (!g_batch.retained) return g_batch.verts.data();
+    g_batch.verts.clear();
+    g_batch.verts.reserve_more(g_batch.floats);
+    for (const auto& seg : g_batch.segs) {
+        std::memcpy(g_batch.verts.tail(), seg.first, size_t(seg.second) * g_batch.stride * sizeof(float));
+        g_batch.verts.used += size_t(seg.second) * g_batch.stride;
+    }
+    return g_batch.verts.data();
+}
 
 void flush_batch(int why) {
     if (!g_batch.open) return;
     g_batch.open = false;
     if (g_batch.idx.empty()) {
-        g_batch.verts.clear();
+        batch_forget();
         g_batch.ndraws = 0;
         return;
     }
@@ -1573,14 +1941,34 @@ void flush_batch(int why) {
     ++g_render_stats.flush_why[why];
     static uint64_t nested_ns = 0;  // renderer::draw's own timer already counts a flush it makes
     bench::ScopedNs timer(g_in_draw ? nested_ns : g_render_stats.draw_ns);
-    constexpr size_t kVertexBytes = kVertexFloats * sizeof(float);
-    constexpr size_t kRingBytes = (16u << 20) / kVertexBytes * kVertexBytes;
-    const size_t bytes = g_batch.verts.size() * sizeof(float);
+    const size_t kVertexBytes = size_t(g_batch.stride) * sizeof(float);
+    const size_t kRingBytes = (16u << 20) / kVertexBytes * kVertexBytes;
+    const size_t bytes = g_batch.floats * sizeof(float);
+    bind_layout(layout_of(g_batch.stride, g_batch.gpu));
+    prepare_gpu_light(g_batch.gpu);
     GLint first = 0;
-    if (bytes > kRingBytes) {
-        glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(bytes), g_batch.verts.data(), GL_STREAM_DRAW);
+    size_t vring_off = 0, iring_off = 0;
+    const size_t idx_bytes = g_batch.idx.size() * sizeof(uint32_t);
+    if (g_vring.ok()) {
+        vring_off = g_vring.alloc(bytes, kVertexBytes);
+        if (g_batch.retained) {
+            uint8_t* out = g_vring.ptr + vring_off;
+            for (const auto& seg : g_batch.segs) {  // the queue's vertices go to the GL buffer: the one copy
+                const size_t n = size_t(seg.second) * g_batch.stride * sizeof(float);
+                std::memcpy(out, seg.first, n);
+                out += n;
+            }
+        } else {
+            std::memcpy(g_vring.ptr + vring_off, g_batch.verts.data(), bytes);
+        }
+        first = GLint(vring_off / kVertexBytes);
+        iring_off = g_iring.alloc(idx_bytes, sizeof(uint32_t));
+        std::memcpy(g_iring.ptr + iring_off, g_batch.idx.data(), idx_bytes);
+    } else if (bytes > kRingBytes) {
+        glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(bytes), batch_contiguous(), GL_STREAM_DRAW);
         g_ring_valid = false;
     } else {
+        if (g_ring_used % kVertexBytes) g_ring_used += kVertexBytes - g_ring_used % kVertexBytes;  // a whole number of this layout's vertices in
         if (!g_ring_valid || g_ring_used + bytes > kRingBytes) {
             glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(kRingBytes), nullptr, GL_STREAM_DRAW);
             g_ring_valid = true;
@@ -1589,17 +1977,26 @@ void flush_batch(int why) {
         // Unsynchronized: the range written is never one a queued draw still reads (the ring only moves forward).
         void* dst = glMapBufferRange(GL_ARRAY_BUFFER, GLsizeiptr(g_ring_used), GLsizeiptr(bytes),
                                      GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
-        if (dst) {
+        if (dst && g_batch.retained) {
+            uint8_t* out = static_cast<uint8_t*>(dst);
+            for (const auto& seg : g_batch.segs) {  // the queue's vertices go to the GL buffer: the one copy
+                const size_t n = size_t(seg.second) * g_batch.stride * sizeof(float);
+                std::memcpy(out, seg.first, n);
+                out += n;
+            }
+            glUnmapBuffer(GL_ARRAY_BUFFER);
+        } else if (dst) {
             std::memcpy(dst, g_batch.verts.data(), bytes);
             glUnmapBuffer(GL_ARRAY_BUFFER);
         } else {
-            glBufferSubData(GL_ARRAY_BUFFER, GLsizeiptr(g_ring_used), GLsizeiptr(bytes), g_batch.verts.data());
+            glBufferSubData(GL_ARRAY_BUFFER, GLsizeiptr(g_ring_used), GLsizeiptr(bytes), batch_contiguous());
         }
         first = GLint(g_ring_used / kVertexBytes);
         g_ring_used += bytes;
     }
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(g_batch.idx.size() * sizeof(uint32_t)), g_batch.idx.data(), GL_STREAM_DRAW);
-    glDrawElementsBaseVertex(GL_TRIANGLES, GLsizei(g_batch.idx.size()), GL_UNSIGNED_INT, nullptr, first);
+    if (!g_vring.ok()) glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(idx_bytes), g_batch.idx.data(), GL_STREAM_DRAW);
+    const void* const index_at = reinterpret_cast<const void*>(iring_off);  // a byte offset into the element buffer
+    glDrawElementsBaseVertex(GL_TRIANGLES, GLsizei(g_batch.idx.size()), GL_UNSIGNED_INT, index_at, first);
     ++g_render_stats.gl_draws;
     if (g_batch.early_z) {
         // Z compare before texturing: pixels the alpha test rejected still update depth. Replay the group without colour and
@@ -1612,30 +2009,42 @@ void flush_batch(int why) {
         const uint32_t cmp0 = g_sh.alpha_cmp.w[0], cmp1 = g_sh.alpha_cmp.w[1];
         glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
         glUniform2ui(g_loc.alpha_cmp, 7u | (7u << 3), 0u);
-        glDrawElementsBaseVertex(GL_TRIANGLES, GLsizei(g_batch.idx.size()), GL_UNSIGNED_INT, nullptr, first);
+        glDrawElementsBaseVertex(GL_TRIANGLES, GLsizei(g_batch.idx.size()), GL_UNSIGNED_INT, index_at, first);
         if (mask >= 0) glColorMask((mask & 7) != 0, (mask & 7) != 0, (mask & 7) != 0, (mask & 8) != 0);
         else g_applied_gen = ~0u;
         glUniform2ui(g_loc.alpha_cmp, cmp0, cmp1);
         if (!g_sh.alpha_cmp.valid) g_applied_gen = ~0u;
     }
-    g_batch.verts.clear();
+    if (g_vring.ok()) {
+        g_vring.issued(vring_off, bytes);
+        g_iring.issued(iring_off, idx_bytes);
+    }
+    batch_forget();
     g_batch.idx.clear();
     g_batch.boxes.clear();
     g_batch.ndraws = 0;
 }
 
 void batch_add(const DrawCall& call, const State& s) {
-    bench::ScopedNs add_timer(g_render_stats.add_ns);
+    bench::ScopedNs add_timer(g_render_stats.add_ns, g_draw_sampled);
     ++g_render_stats.draws_batched;
     VertexBuffer& verts = g_batch.verts;
     std::vector<uint32_t>& idx = g_batch.idx;
-    if (g_batch.open && (verts.size() * sizeof(float) > (8u << 20) || (g_batch.early_z && g_batch.boxes.size() >= 64))) flush_batch(kWhySize);
+    if (g_batch.open && g_batch.floats && (g_batch.stride != call.stride || g_batch.gpu != call.gpu_light)) flush_batch(kWhySize);  // another vertex layout
+    if (!g_batch.floats) {
+        g_batch.stride = call.stride;
+        g_batch.gpu = call.gpu_light;
+    }
+    if (g_batch.open && (g_batch.floats * sizeof(float) > (8u << 20) || (g_batch.early_z && g_batch.boxes.size() >= 64) ||
+                         (g_batch.floats && g_batch.retained != call.retain)))
+        flush_batch(kWhySize);
     const bool early_z = needs_replay(s);
+    if (g_batch.open && g_batch.ndraws && g_batch.early_z != early_z) flush_batch(kWhyState);  // the replay is of the whole batch
     if (early_z) {
         // The box of the draw in clip space (a vertex at or behind the eye plane: the whole screen), a little widened.
         float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
         for (uint32_t v = 0; v < call.vertex_count; ++v) {
-            const float* f = call.vertices + size_t(v) * kVertexFloats;
+            const float* f = call.vertices + size_t(v) * call.stride;
             if (!(f[3] > 0.0f)) {
                 x0 = y0 = -1e30f;
                 x1 = y1 = 1e30f;
@@ -1653,30 +2062,36 @@ void batch_add(const DrawCall& call, const State& s) {
                 }
         if (!g_batch.open) {
             g_batch.open = true;
-            g_batch.gen = s.gen;
         }
         g_batch.boxes.push_back({x0, y0, x1, y1});
     }
     if (!g_batch.open) {
         g_batch.open = true;
-        g_batch.gen = s.gen;
     }
     g_batch.early_z = early_z;
     ++g_batch.ndraws;
-    const uint32_t base = uint32_t(verts.size() / kVertexFloats), n = call.vertex_count;
+    const uint32_t base = uint32_t(g_batch.floats / g_batch.stride), n = call.vertex_count;
     {
-        // The parser decoded the vertices into the tail of the batch (vertex_storage()). Where the tail is now is another place
-        // when the batch was drawn since (a state change, an overlap): move them down to where the batch starts again.
-        const size_t floats = size_t(n) * kVertexFloats;
-        if (call.vertices != verts.tail()) {
-            if (verts.holds(call.vertices)) {
-                std::memmove(verts.tail(), call.vertices, floats * sizeof(float));  // room was made for it by vertex_storage()
-            } else {
-                verts.reserve_more(floats);
-                std::memcpy(verts.tail(), call.vertices, floats * sizeof(float));
+        const size_t floats = size_t(n) * call.stride;
+        if (call.retain) {
+            // The vertices stay in the queue's record until the batch is drawn.
+            gcrecomp::gp::queue::retain_current();
+            g_batch.retained = true;
+            g_batch.segs.emplace_back(call.vertices, n);
+        } else {
+            // The parser decoded the vertices into the tail of the batch (vertex_storage()). Where the tail is now is another place
+            // when the batch was drawn since (a state change, an overlap): move them down to where the batch starts again.
+            if (call.vertices != verts.tail()) {
+                if (verts.holds(call.vertices)) {
+                    std::memmove(verts.tail(), call.vertices, floats * sizeof(float));  // room was made for it by vertex_storage()
+                } else {
+                    verts.reserve_more(floats);
+                    std::memcpy(verts.tail(), call.vertices, floats * sizeof(float));
+                }
             }
+            verts.used += floats;
         }
-        verts.used += floats;
+        g_batch.floats += floats;
     }
     switch (call.primitive) {
         case kTriangles:
@@ -1732,8 +2147,10 @@ static void draw_direct(const DrawCall& call, const State& s) {
     if (count == 0) return;
     // Vertices go to the next free part of one big buffer (glBufferData per draw allocated a new buffer each time);
     // when it is full the buffer is orphaned and filling starts over.
-    constexpr size_t kVertexBytes = kVertexFloats * sizeof(float);
-    constexpr size_t kRingBytes = (16u << 20) / kVertexBytes * kVertexBytes;  // a whole number of vertices
+    const size_t kVertexBytes = size_t(call.stride) * sizeof(float);
+    const size_t kRingBytes = (16u << 20) / kVertexBytes * kVertexBytes;  // a whole number of vertices
+    bind_layout(layout_of(call.stride, call.gpu_light));
+    prepare_gpu_light(call.gpu_light);
     size_t& ring_used = g_ring_used;
     static std::vector<uint8_t> oversized;  // only for a draw larger than the ring
     const size_t bytes = size_t(count) * kVertexBytes;
@@ -1746,17 +2163,23 @@ static void draw_direct(const DrawCall& call, const State& s) {
         static const int order[6] = {0, 1, 2, 0, 2, 3};
         for (uint32_t q = 0; q + 3 < call.vertex_count; q += 4)
             for (int k : order) {
-                std::memcpy(dst, data + size_t(q + k) * kVertexFloats, kVertexBytes);
+                std::memcpy(dst, data + size_t(q + k) * call.stride, kVertexBytes);
                 dst += kVertexBytes;
             }
     };
     GLint first = 0;
-    if (bytes > kRingBytes) {
+    size_t vring_off = 0;
+    if (g_vring.ok()) {
+        vring_off = g_vring.alloc(bytes, kVertexBytes);
+        fill(g_vring.ptr + vring_off);
+        first = GLint(vring_off / kVertexBytes);
+    } else if (bytes > kRingBytes) {
         oversized.resize(bytes);
         fill(oversized.data());
         glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(bytes), oversized.data(), GL_STREAM_DRAW);
         g_ring_valid = false;
     } else {
+        if (ring_used % kVertexBytes) ring_used += kVertexBytes - ring_used % kVertexBytes;
         if (!g_ring_valid || ring_used + bytes > kRingBytes) {
             glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(kRingBytes), nullptr, GL_STREAM_DRAW);
             g_ring_valid = true;
@@ -1781,8 +2204,8 @@ static void draw_direct(const DrawCall& call, const State& s) {
         static float minx = 1e9f, maxx = -1e9f, miny = 1e9f, maxy = -1e9f;
         static int frame_draws = 0;
         for (uint32_t v = 0; v < call.vertex_count; ++v) {
-            const float w = data[size_t(v) * kVertexFloats + 3];
-            const float cx = data[size_t(v) * kVertexFloats] / w, cy = data[size_t(v) * kVertexFloats + 1] / w;
+            const float w = data[size_t(v) * call.stride + 3];
+            const float cx = data[size_t(v) * call.stride] / w, cy = data[size_t(v) * call.stride + 1] / w;
             minx = std::min(minx, cx); maxx = std::max(maxx, cx); miny = std::min(miny, cy); maxy = std::max(maxy, cy);
         }
         ++frame_draws;
@@ -1810,16 +2233,32 @@ static void draw_direct(const DrawCall& call, const State& s) {
         glUniform2ui(g_loc.alpha_cmp, cmp0, cmp1);
         if (!g_sh.alpha_cmp.valid) g_applied_gen = ~0u;
     }
+    if (g_vring.ok()) g_vring.issued(vring_off, bytes);
 }
 
-float* vertex_storage(Primitive primitive, uint32_t count) {
+void set_lighting(const LightingSetup& setup) {
+    if (!g_gpu_light_wanted) return;
+    static LightingUniforms next;
+    pack_lighting(setup, next);
+    // The same lighting again (the parser sends it when the registers were written, which often repeats the values): nothing to do. Only
+    // the part pack_lighting() fills is compared (the rest is zero in both).
+    if (std::memcmp(&next, &g_lighting, sizeof next) == 0) return;
+    if (g_batch.open && g_batch.gpu) flush_batch(kWhyState);  // its draws were made with the lighting it holds
+    g_lighting = next;
+    g_light_uploaded[0] = g_light_uploaded[1] = false;
+}
+
+float* vertex_storage(Primitive primitive, uint32_t count, uint32_t stride, bool gpu_light) {
     static const bool merge = std::getenv("GP_DRAW_MERGE") == nullptr || std::atoi(std::getenv("GP_DRAW_MERGE")) != 0;
     if (merge && (primitive == kQuads || primitive == kTriangles || primitive == kTriangleStrip || primitive == kTriangleFan)) {
-        g_batch.verts.reserve_more(size_t(count) * kVertexFloats);
+        // The vertices are decoded into the tail of the batch: a draw with another layout starts a new batch (drawn now, with the
+        // state its draws were made under: nothing has changed since).
+        if (g_batch.open && g_batch.floats && (g_batch.stride != stride || g_batch.gpu != gpu_light)) flush_batch(kWhySize);
+        g_batch.verts.reserve_more(size_t(count) * stride);
         return g_batch.verts.tail();
     }
     static std::vector<float> scratch;  // drawn at once: lines, points, batching off
-    if (scratch.size() < size_t(count) * kVertexFloats) scratch.resize(size_t(count) * kVertexFloats);
+    if (scratch.size() < size_t(count) * stride) scratch.resize(size_t(count) * stride);
     return scratch.data();
 }
 
@@ -1827,7 +2266,15 @@ void draw(const DrawCall& call, const State& s) {
     // GP_SKIP_DRAW=1: the draws are parsed and decoded but not given to GL (isolates the cost of the renderer and the GPU).
     static const bool skip_draw = std::getenv("GP_SKIP_DRAW") != nullptr;
     if (skip_draw) return;
-    bench::ScopedNs timer(g_render_stats.draw_ns);
+    if (bench::g_timing && !g_frame_gl_first_ns) {
+        g_frame_gl_first_ns = bench::now_ns();
+        g_gpu_timer.begin();
+    }
+    // The per-draw timers (draw, apply, add) time one draw in eight and count it eight times: eight clock reads a draw were a tenth of the
+    // GL thread's cycles. (The flush timers, one per batch, are exact.)
+    static uint32_t sample_counter = 0;
+    g_draw_sampled = (++sample_counter & (bench::ScopedNs::kSample - 1)) == 0;
+    bench::ScopedNs timer(g_render_stats.draw_ns, g_draw_sampled);
     struct InDraw {
         InDraw() { g_in_draw = true; }
         ~InDraw() { g_in_draw = false; }
@@ -1848,9 +2295,9 @@ void draw(const DrawCall& call, const State& s) {
             std::fprintf(stderr, "[GL]   stage %d: color=%06X alpha=%06X tref=%06X ksel=%06X\n", i, s.bp[0xC0 + 2 * i], s.bp[0xC1 + 2 * i],
                          s.bp[0x28 + i / 2], s.bp[0xF6 + i / 2]);
         for (uint32_t v = 0; v < call.vertex_count && v < 4; ++v) {
-            const float* f = call.vertices + size_t(v) * kVertexFloats;
+            const float* f = call.vertices + size_t(v) * call.stride;
             std::fprintf(stderr, "[GL]   v%u clip=(%g %g %g %g) c0=(%g %g %g %g) uv0=(%g %g %g)\n", v, f[0], f[1], f[2], f[3], f[4], f[5],
-                         f[6], f[7], f[12], f[13], f[14]);
+                         f[6], f[7], call.ntex() ? f[12] : 0.0f, call.ntex() ? f[13] : 0.0f, call.ntex() ? f[14] : 1.0f);
         }
         std::fprintf(stderr, "[GL]   tex0 img0=%06X img3=%06X mode0=%06X\n", s.bp[0x88], s.bp[0x94], s.bp[0x80]);
     }
@@ -1873,9 +2320,17 @@ void draw(const DrawCall& call, const State& s) {
         if (s.gen == last_gen) ++g_render_stats.draws_same_state;
         last_gen = s.gen;
     }
-    if (g_batch.open && g_batch.gen != s.gen) flush_batch(kWhyState);  // the state changes below
+    // The queued draws stay queued while the registers change but GL does not: every GL state change below (apply_state,
+    // texture binds and uploads) draws the batch first.
+    // GCRECOMP_GL_EAGER_FLUSH=1: the old behaviour, a change of the register state ends the batch whether GL sees a change or not (A/B).
+    static const bool eager = std::getenv("GCRECOMP_GL_EAGER_FLUSH") && std::atoi(std::getenv("GCRECOMP_GL_EAGER_FLUSH")) != 0;
+    if (eager) {
+        static uint32_t batch_gen = ~0u;
+        if (g_batch.open && batch_gen != s.gen) flush_batch(kWhyState);
+        batch_gen = s.gen;
+    }
     {
-        bench::ScopedNs apply_timer(g_render_stats.apply_ns);
+        bench::ScopedNs apply_timer(g_render_stats.apply_ns, g_draw_sampled);
         apply_state(s);
     }
     if (s.bp[0x41] & 1) ++g_render_stats.draws_blended;
@@ -1934,7 +2389,7 @@ static void present_filtered(const CopyRequest& r, const State& s, const CopyFil
     glUniform4f(g_present_loc.weights, float(f.above) / 64.0f, float(f.centre) / 64.0f, float(f.below) / 64.0f, 0.0f);
     glDrawArrays(GL_TRIANGLES, 0, 3);
     bind_unit_texture(kEfbUnit, g_white);  // the draws' sampler for this unit must not read the texture they render to
-    glBindVertexArray(g_vao);
+    glBindVertexArray(g_vao_layout[g_layout]);
     glUseProgram(g_active);
 }
 
@@ -1994,7 +2449,7 @@ static bool copy_to_gpu(const EfbCopyParams& p, uint32_t addr, uint32_t extent) 
     glUniform2i(g_copy_mode_loc, p.half_scale ? 1 : 0, p.format == uint8_t(EfbCopyFormat::RGBA8) ? 1 : 0);
     glDrawArrays(GL_TRIANGLES, 0, 3);
     bind_unit_texture(kEfbUnit, g_white);
-    glBindVertexArray(g_vao);
+    glBindVertexArray(g_vao_layout[g_layout]);
     glUseProgram(g_active);
     glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
     invalidate_shadow();  // viewport, scissor, blend, depth, cull and colour mask were changed here
@@ -2111,6 +2566,14 @@ void copy_efb(const CopyRequest& r, const State& s) {
         static uint64_t presented = 0;
         ++g_render_stats.efb_copies_xfb;
         if (++presented % 600 == 0 && gp_trace) print_feature_use();
+        if (bench::g_timing) {
+            bench::frames::Stamp st;
+            st.stream_end = r.stream_end, st.parse_first = r.parse_first_ns, st.parse_end = r.parse_end_ns, st.gl_first = g_frame_gl_first_ns;
+            bench::frames::present(st, gcrecomp::gp::pipeline::counters().sync_ns);
+            g_frame_gl_first_ns = 0;
+            g_gpu_timer.end();
+            g_gpu_timer.poll();
+        }
         // Blit the copied EFB region to the window and present.
         bench::ScopedNs timer(g_render_stats.swap_ns);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, g_fbo);
@@ -2153,6 +2616,7 @@ void copy_efb(const CopyRequest& r, const State& s) {
         }
         apply_swap_interval();
         SDL_GL_SwapWindow(g_window);
+        if (bench::g_timing) bench::frames::swapped();
         SDL_GetWindowSizeInPixels(g_window, &g_window_w, &g_window_h);
     }
     if (!r.to_xfb) copy_efb_to_memory(s, s.bp[0x52]);
@@ -2207,7 +2671,12 @@ void acquire_context() {
 
 void release_context() { SDL_GL_MakeCurrent(g_window, nullptr); }
 
-void idle_tick() { apply_swap_interval(); }
+void idle_tick() {
+    apply_swap_interval();
+    // A batch that keeps the queue's records waits for the next state change or copy to be drawn; nothing is coming: draw it, so
+    // the parse thread is never held up for room by records this thread is holding.
+    if (g_batch.retained) flush_batch(kWhyOther);
+}
 
 void attach_settings(settings::Store& store, const char* manifest) {
     g_store = &store;

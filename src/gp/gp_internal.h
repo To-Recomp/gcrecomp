@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include "lighting.h"
+#include <string>
 
 #include <atomic>
 #include <cstddef>
@@ -45,17 +47,32 @@ enum Primitive : uint32_t { kQuads = 0, kTriangles = 2, kTriangleStrip = 3, kTri
 
 // Floats per vertex handed to the renderer: clip position (4), two colors (4+4), eight texcoords (3 each).
 constexpr int kVertexFloats = 4 + 4 + 4 + 8 * 3;
+// A draw that uses fewer texcoord sets than the generators it has (BP genmode) carries only those: its vertices are the first
+// 12 + 3 * ntex floats of the full vertex, the sets after them are the defaults (0, 0, 1) (the real renderer's per-layout vertex
+// arrays leave them disabled, so GL supplies that constant). 150 000 vertices of 144 bytes a frame were 21 MB written by the parse
+// thread, copied and read again; one set is 60 bytes. Off (the full vertex) until the renderer asks for it: g_compact_vertices.
+constexpr int kVertexHeadFloats = 4 + 4 + 4;
+extern bool g_compact_vertices;
+extern bool g_gpu_light;  // GCRECOMP_GPU_LIGHT=1 and the renderer's lighting vertex shader built: lit draws may be lit on the GPU
 
 struct DrawCall {
     Primitive primitive;
     uint32_t vertex_count;
-    const float* vertices;  // vertex_count * kVertexFloats
+    const float* vertices;  // vertex_count * stride
+    bool retain = false;    // the vertices stay valid until the renderer's batch is drawn (the GL thread's queue record): no copy needed
+    uint32_t stride = kVertexFloats;  // floats from one vertex to the next: kVertexHeadFloats (+ 6) + 3 * texcoord sets stored
+    // GCRECOMP_GPU_LIGHT: the vertex is not lit: the colours are the vertex colours as decoded, and after them come the view-space position
+    // and normal (3 + 3 floats); the vertex shader lights it (renderer::set_lighting is the state it uses).
+    bool gpu_light = false;
+    uint32_t ntex() const { return (stride - kVertexHeadFloats - (gpu_light ? 6u : 0u)) / 3; }
 };
 
 struct CopyRequest {
     bool to_xfb;  // copy to the external frame buffer (a frame is complete)
     bool clear;   // clear the EFB afterwards
     int x, y, w, h;
+    // The frame timeline (bench.h): the stream position of this copy, when the parse thread began the frame and met the copy.
+    uint64_t stream_end = 0, parse_first_ns = 0, parse_end_ns = 0;
     bool diag = false;  // a diagnostic bundle is recording this frame (diag.h): the renderer keeps the EFB picture of the copy
 };
 
@@ -66,6 +83,7 @@ extern Stats g_stats;
 extern RenderStats g_render_stats;  // written by the renderer
 extern std::atomic<uint64_t> g_frames;
 extern bool g_graphics;
+extern std::string (*g_timeline_text)();
 
 // The render thread (gp_pipeline.h). start_pipeline() takes the GL context from the calling thread and gives it to the new
 // thread; stop_pipeline() waits for the stream to drain and takes it back. While it runs, feed() only queues the bytes and
@@ -86,10 +104,12 @@ void feed(const uint8_t* data, size_t n);
 namespace renderer {
 bool init(int window_w, int window_h, const char* screenshot_dir, int max_screenshots);
 void shutdown();
-// Room for the vertices of the next draw(): count * kVertexFloats floats, which the parser fills and passes as DrawCall::vertices.
+// Room for the vertices of the next draw(): count * `stride` floats (kVertexFloats unless the renderer asked for compact vertices), which the parser fills and passes as DrawCall::vertices.
 // The renderer may hand out the tail of the batch it is collecting, so that the vertices are decoded where they stay; the pointer
 // is valid until the next call into the renderer, which must be that draw() (or none: the vertices are then dropped).
-float* vertex_storage(Primitive primitive, uint32_t count);
+float* vertex_storage(Primitive primitive, uint32_t count, uint32_t stride, bool gpu_light);
+// The XF lighting state the vertex shader uses for the draws with DrawCall::gpu_light that follow (GCRECOMP_GPU_LIGHT).
+void set_lighting(const LightingSetup& setup);
 void draw(const DrawCall& call, const State& state);
 void copy_efb(const CopyRequest& request, const State& state);
 // The game synchronised with the GPU (draw-sync token, draw done): copies kept on the GPU are written to guest memory.
