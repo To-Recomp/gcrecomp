@@ -143,10 +143,10 @@ def find_process(root_pid, exe):
 
 def run_perf(pid, seconds, out_dir, name):
     data = os.path.join(out_dir, f"perf-{name}.data")
-    cmd = ["perf", "record", "-F", "249", "-p", str(pid), "-o", data, "--", "sleep", str(seconds)]
+    cmd = ["perf", "record", "-F", os.environ.get("BENCH_PERF_HZ", "499"), "-p", str(pid), "-o", data, "--", "sleep", str(seconds)]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
-        return None, r.stderr.strip()
+        return None, r.stderr.strip(), {}
     rep = subprocess.run(["perf", "report", "-i", data, "--no-children", "--stdio", "--sort", "dso,symbol", "--percent-limit", "0.05"],
                          capture_output=True, text=True)
     rows = []
@@ -154,8 +154,17 @@ def run_perf(pid, seconds, out_dir, name):
         m = re.match(r"\s*([\d.]+)%\s+(\S+)\s+\[(.)\]\s+(.*)$", ln)
         if m:
             rows.append((float(m.group(1)), m.group(2), m.group(4).strip()))
+    # The same samples per thread (the render threads are named gp-render and gp-gl, the guest's is the executable's): the share of
+    # all samples of each thread and its top symbols.
+    rep = subprocess.run(["perf", "report", "-i", data, "--no-children", "--stdio", "--sort", "comm,symbol", "--percent-limit", "0.3"],
+                         capture_output=True, text=True)
+    threads = {}
+    for ln in rep.stdout.splitlines():
+        m = re.match(r"\s*([\d.]+)%\s+(\S+)\s+\[(.)\]\s+(.*)$", ln)
+        if m:
+            threads.setdefault(m.group(2), []).append((float(m.group(1)), m.group(4).strip()))
     os.remove(data)
-    return rows, None
+    return rows, None, threads
 
 
 def main():
@@ -263,8 +272,8 @@ def main():
         if pending_perf and time.time() >= pending_perf[1]:
             name = pending_perf[0]
             pending_perf = None
-            rows, err = run_perf(find_process(proc.pid, os.path.realpath(exe)), perf_req[name], out, name)
-            perf_results[name] = (rows, err)
+            rows, err, threads = run_perf(find_process(proc.pid, os.path.realpath(exe)), perf_req[name], out, name)
+            perf_results[name] = (rows, err, threads)
     # The game may run under a wrapper: stop the whole process group this run started.
     try:
         os.killpg(proc.pid, signal.SIGTERM)
@@ -340,7 +349,7 @@ def main():
     if unresolved:
         print(f"WARNING: {unresolved} unresolved calls")
 
-    for name, (rows, err) in perf_results.items():
+    for name, (rows, err, threads) in perf_results.items():
         print(f"\n-- profile of segment {name} ({perf_req[name]} s, perf)")
         if not rows:
             print(f"perf failed: {err}")
@@ -354,7 +363,11 @@ def main():
         print(f"  top symbols ({total:.1f}% of samples listed):")
         for pct, dso, sym in rows[: args.perf_top]:
             print(f"  {pct:6.2f}%  {os.path.basename(dso):28.28} {sym[:90]}")
-        result.setdefault("profile", {})[name] = {"buckets": buckets, "top": rows[: args.perf_top]}
+        for comm, syms in sorted(threads.items(), key=lambda kv: -sum(x[0] for x in kv[1])):
+            print(f"  thread {comm}: {sum(x[0] for x in syms):.1f}% of the samples; top symbols (share of all samples):")
+            for pct, sym in syms[:12]:
+                print(f"    {pct:6.2f}%  {sym[:100]}")
+        result.setdefault("profile", {})[name] = {"buckets": buckets, "top": rows[: args.perf_top], "threads": {c: v[:12] for c, v in threads.items()}}
 
     if args.json:
         with open(args.json, "w") as f:

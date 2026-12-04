@@ -46,21 +46,31 @@ struct Ring {
     std::atomic<bool> running{false}, stopping{false};
     std::thread thread;
     std::thread::id thread_id;
+    std::atomic<bool> asleep{false};
+    std::mutex wake_mu;
+    std::condition_variable wake_cv;
     std::mutex done_mu;
     std::condition_variable done_cv;
-    std::atomic<uint64_t> full_ns{0}, sync_ns{0}, records{0};
+    std::atomic<uint64_t> full_ns{0}, sync_ns{0}, records{0}, bytes{0};
+    // Consumer thread only: where the record being handled starts, and the oldest position retain_current() holds.
+    uint64_t cur_start = 0, hold = ~uint64_t(0), processed = 0;
 } g;
+
+void publish(uint64_t processed) { g.tail.store(std::min(processed, g.hold), std::memory_order_release); }
 
 void consumer_loop() {
     if (g.hooks.acquire) g.hooks.acquire();
     auto last_idle = Clock::now();
+    int sleep_us = 100;
     for (;;) {
         const uint64_t head = g.head.load(std::memory_order_acquire);
-        uint64_t tail = g.tail.load(std::memory_order_relaxed);
+        uint64_t tail = g.processed;  // not g.tail: that one stays behind a held record
         if (tail < head) {
+            sleep_us = 100;
             while (tail < head) {
                 const Header* rec = reinterpret_cast<const Header*>(g.buf.get() + size_t(tail & g.mask));
                 const uint32_t size = rec->size;
+                g.cur_start = tail;
                 if (rec->type == kRequest) {
                     const RequestRecord* r = reinterpret_cast<const RequestRecord*>(rec);
                     r->fn(r->arg);
@@ -74,7 +84,8 @@ void consumer_loop() {
                     g.hooks.handle(rec);
                 }
                 tail += size;
-                g.tail.store(tail, std::memory_order_release);
+                g.processed = tail;
+                publish(tail);
             }
             continue;
         }
@@ -84,8 +95,20 @@ void consumer_loop() {
             last_idle = now;
             if (g.hooks.idle) g.hooks.idle();
         }
-        for (int i = 0; i < 200 && g.head.load(std::memory_order_relaxed) == head; ++i) cpu_relax();
-        if (g.head.load(std::memory_order_relaxed) == head) std::this_thread::sleep_for(std::chrono::microseconds(50));
+        for (int i = 0; i < 100 && g.head.load(std::memory_order_relaxed) == head; ++i) cpu_relax();
+        if (g.head.load(std::memory_order_relaxed) == head) {
+            // The lock is taken before the flag is set and the queue looked at again: a producer that sees the flag locks too, so
+            // its notification cannot fall between the look and the wait.
+            std::unique_lock<std::mutex> lock(g.wake_mu);
+            g.asleep.store(true, std::memory_order_seq_cst);
+            if (g.head.load(std::memory_order_seq_cst) == head) {
+                g.wake_cv.wait_for(lock, std::chrono::microseconds(sleep_us));
+                sleep_us = std::min(sleep_us * 2, 1000);
+            }
+            g.asleep.store(false, std::memory_order_relaxed);
+        } else {
+            sleep_us = 100;
+        }
     }
     if (g.hooks.release) g.hooks.release();
 }
@@ -112,8 +135,11 @@ bool start(const Hooks& hooks, size_t ring_bytes) {
     g.mask = cap - 1;
     g.head.store(0);
     g.tail.store(0);
+    g.processed = 0;
+    g.hold = ~uint64_t(0);
+    g.cur_start = 0;
     g.stopping.store(false);
-    g.full_ns = g.sync_ns = g.records = 0;
+    g.full_ns = g.sync_ns = g.records = g.bytes = 0;
     g.running.store(true);
     g.thread = std::thread([] {
 #if defined(__linux__)
@@ -123,6 +149,15 @@ bool start(const Hooks& hooks, size_t ring_bytes) {
     });
     g.thread_id = g.thread.get_id();
     return true;
+}
+
+void retain_current() {
+    if (g.hold == ~uint64_t(0)) g.hold = g.cur_start;
+}
+
+void release() {
+    g.hold = ~uint64_t(0);
+    publish(g.cur_start);  // the record being handled is not finished: everything before it is
 }
 
 bool active() { return g.running.load(std::memory_order_acquire); }
@@ -156,8 +191,13 @@ uint8_t* reserve(size_t bytes) {
 }
 
 void commit(size_t bytes) {
-    g.records.fetch_add(1, std::memory_order_relaxed);
+    g.records.store(g.records.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    g.bytes.store(g.bytes.load(std::memory_order_relaxed) + bytes, std::memory_order_relaxed);  // one producer: no atomic read-modify-write
     g.head.store(head_now() + bytes, std::memory_order_release);
+    if (g.asleep.load(std::memory_order_relaxed) && g.asleep.exchange(false)) {  // one notification per sleep
+        std::lock_guard<std::mutex> lock(g.wake_mu);
+        g.wake_cv.notify_one();
+    }
 }
 
 void run_sync(void (*fn)(void*), void* arg) {
@@ -186,6 +226,7 @@ Counters counters() {
     c.full_ns = g.full_ns.load(std::memory_order_relaxed);
     c.sync_ns = g.sync_ns.load(std::memory_order_relaxed);
     c.records = g.records.load(std::memory_order_relaxed);
+    c.bytes = g.bytes.load(std::memory_order_relaxed);
     return c;
 }
 

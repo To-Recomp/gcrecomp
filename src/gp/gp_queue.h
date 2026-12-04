@@ -34,11 +34,17 @@ bool on_consumer_thread();
 uint8_t* reserve(size_t bytes);
 void commit(size_t bytes);
 
+// Consumer thread only, inside the handler: keep the record being handled (and everything after it) in the ring, untouched by
+// the producer, after the handler returns, until release(). The renderer uses it to draw straight from the vertices of the draw
+// records it has batched, instead of copying them.
+void retain_current();
+void release();
+
 // Runs fn(arg) on the consumer thread after every record committed so far and waits for it to return.
 void run_sync(void (*fn)(void*), void* arg);
 
 struct Counters {
-    uint64_t full_ns = 0, sync_ns = 0, records = 0;
+    uint64_t full_ns = 0, sync_ns = 0, records = 0, bytes = 0;  // the producer waited for room; requests; records and bytes committed
 };
 Counters counters();
 
