@@ -363,3 +363,45 @@ What the profile of the replay still shows: the decode loop itself (`Parser::dra
 (about 20%), the two divides of the depth (`cz / cw`, then `/ 16777215`: a dependent chain, not replaceable by a multiply without changing bits),
 the upload of the vertices to GL (one memcpy per batch) and the `GCRECOMP_BENCH` clocks. What is not here is the generated code's `fmadds` (software `fma` in the baseline x86-64 build).
 
+
+## Render threads (`GCRECOMP_GP_THREADS`, docs/GP_THREADING.md)
+
+`GCRECOMP_GP_THREADS=0` is the old path (everything inside the guest's store), `1` one render thread, `2` (default) a parse thread
+and a GL thread. Replay of two recordings of the late-game battle (`GP_RECORD`: the battle itself, 11 467 draws a frame, and the
+results screen; 9800X3D, RX 7800 XT, clang -O3; median of 6 loops after two warm-up loops; `gp_replay` feeds the stream from
+memory, so its wall time is what the render side needs per frame, the guest being out of the picture; the read-back wait of the EFB
+copies, 2.5 ms, is in every number):
+
+| ms per frame | threads=0 | threads=1 | threads=2 |
+| --- | --- | --- | --- |
+| battle: wall | 9.63 | 9.32 | **5.79** |
+| battle: CPU of all threads | 7.14 | 7.03 | 7.74 |
+| results screen: wall | 8.97 | 8.55 | **6.07** |
+| results screen: CPU of all threads | 6.08 | 5.90 | 6.63 |
+
+Live (the same battle, `tools/benchmark.py --game`, the battle segment, 630 000 draws a second; this box holds 60 fps in every mode, so
+the figure to read is how much of a frame the guest thread is busy: `idle` is the share of time every guest thread waited for the
+retrace):
+
+| battle segment | threads=0 | threads=1 | threads=2 |
+| --- | --- | --- | --- |
+| fps (mean, min) | 59.9 (58.0-59.0) | 59.9 (59.0) | 59.9-59.95 (59.0) |
+| guest idle | 36-38% | 54% | 62-63% |
+| CPU of the whole process (cores) | 0.61-0.62 | 0.68 | 0.80-0.81 |
+| gp-render thread | - | 0.42 | 0.28 |
+| guest waiting at GXDrawDone (`pipe_sync_ms`, a second) | - | 206 | 94-124 |
+
+Not measured here: the owner's cutscene (19 000 to 21 000 draws a frame, 28-30 fps with one thread): the machine holds 60 fps in
+the scripted battle with any mode, so the threads' benefit shows as headroom (guest idle 37% to 63%, replay wall time 9.6 to 5.8 ms
+for 11 467 draws, which scales to about 10 ms for 19 000) and not as fps. The threads cost CPU (+0.2 core: the second ring, the
+snapshots, the waiting threads' spin of a few microseconds).
+
+Checks that every mode draws the same picture: `tools/frames-compare.sh build/gp_replay scene.gprec` (PPM frames of the synchronous
+and the threaded replay compared byte for byte, then `gp_replay --verify`: the vertex checksum of 10 threaded loops against a
+synchronous one); `tests/gp_vertex_golden_test.cpp` (eight modes), `gp_pipeline_test`, `gp_threaded_order_test`; ThreadSanitizer:
+
+```
+cmake -B build-tsan -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CXX_FLAGS="-fsanitize=thread -g" -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread
+cmake --build build-tsan --target gp_replay gp_pipeline_test gp_vertex_golden_test gp_threaded_order_test
+SDL_VIDEO_DRIVER=offscreen TSAN_OPTIONS=suppressions=tools/tsan.supp build-tsan/gp_replay scene.gprec --loops 6 --verify   # also GCRECOMP_GP_THREADS=1
+```
