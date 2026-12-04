@@ -407,6 +407,33 @@ cmake --build build-tsan --target gp_replay gp_pipeline_test gp_vertex_golden_te
 SDL_VIDEO_DRIVER=offscreen TSAN_OPTIONS=suppressions=tools/tsan.supp build-tsan/gp_replay scene.gprec --loops 6 --verify   # also GCRECOMP_GP_THREADS=1
 ```
 
+## Less CPU in the threaded pipeline (hardware FMA, queue hold, sleeping consumers)
+
+Scripted late-game battle (`tos-battle-late.txt`) and the results screen, Zig-built game, two-stage threads, 1280x960 under
+gamescope, one run each, per-second `GCRECOMP_BENCH` lines (before = main at 7ae71bf, after = this branch). Both hold 59.9 fps.
+
+| | battle before | battle after | results before | results after |
+| --- | --- | --- | --- | --- |
+| process CPU | 94% | 82% / 83% | 84% | 72% / 73% |
+| `parse_ms` per second | 261 | 237 / 230 | 228 | 197 / 198 |
+| `draw_ms` per second | 197 | 163 / 158 | 182 | 144 / 145 |
+
+What the profile found and what changed:
+
+- The guest's software fma (compiler_rt fma plus the ldexp it calls) was 29% of the guest thread's samples: the recompiler now
+  emits `ppc_fma()` (FMA3 by inline assembly when CPUID reports it, `std::fma` for non-finite results; `GCRECOMP_HW_FMA=0`
+  turns it off). `tests/ppc_fma_test.cpp` compares it with `std::fma` on random and special operands, bit for bit. This
+  changes the generated code: game projects regenerate it (`tos-prepare`).
+- The consumers polled with 50 us sleeps; they now wait on a condition variable, notified once per sleep.
+- The GL thread copied each draw's vertices twice (queue to batch, batch to GL buffer); it now copies once, from the queue's records
+  (`queue::retain_current()`), 20% less `draw_ms`.
+- `Memory::guard_read_slow` took its lock before looking at the page bits; `advance_clock()` was a locked add with one writer.
+- `tools/benchmark.py` prints the profile per thread (`BENCH_PERF_HZ` sets the sampling rate).
+- The bench line has `q_full_ms` and `q_mb` for the parse-to-GL queue.
+
+Replay of the recorded battle: 5.8 ms/frame wall and 7.7 ms/frame CPU with `GCRECOMP_GP_THREADS=2`, as before: a replay has no
+guest and is limited by the parse thread, so these changes show in the live runs.
+
 ## Watching a game you are playing: `tools/perf-watch.py`
 
 When the slow moment is somewhere a script cannot reach (a long route from a save, a cutscene), play it yourself and let
