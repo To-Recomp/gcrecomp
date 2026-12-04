@@ -40,6 +40,11 @@
 #include <cmath>
 #include <cstring>
 
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#define GCRECOMP_LIGHT_SSE2 1
+#endif
+
 namespace gcrecomp::gp {
 
 namespace {
@@ -193,6 +198,101 @@ void light_vertex(const LightingSetup& setup, const float vertex_color[2][4], co
         for (int j = 0; j < count; ++j) dst[j] = clamp01(mat[first + j] * clamp01(sum[j]));
     }
 }
+
+
+#ifdef GCRECOMP_LIGHT_SSE2
+namespace {
+
+using V = __m128;
+inline V splat(float x) { return _mm_set1_ps(x); }
+inline V sel(V mask, V a, V b) { return _mm_or_ps(_mm_and_ps(mask, a), _mm_andnot_ps(mask, b)); }  // mask ? a : b
+// std::max(a, b) is (a < b) ? b : a and std::min(a, b) is (b < a) ? b : a: not maxps / minps, which differ on NaN and on +-0.
+inline V std_max(V a, V b) { return sel(_mm_cmplt_ps(a, b), b, a); }
+inline V std_min(V a, V b) { return sel(_mm_cmplt_ps(b, a), b, a); }
+inline V clamp01v(V v) { return std_min(std_max(v, _mm_setzero_ps()), splat(1.0f)); }
+inline V dotv(const V a[3], const V b[3]) { return _mm_add_ps(_mm_add_ps(_mm_mul_ps(a[0], b[0]), _mm_mul_ps(a[1], b[1])), _mm_mul_ps(a[2], b[2])); }
+inline V quad(float a, float b, float c, float d) { return _mm_set_ps(d, c, b, a); }
+
+// light_factor() for four vertices.
+V light_factor4(const LightingSetup::Factor& f, const V pos[3], const V normal[3]) {
+    const V zero = _mm_setzero_ps();
+    V to_light[3] = {_mm_sub_ps(splat(f.pos[0]), pos[0]), _mm_sub_ps(splat(f.pos[1]), pos[1]), _mm_sub_ps(splat(f.pos[2]), pos[2])};
+    const V dist2 = dotv(to_light, to_light);
+    const V dist = _mm_sqrt_ps(dist2);
+    const V positive = _mm_cmpgt_ps(dist, zero);
+    for (V& c : to_light) c = sel(positive, _mm_div_ps(c, dist), c);
+
+    V attn = splat(1.0f);
+    switch (f.attn) {
+        case kAttnSpec: {
+            const V dir[3] = {splat(f.dir[0]), splat(f.dir[1]), splat(f.dir[2])};
+            const V n_l = dotv(to_light, normal);
+            const V x = sel(_mm_cmpge_ps(n_l, zero), std_max(zero, dotv(dir, normal)), zero);
+            const V num = _mm_add_ps(_mm_add_ps(splat(f.a[0]), _mm_mul_ps(splat(f.a[1]), x)), _mm_mul_ps(_mm_mul_ps(splat(f.a[2]), x), x));
+            const V den = _mm_add_ps(_mm_add_ps(splat(f.k[0]), _mm_mul_ps(splat(f.k[1]), x)), _mm_mul_ps(_mm_mul_ps(splat(f.k[2]), x), x));
+            attn = sel(_mm_cmpneq_ps(den, zero), _mm_div_ps(num, den), zero);
+            break;
+        }
+        case kAttnSpot: {
+            const V dir[3] = {splat(f.dir[0]), splat(f.dir[1]), splat(f.dir[2])};
+            const V cos_angle = std_max(zero, dotv(to_light, dir));
+            const V cos_att = _mm_add_ps(_mm_add_ps(splat(f.a[0]), _mm_mul_ps(splat(f.a[1]), cos_angle)), _mm_mul_ps(_mm_mul_ps(splat(f.a[2]), cos_angle), cos_angle));
+            const V dist_att = _mm_add_ps(_mm_add_ps(splat(f.k[0]), _mm_mul_ps(splat(f.k[1]), dist)), _mm_mul_ps(splat(f.k[2]), dist2));
+            attn = sel(_mm_cmpneq_ps(dist_att, zero), _mm_div_ps(std_max(zero, cos_att), dist_att), zero);
+            break;
+        }
+        default: {
+            const V at_vertex = _mm_cmpeq_ps(dist, zero);  // a light exactly at the vertex has no direction: the normal (full diffuse)
+            for (int i = 0; i < 3; ++i) to_light[i] = sel(at_vertex, normal[i], to_light[i]);
+            break;
+        }
+    }
+    if (f.diffuse == kDiffNone) return attn;
+    const V n_dot_l = dotv(to_light, normal);
+    return _mm_mul_ps(attn, f.diffuse == kDiffClamp ? std_max(zero, n_dot_l) : n_dot_l);
+}
+
+}  // namespace
+
+void light_vertex4(const LightingSetup& setup, int n, const float vertex_color[4][2][4], const float view_pos[4][3], const float normal[4][3],
+                   float* const out[4]) {
+    // Lanes past n repeat the last vertex (their results are not stored).
+    int lane[4];
+    for (int i = 0; i < 4; ++i) lane[i] = i < n ? i : n - 1;
+    V pos[3], nrm[3];
+    for (int c = 0; c < 3; ++c) {
+        pos[c] = quad(view_pos[lane[0]][c], view_pos[lane[1]][c], view_pos[lane[2]][c], view_pos[lane[3]][c]);
+        nrm[c] = quad(normal[lane[0]][c], normal[lane[1]][c], normal[lane[2]][c], normal[lane[3]][c]);
+    }
+    V factor[32];
+    for (uint32_t f = 0; f < setup.nfactors; ++f) factor[f] = light_factor4(setup.factors[f], pos, nrm);
+    alignas(16) float result[4];
+    for (uint32_t i = 0; i < 4; ++i) {
+        const LightingSetup::Component& c = setup.comp[i];
+        const int ch = int(i >> 1), first = c.first, count = c.count;
+        for (int j = 0; j < count; ++j) {
+            const int k = first + j;
+            const V vc = quad(vertex_color[lane[0]][ch][k], vertex_color[lane[1]][ch][k], vertex_color[lane[2]][ch][k], vertex_color[lane[3]][ch][k]);
+            const V mat = c.vertex_material ? vc : splat(c.material[k]);
+            V value;
+            if (!c.lit) {
+                value = mat;
+            } else {
+                V sum = c.vertex_ambient ? vc : splat(c.ambient[k]);
+                for (uint32_t m = 0; m < c.nlights; ++m) sum = _mm_add_ps(sum, _mm_mul_ps(splat(setup.light_color[c.light[m]][k]), factor[c.factor[m]]));
+                value = clamp01v(_mm_mul_ps(mat, clamp01v(sum)));
+            }
+            _mm_store_ps(result, value);
+            for (int v = 0; v < n; ++v) out[v][ch * 4 + k] = result[v];
+        }
+    }
+}
+#else
+void light_vertex4(const LightingSetup& setup, int n, const float vertex_color[4][2][4], const float view_pos[4][3], const float normal[4][3],
+                   float* const out[4]) {
+    for (int v = 0; v < n; ++v) light_vertex(setup, vertex_color[v], view_pos[v], normal[v], reinterpret_cast<float(*)[4]>(out[v]));
+}
+#endif
 
 void light_vertex(const uint32_t* xf, const float vertex_color[2][4], const float view_pos[3], const float normal[3], float out[2][4]) {
     LightingSetup setup;

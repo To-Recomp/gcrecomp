@@ -62,6 +62,12 @@ void prepare_lighting(const uint32_t* xf, LightingSetup& out);
 void light_vertex(const LightingSetup& setup, const float vertex_color[2][4], const float view_pos[3], const float normal[3],
                   float out[2][4]);
 
+// Up to four vertices at once, bit for bit what `n` calls of light_vertex(setup, ...) give (the SSE2 version does each operation
+// of the scalar one on four vertices at a time, in the same order; the selects reproduce std::min / std::max, NaNs and signed
+// zeros included). vertex_color[i], view_pos[i], normal[i] are those of vertex i; out[i] points at its two RGBA channels.
+void light_vertex4(const LightingSetup& setup, int n, const float vertex_color[4][2][4], const float view_pos[4][3], const float normal[4][3],
+                   float* const out[4]);
+
 // The same from XF memory (xf: at least 0x1100 words; floats are stored as their bit patterns): prepares and lights one vertex.
 void light_vertex(const uint32_t* xf, const float vertex_color[2][4], const float view_pos[3], const float normal[3], float out[2][4]);
 

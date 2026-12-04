@@ -2,9 +2,11 @@
 // Pins the arithmetic of light_vertex / transform_normal: a bitwise checksum over random XF lighting state and vertices,
 // recorded from the implementation before the per-vertex light factors were shared between the channel controls
 // (src/gp/lighting.cpp). Built with -ffp-contract=off so a fused multiply-add does not change the bits.
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #include "lighting.h"
@@ -47,6 +49,63 @@ int main() {
             float vn[3];
             transform_normal(xf.data(), next() & 31, n, vn);
             mix(vn, sizeof vn);
+        }
+    }
+    // light_vertex4 gives, bit for bit, what light_vertex gives for each of its vertices: random lights and controls, vertices with
+    // the special values lighting meets (a vertex on a light, a zero normal, NaN, infinity, signed zeros, denormals).
+    {
+        uint64_t bad = 0, compared = 0;
+        const float specials[] = {0.0f, -0.0f, 1.0f, -1.0f, 1e-40f, -1e-40f, 1e30f, 3.0e38f, std::numeric_limits<float>::infinity(),
+                                  -std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN(), 0.5f, 2.0f};
+        const int nspecial = int(sizeof specials / sizeof *specials);
+        for (int scene = 0; scene < 3000; ++scene) {
+            std::vector<uint32_t> xf(0x1100);
+            for (auto& w : xf) w = next();
+            auto put = [&](uint32_t a, float f) { std::memcpy(&xf[a], &f, 4); };
+            for (int l = 0; l < 8; ++l)
+                for (int k = 4; k <= 15; ++k) put(0x600 + l * 16 + k, (next() % 7 == 0) ? specials[next() % nspecial] : fl(-3, 3));
+            for (int c = 0; c < 2; ++c) {
+                const uint32_t ctrl = (next() & 0x7FFF) | 2;
+                xf[0x100E + c] = ctrl;
+                xf[0x1010 + c] = (scene & 2) ? ctrl : ((next() & 0x7FFF) | (scene & 1 ? 2 : 0));
+            }
+            LightingSetup setup;
+            prepare_lighting(xf.data(), setup);
+            for (int group = 0; group < 4; ++group) {
+                const int n = group == 3 ? 1 + int(next() % 4) : 4;
+                float vc[4][2][4], pos[4][3], nrm[4][3], got[4][2][4], want[4][2][4];
+                float* outs[4];
+                for (int v = 0; v < 4; ++v) {
+                    for (auto& ch : vc[v])
+                        for (float& x : ch) x = (next() % 11 == 0) ? specials[next() % nspecial] : fl(0, 1);
+                    for (float& x : pos[v]) x = (next() % 5 == 0) ? specials[next() % nspecial] : fl(-5, 5);
+                    for (float& x : nrm[v]) x = (next() % 5 == 0) ? specials[next() % nspecial] : fl(-1, 1);
+                    if (next() % 6 == 0) {  // on a light
+                        const uint32_t l = next() & 7;
+                        for (int k = 0; k < 3; ++k) std::memcpy(&pos[v][k], &xf[0x600 + l * 16 + 10 + k], 4);
+                    }
+                    std::memset(got[v], 0xAB, sizeof got[v]);
+                    outs[v] = &got[v][0][0];
+                    light_vertex(setup, vc[v], pos[v], nrm[v], want[v]);
+                }
+                light_vertex4(setup, n, vc, pos, nrm, outs);
+                for (int v = 0; v < n; ++v) {
+                    ++compared;
+                    for (int i = 0; i < 8; ++i) {
+                        uint32_t a, b;
+                        std::memcpy(&a, &got[v][0][0] + i, 4);
+                        std::memcpy(&b, &want[v][0][0] + i, 4);
+                        const bool both_nan = std::isnan(got[v][0][i]) && std::isnan(want[v][0][i]);  // a NaN's payload is not part of the picture
+                        if (a != b && !both_nan) {
+                            if (bad++ < 5) std::fprintf(stderr, "scene %d group %d lane %d comp %d: %08x vs %08x\n", scene, group, v, i, a, b);
+                        }
+                    }
+                }
+            }
+        }
+        if (bad) {
+            std::fprintf(stderr, "FAIL: light_vertex4 differs from light_vertex for %llu of %llu vertices\n", (unsigned long long)bad, (unsigned long long)compared);
+            return 1;
         }
     }
     const uint64_t expected = 0xb7621216ed859811ull;
