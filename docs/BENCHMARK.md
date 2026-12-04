@@ -405,3 +405,21 @@ cmake -B build-tsan -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CXX_FLAGS="-fs
 cmake --build build-tsan --target gp_replay gp_pipeline_test gp_vertex_golden_test gp_threaded_order_test
 SDL_VIDEO_DRIVER=offscreen TSAN_OPTIONS=suppressions=tools/tsan.supp build-tsan/gp_replay scene.gprec --loops 6 --verify   # also GCRECOMP_GP_THREADS=1
 ```
+
+## Watching a game you are playing: `tools/perf-watch.py`
+
+When the slow moment is somewhere a script cannot reach (a long route from a save, a cutscene), play it yourself and let
+`tools/perf-watch.py` look at the running `tos_game` from the outside; it changes nothing in the game or its folders.
+Start the game (from the launcher or by hand), then in a terminal:
+
+```
+tools/perf-watch.py            # the newest tos_game of yours; --pid N to choose; output in /var/tmp/perf-watch-<time>/
+```
+
+Every second, one line of `watch.csv`: CPU use of the process and of its four busiest threads by name (the main thread is
+the guest CPU, parser and renderer; one thread at 100% while the game is under 60 fps means it is CPU-bound there), resident
+memory, and busy percentage and VRAM of each AMD GPU. Press **Enter** while the slow moment is on screen: the line gets a
+`MARK` and `perf record` samples the process for 8 s (`--perf-seconds`; user space only, flat profile, no root needed:
+`perf_event_paranoid` 2 refuses call graphs); `perf-N-hot.txt` lists the hottest functions of that moment. Press Enter again
+at a fast moment to compare. Ctrl-C prints a summary (seconds with a thread over 90% of a core, GPU peaks). Note the clock
+times of what is on screen as you go, they line up with the CSV.
