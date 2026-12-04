@@ -110,6 +110,42 @@ int main() {
             return 1;
         }
     }
+    // The GPU path's packed lighting (pack_lighting, light_vertex_packed: the arithmetic of the vertex shader) against light_vertex: the same
+    // bits on the CPU, for random setups including the special values.
+    {
+        uint64_t bad = 0, compared = 0;
+        for (int scene = 0; scene < 3000; ++scene) {
+            std::vector<uint32_t> xf(0x1100);
+            for (auto& w : xf) w = next();
+            auto put = [&](uint32_t a, float f) { std::memcpy(&xf[a], &f, 4); };
+            for (int l = 0; l < 8; ++l)
+                for (int k = 4; k <= 15; ++k) put(0x600 + l * 16 + k, fl(-3, 3));
+            for (int c = 0; c < 2; ++c) {
+                const uint32_t ctrl = (next() & 0x7FFF) | 2;
+                xf[0x100E + c] = ctrl;
+                xf[0x1010 + c] = (scene & 2) ? ctrl : ((next() & 0x7FFF) | (scene & 1 ? 2 : 0));
+            }
+            LightingSetup setup;
+            prepare_lighting(xf.data(), setup);
+            LightingUniforms packed;
+            pack_lighting(setup, packed);
+            for (int v = 0; v < 6; ++v) {
+                float vc[2][4], pos[3], nrm[3], got[2][4], want[2][4];
+                for (auto& ch : vc)
+                    for (float& x : ch) x = fl(0, 1);
+                for (float& x : pos) x = fl(-5, 5);
+                for (float& x : nrm) x = fl(-1, 1);
+                light_vertex(setup, vc, pos, nrm, want);
+                light_vertex_packed(packed, vc, pos, nrm, got);
+                ++compared;
+                if (std::memcmp(got, want, sizeof got) != 0) ++bad;
+            }
+        }
+        if (bad) {
+            std::fprintf(stderr, "FAIL: light_vertex_packed differs from light_vertex for %llu of %llu vertices\n", (unsigned long long)bad, (unsigned long long)compared);
+            return 1;
+        }
+    }
     // transform_normal4 against transform_normal: bit for bit (NaN payloads aside), with one matrix for the four vertices and with four.
     {
         uint64_t bad = 0;

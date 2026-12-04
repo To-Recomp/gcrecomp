@@ -300,6 +300,106 @@ void light_vertex4(const LightingSetup& setup, int n, const float vertex_color[4
 }
 #endif
 
+void pack_lighting(const LightingSetup& setup, LightingUniforms& out) {
+    out = LightingUniforms();  // the unused entries are zero: two equal lightings pack to equal bytes
+    out.nfactors = int32_t(setup.nfactors);
+    for (uint32_t f = 0; f < setup.nfactors; ++f) {
+        const LightingSetup::Factor& fa = setup.factors[f];
+        float* r0 = out.fa[4 * f];
+        float* r1 = out.fa[4 * f + 1];
+        float* r2 = out.fa[4 * f + 2];
+        float* r3 = out.fa[4 * f + 3];
+        for (int k = 0; k < 3; ++k) {
+            r0[k] = fa.a[k];
+            r1[k] = fa.k[k];
+            r2[k] = fa.pos[k];
+            r3[k] = fa.dir[k];
+        }
+        r0[3] = float(fa.attn);
+        r1[3] = float(fa.diffuse);
+        r2[3] = r3[3] = 0.0f;
+    }
+    for (int l = 0; l < 8; ++l)
+        for (int k = 0; k < 4; ++k) out.lcolor[l][k] = setup.light_color[l][k];
+    for (int i = 0; i < 4; ++i) {
+        const LightingSetup::Component& c = setup.comp[i];
+        out.cmeta[i][0] = (c.lit ? 1 : 0) | (c.vertex_material ? 2 : 0) | (c.vertex_ambient ? 4 : 0);
+        out.cmeta[i][1] = c.nlights;
+        out.cmeta[i][2] = c.first;
+        out.cmeta[i][3] = c.count;
+        for (int k = 0; k < 4; ++k) {
+            out.cmat[i][k] = c.material[k];
+            out.camb[i][k] = c.ambient[k];
+        }
+        for (int n = 0; n < 8; ++n) {
+            out.clf[i * 8 + n][0] = c.light[n];
+            out.clf[i * 8 + n][1] = c.factor[n];
+            out.clf[i * 8 + n][2] = out.clf[i * 8 + n][3] = 0;
+        }
+    }
+}
+
+// The vertex shader's lighting, written as it is there (gl_renderer.cpp kLightingGlsl).
+void light_vertex_packed(const LightingUniforms& u, const float vertex_color[2][4], const float view_pos[3], const float normal[3], float out[2][4]) {
+    float factor[32];
+    for (int f = 0; f < u.nfactors; ++f) {
+        const float* A = u.fa[4 * f];
+        const float* K = u.fa[4 * f + 1];
+        const float* fpos = u.fa[4 * f + 2];
+        const float* fdir = u.fa[4 * f + 3];
+        const int attn_fn = int(A[3]), diffuse = int(K[3]);
+        float tl[3] = {fpos[0] - view_pos[0], fpos[1] - view_pos[1], fpos[2] - view_pos[2]};
+        const float dist2 = tl[0] * tl[0] + tl[1] * tl[1] + tl[2] * tl[2];
+        const float dist = std::sqrt(dist2);
+        if (dist > 0.0f) {
+            tl[0] /= dist;
+            tl[1] /= dist;
+            tl[2] /= dist;
+        }
+        auto dot3 = [](const float* a, const float* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
+        float attn = 1.0f;
+        if (attn_fn == kAttnSpec) {
+            const float n_l = dot3(tl, normal);
+            const float x = n_l >= 0.0f ? std::max(0.0f, dot3(fdir, normal)) : 0.0f;
+            const float num = A[0] + A[1] * x + A[2] * x * x;
+            const float den = K[0] + K[1] * x + K[2] * x * x;
+            attn = den != 0.0f ? num / den : 0.0f;
+        } else if (attn_fn == kAttnSpot) {
+            const float cos_angle = std::max(0.0f, dot3(tl, fdir));
+            const float cos_att = A[0] + A[1] * cos_angle + A[2] * cos_angle * cos_angle;
+            const float dist_att = K[0] + K[1] * dist + K[2] * dist2;
+            attn = dist_att != 0.0f ? std::max(0.0f, cos_att) / dist_att : 0.0f;
+        } else if (dist == 0.0f) {
+            tl[0] = normal[0];
+            tl[1] = normal[1];
+            tl[2] = normal[2];
+        }
+        if (diffuse == kDiffNone) {
+            factor[f] = attn;
+        } else {
+            const float ndl = dot3(tl, normal);
+            factor[f] = attn * (diffuse == kDiffClamp ? std::max(0.0f, ndl) : ndl);
+        }
+    }
+    for (int i = 0; i < 4; ++i) {
+        const int ch = i >> 1;
+        const int32_t flags = u.cmeta[i][0], nlights = u.cmeta[i][1], first = u.cmeta[i][2], count = u.cmeta[i][3];
+        for (int j = 0; j < count; ++j) {
+            const int k = first + j;
+            const float mat = (flags & 2) ? vertex_color[ch][k] : u.cmat[i][k];
+            float value;
+            if (!(flags & 1)) {
+                value = mat;
+            } else {
+                float sum = (flags & 4) ? vertex_color[ch][k] : u.camb[i][k];
+                for (int n = 0; n < nlights; ++n) sum += u.lcolor[u.clf[i * 8 + n][0]][k] * factor[u.clf[i * 8 + n][1]];
+                value = clamp01(mat * clamp01(sum));
+            }
+            out[ch][k] = value;
+        }
+    }
+}
+
 void light_vertex(const uint32_t* xf, const float vertex_color[2][4], const float view_pos[3], const float normal[3], float out[2][4]) {
     LightingSetup setup;
     prepare_lighting(xf, setup);

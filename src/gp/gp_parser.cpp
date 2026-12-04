@@ -50,6 +50,7 @@ std::atomic<long> g_trace_request{-1};  // request_trace_frame(): the frame to t
 bool g_graphics = false;
 
 bool g_compact_vertices = false;
+bool g_gpu_light = false;
 std::string (*g_timeline_text)() = nullptr;  // bench.cpp's frame timeline, when GCRECOMP_BENCH is set
 
 namespace {
@@ -60,7 +61,7 @@ uint64_t g_vertex_hash = 0xcbf29ce484222325ull;
 // FNV-1a over 32-bit words: what a draw handed to the renderer, folded into g_vertex_hash. Any NaN counts as one value (which
 // payload a NaN keeps depends on the operand order the compiler picked).
 // A compact vertex (DrawCall::stride) is hashed as the full vertex it stands for: the texcoord sets it leaves out are (0, 0, 1).
-void hash_draw(Primitive prim, uint32_t count, const float* vertices, uint32_t stride) {
+void hash_draw(Primitive prim, uint32_t count, const float* vertices, uint32_t stride, bool gpu_light) {
     uint64_t h = g_vertex_hash;
     h = (h ^ uint32_t(prim)) * 0x100000001b3ull;
     h = (h ^ count) * 0x100000001b3ull;
@@ -72,7 +73,8 @@ void hash_draw(Primitive prim, uint32_t count, const float* vertices, uint32_t s
             std::memcpy(&w, f + i, 4);
             fold(f[i] != f[i] ? 0x7FC00000u : w);
         }
-        for (uint32_t i = stride; i < uint32_t(kVertexFloats); ++i) fold((i - kVertexHeadFloats) % 3 == 2 ? 0x3F800000u : 0u);
+        if (!gpu_light)  // (a vertex the GPU lights has another layout: its hash is of the floats it has)
+            for (uint32_t i = stride; i < uint32_t(kVertexFloats); ++i) fold((i - kVertexHeadFloats) % 3 == 2 ? 0x3F800000u : 0u);
     }
     g_vertex_hash = h;
 }
@@ -361,6 +363,12 @@ struct SnapshotRec {
     float tev_reg[4][4], tev_konst[4][4];
     uint32_t xf[0x100];  // XF registers 0x1000..0x10FF
 };
+struct LightRec {
+    queue::Header h;
+    uint32_t pad[2];
+    LightingSetup setup;
+};
+static_assert(sizeof(LightRec) % 4 == 0, "a record is a whole number of words");
 struct TlutRec {
     queue::Header h;
     uint32_t offset, bytes, pad[4];
@@ -414,10 +422,27 @@ void sink_snapshot() {
     g_snap_gen = s.gen;
 }
 
+uint32_t g_light_sent_gen = ~0u;  // the generation of the lighting state the GL side holds (Parser::light_gen_)
+
+// The lighting state the shader uses, sent when it changed and a draw is going to use it.
+void sink_lighting(const LightingSetup& setup, uint32_t gen) {
+    if (g_light_sent_gen == gen) return;
+    g_light_sent_gen = gen;
+    if (!g_two_stage) {
+        renderer::set_lighting(setup);
+        return;
+    }
+    const size_t size = round16(sizeof(LightRec));
+    LightRec* r = reinterpret_cast<LightRec*>(queue::reserve(size));
+    r->h = {queue::kLight, uint32_t(size)};
+    r->setup = setup;
+    queue::commit(size);
+}
+
 uint8_t* g_draw_rec = nullptr;  // the record reserved by sink_vertex_storage(), for sink_draw()
 
-float* sink_vertex_storage(Primitive prim, uint32_t count, uint32_t stride) {
-    if (!g_two_stage) return renderer::vertex_storage(prim, count, stride);
+float* sink_vertex_storage(Primitive prim, uint32_t count, uint32_t stride, bool gpu_light) {
+    if (!g_two_stage) return renderer::vertex_storage(prim, count, stride, gpu_light);
     sink_snapshot();
     g_draw_rec = queue::reserve(round16(sizeof(DrawRec) + size_t(count) * stride * sizeof(float)));
     return reinterpret_cast<float*>(g_draw_rec + sizeof(DrawRec));
@@ -434,6 +459,7 @@ void sink_draw(const DrawCall& call) {
     r->prim = uint32_t(call.primitive);
     r->count = call.vertex_count;
     r->pad[0] = call.stride;
+    r->pad[1] = call.gpu_light ? 1 : 0;
     queue::commit(size);
 }
 
@@ -510,6 +536,7 @@ void gl_thread_handle(const queue::Header* h) {
             DrawCall call{Primitive(r->prim), r->count, reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(r) + sizeof(DrawRec))};
             call.retain = true;
             call.stride = r->pad[0];
+            call.gpu_light = r->pad[1] != 0;
             renderer::draw(call, s);
             break;
         }
@@ -518,6 +545,9 @@ void gl_thread_handle(const queue::Header* h) {
             break;
         case queue::kFlushCopies:
             renderer::flush_copies();
+            break;
+        case queue::kLight:
+            renderer::set_lighting(reinterpret_cast<const LightRec*>(h)->setup);
             break;
         case queue::kToken:
             write_token(reinterpret_cast<const TokenRec*>(h)->value);
@@ -546,7 +576,8 @@ uint64_t g_parse_first_ns = 0;  // the first feed after the last frame's end (GC
 // vertex checksum of a replay is the same. A draw that is traced, and a target without SSE2, use the one-vertex path.
 struct BlockCtx {
     const State* s;
-    bool ortho, lit, pmidx, any_texmidx, compact;
+    bool ortho, lit, pmidx, any_texmidx, compact, gpu_light;
+    uint32_t uv_base;  // where the texcoord sets start in a vertex: 12, or 18 with the view position and normal of a vertex the GPU lights
     float p[6], far_z, z_range;
     const LightingSetup* light;
     uint32_t ntexgens, base_pos_mtx, base_tex_mtx[8];
@@ -625,6 +656,15 @@ void process_block(const BlockCtx& c, const Block& b, int n) {
                 mn[v][k] = b.nrm[lane[v]][k];
             }
         transform_normal4(s.xf, n, pm, mn, nrm_view);
+        if (c.gpu_light) {
+            // The vertex shader lights it: the colours as decoded, then the view-space position and normal.
+            for (int v = 0; v < n; ++v) {
+                float* o = b.out[v];
+                std::memcpy(o + 4, b.col[v], sizeof b.col[v]);
+                std::memcpy(o + 12, vp[v], sizeof vp[v]);
+                std::memcpy(o + 15, nrm_view[v], sizeof nrm_view[v]);
+            }
+        } else {
         float* outs[4];
         float cols[4][2][4];
         for (int v = 0; v < 4; ++v) {
@@ -632,6 +672,7 @@ void process_block(const BlockCtx& c, const Block& b, int n) {
             std::memcpy(cols[v], b.col[lane[v]], sizeof cols[v]);
         }
         light_vertex4(*c.light, n, cols, vp, nrm_view, outs);
+        }
     } else {
         for (int v = 0; v < n; ++v) {
             float* shaded = b.out[v] + 4;
@@ -667,7 +708,7 @@ void process_block(const BlockCtx& c, const Block& b, int n) {
         _MM_TRANSPOSE4_PS(q0, q1, q2, q3);
         const __m128 uvs[4] = {q0, q1, q2, q3};
         for (int v = 0; v < n; ++v) {
-            float* uv = b.out[v] + 12 + i * 3;
+            float* uv = b.out[v] + c.uv_base + i * 3;
             _mm_storel_pi(reinterpret_cast<__m64*>(uv), uvs[v]);
             _mm_store_ss(uv + 2, _mm_movehl_ps(uvs[v], uvs[v]));
         }
@@ -734,6 +775,7 @@ private:
     // the ambient, material and channel control registers, not per vertex or per draw.
     LightingSetup light_;
     bool light_valid_ = false;
+    uint32_t light_gen_ = 0;  // counts the rebuilds of light_ (what the GL side was sent)
     uint32_t mat_words_[2] = {};
     float mat_cache_[2][4] = {};
     bool mat_valid_ = false;
@@ -1144,8 +1186,29 @@ private:
         const uint32_t ntexgens = std::min<uint32_t>(num_texgens, 8);
         // Compact vertices: only the texcoord sets the generators write (see kVertexHeadFloats).
         const bool compact = g_compact_vertices;
-        const uint32_t stride = compact ? uint32_t(kVertexHeadFloats) + 3 * ntexgens : uint32_t(kVertexFloats);
-        float* const vertices = sink_vertex_storage(prim, count, stride);
+        // The lighting state, once per draw that has any; a lit draw may be lit by the vertex shader (GCRECOMP_GPU_LIGHT): its vertices then carry
+        // the vertex colours as decoded and the view-space position and normal, 6 floats more.
+        static const bool g_simd = !std::getenv("GCRECOMP_GP_SIMD_LIGHT") || std::atoi(std::getenv("GCRECOMP_GP_SIMD_LIGHT")) != 0;  // =0: one vertex at a time (A/B)
+        const bool lit = ((s.xf[0x100E] | s.xf[0x100F] | s.xf[0x1010] | s.xf[0x1011]) & 2) != 0;
+        if (lit && !light_valid_) {
+            prepare_lighting(s.xf, light_);
+            light_valid_ = true;
+            ++light_gen_;
+        }
+        bool gpu_lit = false;
+        if (lit && g_gpu_light) {
+#ifdef GCRECOMP_PARSER_SSE2
+            gpu_lit = compact && g_simd && !tracing_frame() && !diag::g_trigger.capturing();  // the four-vertex block does it; a traced draw does not
+#endif
+            if (gpu_lit) {
+                ++g_stats.gpu_light_draws;
+                sink_lighting(light_, light_gen_);
+            } else {
+                ++g_stats.gpu_light_fallback_draws;
+            }
+        }
+        const uint32_t stride = (compact ? uint32_t(kVertexHeadFloats) + 3 * ntexgens : uint32_t(kVertexFloats)) + (gpu_lit ? 6u : 0u);
+        float* const vertices = sink_vertex_storage(prim, count, stride, gpu_lit);
 
         // Projection (XF 0x1020..0x1026).
         const float p0 = s.xf_float(0x1020), p1 = s.xf_float(0x1021), p2 = s.xf_float(0x1022),
@@ -1247,11 +1310,6 @@ private:
         for (int i = 0; i < 8; ++i)
             base_tex_mtx[i] = i < 4 ? (s.matidx_a >> (6 * (i + 1))) & 0x3F : (s.matidx_b >> (6 * (i - 4))) & 0x3F;
         // The normal only matters when one of the four channel controls (XF 0x100E..0x1011) has lighting enabled.
-        const bool lit = ((s.xf[0x100E] | s.xf[0x100F] | s.xf[0x1010] | s.xf[0x1011]) & 2) != 0;
-        if (lit && !light_valid_) {
-            prepare_lighting(s.xf, light_);
-            light_valid_ = true;
-        }
         // Indexed attribute arrays: the host address of each array once per draw (guest RAM is contiguous), not a
         // translation per vertex and attribute.
         const uint8_t* array_ptr[16];
@@ -1285,7 +1343,6 @@ private:
             for (int i = 0; i < 4; ++i) unlit_source[c][i] = ((i < 3 ? cc : ac) & 1) ? &color_store[c][i] : &mat_color[c][i];
         }
         uint32_t tex_mtx_own[8];
-        static const bool g_simd = !std::getenv("GCRECOMP_GP_SIMD_LIGHT") || std::atoi(std::getenv("GCRECOMP_GP_SIMD_LIGHT")) != 0;  // =0: one vertex at a time (A/B)
 #ifdef GCRECOMP_PARSER_SSE2
         const bool fast = !trace && g_simd;
         BlockCtx bc;
@@ -1298,6 +1355,8 @@ private:
             bc.pmidx = l.pmidx;
             bc.any_texmidx = any_texmidx;
             bc.compact = compact;
+            bc.gpu_light = gpu_lit;
+            bc.uv_base = gpu_lit ? 18u : 12u;
             bc.p[0] = p0, bc.p[1] = p1, bc.p[2] = p2, bc.p[3] = p3, bc.p[4] = p4, bc.p[5] = p5;
             bc.far_z = far_z;
             bc.z_range = z_range;
@@ -1529,7 +1588,8 @@ private:
         }
         DrawCall call{prim, count, vertices};
         call.stride = stride;
-        if (g_hash_vertices) hash_draw(prim, count, call.vertices, stride);
+        call.gpu_light = gpu_lit;
+        if (g_hash_vertices) hash_draw(prim, count, call.vertices, stride, gpu_lit);
         sink_draw(call);
     }
 };
@@ -1545,6 +1605,7 @@ void reset() {
     g_state.bp[0xFE] = 0xFFFFFF;
     g_stats = Stats{};
     g_frames = 0;
+    g_light_sent_gen = ~0u;  // the lighting state is sent again
     g_parser = Parser{};
     g_vertex_hash = 0xcbf29ce484222325ull;
 }
