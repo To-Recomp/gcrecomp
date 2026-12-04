@@ -70,7 +70,8 @@ extern bool g_graphics;
 // The render thread (gp_pipeline.h). start_pipeline() takes the GL context from the calling thread and gives it to the new
 // thread; stop_pipeline() waits for the stream to drain and takes it back. While it runs, feed() only queues the bytes and
 // everything the parser and the renderer do happens on the render thread: wait with sync_pipeline() before reading the state.
-bool start_pipeline(size_t ring_bytes);
+// stages: 1 = one render thread does everything, 2 = a parse thread and a GL thread.
+bool start_pipeline(size_t ring_bytes, int stages = 1);
 void stop_pipeline();
 void sync_pipeline();
 // Runs fn(arg) on the render thread after the commands fed so far (at once, on this thread, without a render thread).

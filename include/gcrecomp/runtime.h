@@ -269,7 +269,7 @@ struct Memory {
     // Host-side backing buffer for emulated RAM
     uint8_t* ram = nullptr;
     // Hardware register space (absorbs reads/writes to 0xCC000000-0xCC00FFFF)
-    uint8_t hw_regs[HW_REG_SIZE] = {};
+    alignas(8) uint8_t hw_regs[HW_REG_SIZE] = {};
 
     // Allocate the backing buffer. Defaults to 24 MB (standard GameCube).
     // Pass a larger size for Triforce (48 MB) or other variants.

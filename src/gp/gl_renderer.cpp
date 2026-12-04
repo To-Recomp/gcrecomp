@@ -54,6 +54,7 @@ constexpr int kEfbHeight = 528;
 SDL_Window* g_window = nullptr;
 SDL_GLContext g_context = nullptr;
 int g_window_w = 0, g_window_h = 0;
+uint64_t g_presented = 0;  // frames presented, counted by the thread that draws (the parser's g_frames may be ahead of it)
 bool g_closed = false;
 std::mutex g_overlay_mutex;                 // the overlay (Dear ImGui) is fed events by the window thread and drawn by the render thread
 std::atomic<int> g_want_swap{-1};           // the swap interval the settings ask for (applied by whoever owns the GL context)
@@ -583,7 +584,7 @@ void read_guard_hit(uint32_t off, uint32_t len) {
         // Another thread (the guest's) reads bytes of a copy the render thread has not written yet: it writes them, in order
         // after the commands that made the copy.
         uint32_t a[2] = {off, len};
-        gcrecomp::gp::pipeline::run_sync(&flush_overlapping_on_render_thread, a);
+        gcrecomp::gp::run_on_render_thread(&flush_overlapping_on_render_thread, a);
         return;
     }
     if (std::this_thread::get_id() != g_gl_thread) {
@@ -764,12 +765,12 @@ GLuint texture_for_map(const State& s, int map) {
         return v && !std::strcmp(v, "always");
     }();
     constexpr uint64_t kRevalidateFrames = 120;
-    if (always || t.pictures.size() == 0 || t.clock == 0 || g_frames - t.hash_frame >= kRevalidateFrames ||
+    if (always || t.pictures.size() == 0 || t.clock == 0 || g_presented - t.hash_frame >= kRevalidateFrames ||
         g_mem.written_since(addr, uint32_t(bytes), t.clock)) {
         t.data_hash = hash_bytes(src, bytes);
         ++g_render_stats.tex_validations;
         g_render_stats.tex_validated_bytes += bytes;
-        t.hash_frame = g_frames;
+        t.hash_frame = g_presented;
     }
     t.clock = g_mem.advance_clock();
     if (indexed) {
@@ -796,7 +797,7 @@ GLuint texture_for_map(const State& s, int map) {
         };
         static const bool trace_tex = std::getenv("GP_TRACE_TEX") != nullptr;
         if (trace_tex)
-            std::fprintf(stderr, "[TEX] frame %llu decode map=%d addr=%06X fmt=%X %ux%u levels=%u %s data=%08X palette=%08X\n", (unsigned long long)g_frames, map, addr, fmt, w, h,
+            std::fprintf(stderr, "[TEX] frame %llu decode map=%d addr=%06X fmt=%X %ux%u levels=%u %s data=%08X palette=%08X\n", (unsigned long long)g_presented, map, addr, fmt, w, h,
                          levels, !t.decoded ? "new" : t.decoded_data != t.data_hash ? "data changed" : "palette changed", unsigned(t.data_hash), unsigned(tlut));
         flush_batch(kWhyTexture);  // queued draws may sample the picture this replaces
         t.decoded = true;
@@ -815,7 +816,7 @@ GLuint texture_for_map(const State& s, int map) {
             // A texture is written once per (address, format, size): a movie re-uploading into one buffer is dumped once.
             static std::unordered_map<uint64_t, bool> seen;
             const uint64_t key = (uint64_t(addr) << 32) ^ (uint64_t(fmt) << 28) ^ (uint64_t(w) << 14) ^ h;
-            if (dumped < max_dump && long(g_frames) >= after && seen.emplace(key, true).second) {
+            if (dumped < max_dump && long(g_presented) >= after && seen.emplace(key, true).second) {
                 char path[512];
                 std::snprintf(path, sizeof(path), "%s/tex_%02d_fmt%X_%ux%u_%06X.ppm", dir, dumped++, fmt, w, h, addr);
                 if (FILE* f = std::fopen(path, "wb")) {
@@ -1499,7 +1500,7 @@ void flush_copies() {
     // A sync point: write the copies the GPU has finished, and any that is two frames old. The others stay pending: a read of their
     // bytes by the CPU is caught by the read guard (Memory::read_guard_hook) and writes them then.
     for (size_t i = 0; i < g_pending.size();) {
-        const GLenum r = g_frames - g_pending[i].frame >= 2 ? GL_ALREADY_SIGNALED : glClientWaitSync(g_pending[i].fence, 0, 0);
+        const GLenum r = g_presented - g_pending[i].frame >= 2 ? GL_ALREADY_SIGNALED : glClientWaitSync(g_pending[i].fence, 0, 0);
         if (r == GL_ALREADY_SIGNALED || r == GL_CONDITION_SATISFIED) flush_pending_at(i);
         else ++i;
     }
@@ -2010,7 +2011,7 @@ static bool copy_to_gpu(const EfbCopyParams& p, uint32_t addr, uint32_t extent) 
     glBufferData(GL_PIXEL_PACK_BUFFER, GLsizeiptr(size_t(p.w) * p.h * 4), nullptr, GL_STREAM_READ);
     glReadPixels(p.x, kEfbHeight - (p.y + p.h), p.w, p.h, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
     glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-    g_pending.push_back({pbo, glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0), p, addr, slot, g_frames});
+    g_pending.push_back({pbo, glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0), p, addr, slot, g_presented});
     update_read_guard();
     ++g_render_stats.efb_gpu_copies;
     return true;
@@ -2163,6 +2164,7 @@ void copy_efb(const CopyRequest& r, const State& s) {
         glClearDepth((z & 0xFFFFFF) / 16777215.0);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     }
+    if (r.to_xfb) ++g_presented;
 }
 
 // Applies what the settings say to the window, the swap interval, the stick dead zone and, once the game has

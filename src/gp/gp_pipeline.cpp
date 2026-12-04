@@ -68,7 +68,7 @@ struct Ring {
 } g;
 
 void consumer_loop() {
-    g.hooks.acquire();
+    if (g.hooks.acquire) g.hooks.acquire();
     int idle_rounds = 0;
     auto last_idle = Clock::now();
     for (;;) {
@@ -116,13 +116,13 @@ void consumer_loop() {
         const auto now = Clock::now();
         if (now - last_idle >= std::chrono::milliseconds(4)) {
             last_idle = now;
-            g.hooks.idle();
+            if (g.hooks.idle) g.hooks.idle();
         }
         for (int i = 0; i < 200 && g.head.load(std::memory_order_relaxed) == head && !g.rq_pending.load(std::memory_order_relaxed); ++i) cpu_relax();
         if (g.head.load(std::memory_order_relaxed) == head && !g.rq_pending.load(std::memory_order_relaxed))
             std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
-    g.hooks.release();
+    if (g.hooks.release) g.hooks.release();
 }
 
 }  // namespace

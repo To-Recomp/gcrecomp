@@ -12,9 +12,9 @@ namespace gcrecomp::gp::pipeline {
 
 struct Hooks {
     void (*consume)(const uint8_t* data, size_t n);  // the parser: called on the render thread, in stream order
-    void (*acquire)();                               // the render thread starts: make the GL context current here
-    void (*release)();                               // the render thread ends: let go of the GL context
-    void (*idle)();                                  // now and then while there is nothing to do (a few ms at most)
+    void (*acquire)();                               // the thread starts: make the GL context current here (may be null)
+    void (*release)();                               // the thread ends: let go of the GL context (may be null)
+    void (*idle)();                                  // now and then while there is nothing to do, a few ms at most (may be null)
 };
 
 // Starts the render thread. `ring_bytes` is rounded up to a power of two. False when already running.
