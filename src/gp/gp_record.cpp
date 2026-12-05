@@ -243,6 +243,10 @@ bool replay(const char* path, int loops, bool hash, bool verify) {
                     double(after.readback_ns - before.readback_ns) * 1e-6 / fr, double(stats().vertices) / fr);
         auto per = [&](uint64_t RenderStats::*m) { return double(after.*m - before.*m) / fr; };
         std::printf("        cpu per frame: feeding thread %.2f ms, whole process %.2f ms (%s)\n", main_cpu * 1e3 / fr, proc_cpu * 1e3 / fr, queue::active() ? "parse thread + GL thread" : pipeline::active() ? "render thread" : "one thread");
+        if (stats().gpu_xform_draws || stats().gpu_xform_fallback_draws)
+            std::printf("        GPU transform: %.0f draws/frame transformed by the shader, %.0f on the CPU path (per-vertex matrix index %.0f, per-vertex texture matrix index %.0f, primitive %.0f, other %.0f)\n",
+                        double(stats().gpu_xform_draws) / fr, double(stats().gpu_xform_fallback_draws) / fr, double(stats().gpu_xform_fb_matrix_index) / fr,
+                        double(stats().gpu_xform_fb_tex_matrix_index) / fr, double(stats().gpu_xform_fb_primitive) / fr, double(stats().gpu_xform_fb_other) / fr);
         if (hash || verify) std::printf("        vertex hash %016llx\n", (unsigned long long)vertex_hash());
         if (verify) {
             if (loop == 0) {

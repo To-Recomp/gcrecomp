@@ -522,8 +522,8 @@ signed or clamped diffuse, the two clamps, material and ambient sources). The ve
   without FMA contraction), `min`/`max` on NaN (the CPU selects reproduce `std::min`/`std::max`; a GPU `max` may return the other operand), and the
   vertex shader's linear interpolation of the colour is the same as before. There is no 8-bit quantisation of the lit colour on either path (the CPU
   path keeps the colours as floats up to the fragment shader). On the radeonsi test machine no difference was measured.
-* Checking: `tools/gpu-light-compare.sh build/gp_replay scene.gprec [every] [outdir]` renders a recording with the CPU lighting (the reference) and with the flag
-  (threads 0, 1, 2) and `tools/frames-diff.py` compares the frames: maximum channel difference, mean absolute difference, share of pixels that differ and
+* Checking: `tools/gpu-compare.sh build/gp_replay scene.gprec [every] [outdir]` (`GPU_COMPARE_FLAGS=GCRECOMP_GPU_LIGHT=1`, the default) renders a recording
+  with the CPU lighting (the reference) and with the flag (threads 0, 1, 2) and `tools/frames-diff.py` compares the frames: maximum channel difference, mean absolute difference, share of pixels that differ and
   that differ by more than 2 steps, the worst frames (difference pictures into outdir, never committed). Acceptance: no channel more than 4 steps off, at
   most 0.1% of the pixels more than 2 steps off, mean difference at most 0.02. `tests/gp_lighting_golden_test.cpp` compares the shader's arithmetic on the
   packed uniforms with `light_vertex` (bit for bit); `tests/gp_render_check.cpp` (needs GL, not in ctest) lights a triangle in the shader and on the CPU
@@ -533,6 +533,59 @@ signed or clamped diffuse, the two clamps, material and ambient sources). The ve
   3992 -> 3591 instructions, 2125 -> 1953 cycles; GL draw calls 60 000 -> 73 000 a second, GL thread +27% (uniform uploads, more batches); GPU time of a
   frame 1.29 -> 1.30 ms. Live, microseconds per draw, flag off / on: parse 0.268 / 0.234 (all cores), 0.356 / 0.311 (two cores with SMT siblings);
   GL thread 0.150 / 0.157 and 0.187 / 0.191; process CPU 71% / 68% and 91% / 84% in the battle; 60 fps both ways.
+
+## Transform on the GPU (`GCRECOMP_GPU_XFORM=1`, experimental, off by default)
+
+With the flag the parse thread only *decodes* a vertex (position, normal, the two colours, the texcoord sets the texgens read, the vertex's own matrix
+index) and the vertex shader does the rest: model-view, projection, the depth mapping, the normal matrix, the lighting (the flag includes
+`GCRECOMP_GPU_LIGHT=1`: lighting needs the transformed position, so lit and unlit draws are all lit by the shader) and the texgens. The default path is
+unchanged (same vertex hash, same frames, same goldens).
+
+* **The vertex** of a transformed draw is 12 floats (decoded position, the index of the draw's constants in the position's w, two colours) + 3 for a normal
+  + 2 per texcoord set read + 1 for a matrix index (`DrawCall::xform`, `layout()`: 54 vertex arrays in all). That is about the size of the CPU path's
+  vertex (compact, 15 + 3 per texgen floats): a one-texgen lit draw 17 floats against 18 (CPU) or 21 (GPU light only).
+* **The constants** of a draw (`xform_constants()`, `DrawCall::xdata`): the position matrix and normal matrix of the draw's base index, the projection (p0..p5,
+  perspective or orthographic), the far/range of the viewport depth mapping, and per texgen its row, projectivity and the three rows of its matrix; 9 + 4 per
+  texgen vec4s. They travel in the draw's queue record, the GL thread copies them into a persistent mapped ring read as a buffer texture
+  (`samplerBuffer`, unit 15, GLSL 3.30 `texelFetch`) and writes each vertex's index into slot 3 of the vertices in the batch (in cached memory, before
+  the one copy to the GL buffer). A matrix change is therefore no GL state: nothing is flushed for it.
+* **The matrix palette**: 73-80% of the draws of the late-game scenes have a per-vertex matrix index (skinned characters). The parser tracks writes to the
+  XF matrix memory (words 0..263 and the normal matrices 0x400..) and sends the 92 vec4s of palette with the first draw that needs it after a write
+  (`DrawCall::new_palette`); the GL thread keeps the last palette and copies it into a batch once for the draws of the batch that read it. The vertex
+  carries its 6-bit index.
+* **Draws that stay on the CPU path** (`gpuxform_fallback_draws`, with the reasons `gpuxform_fb_tex_matrix_index`, `_primitive`, `_other`; the replay prints
+  them too): per-vertex texture matrix indices, lines and points (drawn at once, not batched), a traced draw, full vertices (`GCRECOMP_GP_COMPACT=0`). The
+  flag is off when the GL context cannot do it (the `[GL]` line says why): no persistent mapped buffers, no early-fragment-test program (an early-Z group
+  needs the clip-space boxes of its draws, which the CPU computes), no `glTexBuffer`, `GP_DRAW_MERGE=0`, a buffer texture under 2M texels. Nothing is
+  clipped on either path (GL clips against w); a vertex with w <= 0 behaves as before.
+* **Exactness**: the shader repeats the parser's operations in the same order. The compiler could change the result in three places, and two are handled:
+  a multiply-add fused into an FMA (the CPU code has none) and the division. `precise` (GL_ARB_gpu_shader5; the shader is also built without it when the
+  extension is missing, then fused operations may move a depth value by a step) stops the fusing; the division is the one that mattered: radeonsi divides by
+  multiplying with a hardware reciprocal, which is off by an ulp, and the depth division by 16777215 was then one 24-bit step too high in 64-88% of the
+  pixels (invisible in the picture, but a decal drawn by the shader over a surface drawn by the CPU path would z-fight where it lands behind). `xdiv()` corrects the driver's quotient with the exact residual (`fma`), which gives the CPU's correctly rounded result: after it depth and colour are
+  bit-identical on radeonsi (below). The normalisation of the normal and the lights' divisions (`light_factor`) still use the GPU's division: not bit-exact
+  on another GPU (an ulp in a colour; as for the GPU lighting). The texgen arithmetic has no division. A GPU that computes `a * b + c` differently from
+  two roundings, or `fma` not exactly, can differ by a step in depth: use `tools/gpu-compare.sh` on it.
+* **Checking**: `GPU_COMPARE_FLAGS=GCRECOMP_GPU_XFORM=1 tools/gpu-compare.sh build/gp_replay scene.gprec [every] [outdir]` renders a recording with the
+  defaults (the reference) and with the flag in threads 0, 1 and 2 (`GPU_COMPARE_REF` / `GPU_COMPARE_THREADS` / `GPU_COMPARE_DIFF` change what is compared)
+  with `GP_SHOT_DEPTH=1`, which writes the EFB's depth buffer (24 bits a pixel, before the copy clears it) next to every frame; `tools/frames-diff.py` compares
+  the pictures (maximum channel difference, mean, pixels differing, pixels differing by more than 2, worst frames) and the depth buffers (maximum difference
+  in 24-bit steps, mean over the drawn pixels, share of pixels differing by 1, 16, 256, 4096 steps). Acceptance, on the picture: no channel more than 4
+  steps off, at most 0.1% of the pixels more than 2 steps off, mean at most 0.02 (a single EFB pixel on a triangle edge can flip to the neighbour polygon
+  on another GPU; loosen `GPU_COMPARE_DIFF="--max-diff 255 --over2 0.005 --mean 0.002"` and look at the difference pictures). The depth is reported, not a
+  criterion: bit-identical is what to expect with the correction above. `tests/gp_xform_check.cpp` (needs GL, not in ctest: `SDL_VIDEO_DRIVER=offscreen
+  ./gp_xform_check`) draws random triangles under random matrices, projections (perspective with the game's lens and orthographic), depth mappings and
+  per-vertex matrix indices (with a palette sent once and kept) with the parser's arithmetic and with the shader, and compares the depth buffers pixel by
+  pixel (worst difference, share of pixels where the shader lands behind / at / in front, repeat draws equal); the texgen results are covered by the frames.
+* **Measured** (Ryzen 7 9800X3D, RX 7800 XT, Mesa 26.2, Zig build, the scripted battle and the results screen): the 40 recorded frames of both scenes are
+  bit-identical, pictures and depth buffers (max difference 0, in threads 0, 1 and 2); `gp_xform_check` worst depth difference 0 steps, 100% equal, in the three
+  modes. All draws of both scenes are transformed (0 fallbacks). Replay, one thread, per draw (battle; results in brackets), flag off / GPU lighting only /
+  transform: instructions 3991 / 3466 / 3283 (3723 / 3651 / 3223), cycles 2187 / 2019 / 1696 (2140 / 1978 / 1694); the parse-side phases (command stream, decode,
+  transform, lighting) 1447 / 1232 / 839 cycles, the GL thread's flush 3 / 3 / 31, GL draw calls 159 / 162 / 164 a frame (results 295 / 298 / 300).
+  Live, microseconds per draw in the heavy seconds (about 10 000 draws a frame), off / GPU lighting / transform: parse 0.268 / 0.244 / 0.179 on all cores,
+  0.373 / 0.332 / 0.250 on two cores with their SMT siblings; GL thread 0.161 / 0.162 / 0.183 and 0.176 / 0.187 / 0.216; process CPU 69 / 66 / 60% and
+  85 / 80 / 75%; GL draw calls a frame 305 / 316 / 272; 60 fps in all six runs. The GL thread's share grows (copying the constants, patching the vertices' index,
+  a few more batches); the parse thread's share falls by a third.
 
 ## Watching a game you are playing: `tools/perf-watch.py`
 

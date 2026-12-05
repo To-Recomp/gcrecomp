@@ -18,7 +18,7 @@ import tempfile
 
 PHASES = collections.OrderedDict([
     ("parse: command stream, registers, state", r"Parser::parse_one|feed_now|gp::feed|Parser::feed|sink_|queue::|pipeline::|record::"),
-    ("parse: vertex decode (Parser::draw, decoders)", r"Parser::draw|decode_comps|read_color|read_comps"),
+    ("parse: vertex decode (Parser::draw, decoders)", r"Parser::draw|decode_comps|read_color|read_comps|xform_constants"),
     ("parse: transform, texgen, depth (four vertices at a time)", r"process_block|finish_depth"),
     ("parse: lighting (light_vertex*, transform_normal*)", r"light_vertex|transform_normal|light_factor"),
     ("GL thread: state, textures, batching", r"renderer::draw|apply_|texture_for_map|batch_add|bind_unit|hash_bytes|CopyTracker|written_since|effective_min|mip_chain|upload"),

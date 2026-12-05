@@ -36,7 +36,7 @@ bool init(int, int, const char*, int) { return true; }
 void shutdown() {}
 void flush_copies() { g_flushes.fetch_add(1); }
 void set_lighting(const LightingSetup&) {}
-float* vertex_storage(Primitive, uint32_t count, uint32_t stride, bool) {
+float* vertex_storage(Primitive, uint32_t count, uint32_t stride, int) {
     static std::vector<float> storage;
     storage.resize(size_t(count) * stride);
     return storage.data();

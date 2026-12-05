@@ -142,9 +142,10 @@ int g_shot_count = 0;
 
 GLuint g_fbo = 0, g_color = 0, g_depth = 0;
 GLuint g_vao = 0, g_vbo = 0, g_program = 0;
-GLuint g_vao_layout[18] = {};  // vertex arrays by the number of texcoord sets a vertex carries (DrawCall::ntex); g_vao is the full one
+GLuint g_vao_layout[54] = {};  // vertex arrays by the number of texcoord sets a vertex carries (DrawCall::ntex); g_vao is the full one
 int g_layout = 8;             // the one bound: texcoord sets, plus 9 for a vertex with the view position and normal of GCRECOMP_GPU_LIGHT
 bool g_gpu_light_wanted = false;
+bool g_gpu_xform_wanted = false;  // GCRECOMP_GPU_XFORM=1 and the renderer can do it (see init)
 // The same shader with early fragment tests (GL_ARB_shader_image_load_store): the depth test AND the depth write happen before the shader, so a
 // fragment it discards has written its depth: GX's "Z compare before texturing" with an alpha test, in one pass (0: not available, the draw is
 // replayed depth-only instead, see flush_batch). g_active is the program in use.
@@ -218,7 +219,9 @@ struct MappedRing {
         for (int s = seg_of(from); s < cur && s <= last; ++s) put_fence(s);
     }
 };
-MappedRing g_vring, g_iring;
+float g_palette[kXformPaletteVec4 * 4] = {};  // the last palette a transformed draw brought (DrawCall::new_palette)
+MappedRing g_vring, g_iring, g_dring;  // g_dring: the constants of transformed draws (a buffer texture)
+GLuint g_dbuf = 0, g_dtex = 0;
 bool g_efb_bound = false;  // GL_FRAMEBUFFER is the EFB framebuffer (draw() binds it lazily; EFB copies unbind it)
 uint64_t g_indirect_draws = 0;
 // How often the game used the features that are only visible on screen, reported at shutdown.
@@ -254,6 +257,7 @@ void main() {
 // the arithmetic of light_vertex() in the same order (lighting.cpp). The vertex carries the vertex colours as they were decoded, the
 // view-space position and normal.
 const char* kVertexShaderLit = R"(#version 330 core
+#extension GL_ARB_gpu_shader5 : enable
 layout(location = 0) in vec4 a_pos;
 layout(location = 1) in vec4 a_c0;
 layout(location = 2) in vec4 a_c1;
@@ -267,7 +271,9 @@ layout(location = 9) in vec3 a_uv6;
 layout(location = 10) in vec3 a_uv7;
 layout(location = 11) in vec3 a_view;
 layout(location = 12) in vec3 a_nrm;
-uniform int u_gpu_light;
+layout(location = 13) in float a_pmidx;  // GCRECOMP_GPU_XFORM: the vertex's own matrix index (a draw with a palette)
+uniform int u_gpu_light;   // 0: the colours are the vertex's, 1: lit here, 2: transformed and lit here (GCRECOMP_GPU_XFORM)
+uniform samplerBuffer u_dtex;  // the constants of the draws of a batch (DrawCall::xdata)
 uniform int u_nfactors;
 uniform vec4 u_fa[128];
 uniform vec4 u_lcolor[8];
@@ -280,6 +286,14 @@ out vec4 v_c1;
 out vec3 v_uv[8];
 float g_factor[32];
 float dot3(vec3 a, vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+// a / b rounded as the CPU's division is (radeonsi divides by multiplying with a hardware reciprocal, which is up to an ulp off: depth values
+// then differ from the CPU path's by a step in most pixels). The residual of the driver's quotient is exact (fma) and corrects it.
+float xdiv(float a, float b) {
+    precise float q = a / b;
+    precise float r = fma(-q, b, a);
+    return fma(r, 1.0 / b, q);
+}
+float dword(int at, int k) { return texelFetch(u_dtex, at + (k >> 2))[k & 3]; }  // word k of the vec4s from `at`
 float clamp01(float v) { return min(max(v, 0.0), 1.0); }
 float light_factor(int f, vec3 pos, vec3 nrm) {
     vec4 A = u_fa[4 * f], K = u_fa[4 * f + 1];
@@ -331,6 +345,74 @@ vec4 lit_channel(int ch, vec4 vc) {
     return result;
 }
 void main() {
+    if (u_gpu_light == 2) {
+        // What the parser does to a vertex (Parser::draw): model-view, projection, the depth mapping, the normal, the texgens; the
+        // operations in the same order.
+        int d = int(a_pos.w + 0.5);
+        vec3 p = a_pos.xyz;
+        vec4 P0 = texelFetch(u_dtex, d + 6), P1 = texelFetch(u_dtex, d + 7), F = texelFetch(u_dtex, d + 8);
+        bool pm = F.w >= 0.0;  // the matrices are the vertex's own from the palette (F.w: where the palette is)
+        int pal = int(F.w + 0.5), pi = int(a_pmidx + 0.5);
+        vec4 m0, m1, m2;
+        if (pm) { m0 = texelFetch(u_dtex, pal + pi); m1 = texelFetch(u_dtex, pal + pi + 1); m2 = texelFetch(u_dtex, pal + pi + 2); }
+        else { m0 = texelFetch(u_dtex, d); m1 = texelFetch(u_dtex, d + 1); m2 = texelFetch(u_dtex, d + 2); }
+        precise vec3 view = vec3(m0.x * p.x + m0.y * p.y + m0.z * p.z + m0.w,
+                         m1.x * p.x + m1.y * p.y + m1.z * p.z + m1.w,
+                         m2.x * p.x + m2.y * p.y + m2.z * p.z + m2.w);
+        precise float cx, cy, cz, cw;
+        if (F.x != 0.0) {
+            cx = P0.x * view.x + P0.y;
+            cy = P0.z * view.y + P0.w;
+            cz = P1.x * view.z + P1.y;
+            cw = 1.0;
+        } else {
+            cx = P0.x * view.x + P0.y * view.z;
+            cy = P0.z * view.y + P0.w * view.z;
+            cz = P1.x * view.z + P1.y;
+            cw = -view.z;
+        }
+        precise float zgc = 0.0;
+        if (cw != 0.0) zgc = xdiv(cz, cw);
+        precise float depth = xdiv(P1.z + zgc * P1.w, F.z);
+        precise float zc = (2.0 * depth - 1.0) * cw;
+        gl_Position = vec4(cx, cy, zc, cw);
+        if (u_nfactors > 0) {
+            vec3 r0, r1, r2;  // the rows of the normal matrix
+            if (pm) {
+                int w = (pi & 31) * 3;  // XF 0x400 + w: three rows of three words
+                r0 = vec3(dword(pal + 66, w), dword(pal + 66, w + 1), dword(pal + 66, w + 2));
+                r1 = vec3(dword(pal + 66, w + 3), dword(pal + 66, w + 4), dword(pal + 66, w + 5));
+                r2 = vec3(dword(pal + 66, w + 6), dword(pal + 66, w + 7), dword(pal + 66, w + 8));
+            } else {
+                r0 = texelFetch(u_dtex, d + 3).xyz; r1 = texelFetch(u_dtex, d + 4).xyz; r2 = texelFetch(u_dtex, d + 5).xyz;
+            }
+            vec3 t = vec3(r0.x * a_nrm.x + r0.y * a_nrm.y + r0.z * a_nrm.z,
+                          r1.x * a_nrm.x + r1.y * a_nrm.y + r1.z * a_nrm.z,
+                          r2.x * a_nrm.x + r2.y * a_nrm.y + r2.z * a_nrm.z);
+            float len = sqrt(dot3(t, t));
+            if (len > 0.0) { t.x /= len; t.y /= len; t.z /= len; }
+            for (int f = 0; f < u_nfactors; ++f) g_factor[f] = light_factor(f, view, t);
+        }
+        v_c0 = lit_channel(0, a_c0);
+        v_c1 = lit_channel(1, a_c1);
+        vec2 st[8] = vec2[8](a_uv0.xy, a_uv1.xy, a_uv2.xy, a_uv3.xy, a_uv4.xy, a_uv5.xy, a_uv6.xy, a_uv7.xy);
+        int nt = int(F.y + 0.5);
+        for (int i = 0; i < 8; ++i) {
+            if (i >= nt) { v_uv[i] = vec3(0.0, 0.0, 1.0); continue; }
+            int g = d + 9 + 4 * i;
+            vec4 desc = texelFetch(u_dtex, g);
+            vec4 r0 = texelFetch(u_dtex, g + 1), r1 = texelFetch(u_dtex, g + 2), r2 = texelFetch(u_dtex, g + 3);
+            int row = int(desc.x + 0.5);
+            vec4 src = vec4(0.0, 0.0, 1.0, 1.0);
+            if (row == 0) src = vec4(p, 1.0);
+            else if (row >= 5 && row < 13) src = vec4(st[row - 5], 1.0, 1.0);
+            float u = r0.x * src.x + r0.y * src.y + r0.z * src.z + r0.w * src.w;
+            float v = r1.x * src.x + r1.y * src.y + r1.z * src.z + r1.w * src.w;
+            float w = desc.y != 0.0 ? r2.x * src.x + r2.y * src.y + r2.z * src.z + r2.w * src.w : 1.0;
+            v_uv[i] = vec3(u, v, w);
+        }
+        return;
+    }
     gl_Position = a_pos;
     if (u_gpu_light != 0) {
         for (int f = 0; f < u_nfactors; ++f) g_factor[f] = light_factor(f, a_view, a_nrm);
@@ -1501,8 +1583,25 @@ void write_screenshot() {
         write_ppm(path, px);
     }
     if (periodic) {
-        std::snprintf(path, sizeof(path), "%s/frame_%04d.ppm", g_shot_dir, g_shot_count++);
+        std::snprintf(path, sizeof(path), "%s/frame_%04d.ppm", g_shot_dir, g_shot_count);
         write_ppm(path, px);
+        // GP_SHOT_DEPTH=1: the EFB's depth buffer (24 bits a pixel, bottom row first) next to the picture: frame_NNNN.depth, "D24 w h\n" then
+        // w * h little-endian uint32. tools/frames-diff.py compares them (the depth the draws left, before the copy clears it).
+        static const bool shot_depth = std::getenv("GP_SHOT_DEPTH") != nullptr && std::atoi(std::getenv("GP_SHOT_DEPTH")) != 0;
+        if (shot_depth) {
+            std::vector<uint32_t> depth(size_t(kEfbWidth) * kEfbHeight);
+            glPixelStorei(GL_PACK_ALIGNMENT, 4);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, g_fbo);
+            glReadPixels(0, 0, kEfbWidth, kEfbHeight, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, depth.data());
+            for (uint32_t& d : depth) d >>= 8;
+            std::snprintf(path, sizeof(path), "%s/frame_%04d.depth", g_shot_dir, g_shot_count);
+            if (FILE* f = std::fopen(path, "wb")) {
+                std::fprintf(f, "D24 %d %d\n", kEfbWidth, kEfbHeight);
+                std::fwrite(depth.data(), sizeof(uint32_t), depth.size(), f);
+                std::fclose(f);
+            }
+        }
+        ++g_shot_count;
     }
 }
 
@@ -1566,11 +1665,27 @@ bool init(int window_w, int window_h, const char* screenshot_dir, int max_screen
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
     const char* gpu_env = std::getenv("GCRECOMP_GPU_LIGHT");
-    g_gpu_light_wanted = gpu_env && std::atoi(gpu_env) != 0;
+    const char* xform_env = std::getenv("GCRECOMP_GPU_XFORM");
+    g_gpu_xform_wanted = xform_env && std::atoi(xform_env) != 0;
+    g_gpu_light_wanted = (gpu_env && std::atoi(gpu_env) != 0) || g_gpu_xform_wanted;  // transforming implies lighting here
     GLuint vs = compile(GL_VERTEX_SHADER, g_gpu_light_wanted ? kVertexShaderLit : kVertexShader);
+    if (!vs && g_gpu_xform_wanted) {
+        // No GL_ARB_gpu_shader5 (`precise`, fma): the same shader with ordinary arithmetic; the compiler may then fuse the multiplications and
+        // additions of the transform (depth values a step or two off, see docs/BENCHMARK.md).
+        std::string src = kVertexShaderLit;
+        auto drop = [&src](const char* what, const char* with) {
+            for (size_t at; (at = src.find(what)) != std::string::npos;) src.replace(at, std::strlen(what), with);
+        };
+        drop("#extension GL_ARB_gpu_shader5 : enable\n", "");
+        drop("precise ", "");
+        drop("fma(-q, b, a)", "0.0");
+        drop("fma(r, 1.0 / b, q)", "q");
+        std::fprintf(stderr, "[GL] the transform shader without GL_ARB_gpu_shader5\n");
+        vs = compile(GL_VERTEX_SHADER, src.c_str());
+    }
     if (!vs && g_gpu_light_wanted) {
-        std::fprintf(stderr, "[GL] the lighting vertex shader did not build: GCRECOMP_GPU_LIGHT off\n");
-        g_gpu_light_wanted = false;
+        std::fprintf(stderr, "[GL] the lighting vertex shader did not build: GCRECOMP_GPU_LIGHT and GCRECOMP_GPU_XFORM off\n");
+        g_gpu_light_wanted = g_gpu_xform_wanted = false;
         vs = compile(GL_VERTEX_SHADER, kVertexShader);
     }
     const GLuint fs = compile(GL_FRAGMENT_SHADER, kFragmentShader);
@@ -1610,6 +1725,7 @@ bool init(int window_w, int window_h, const char* screenshot_dir, int max_screen
             l.cmat = glGetUniformLocation(prog, "u_cmat");
             l.camb = glGetUniformLocation(prog, "u_camb");
             l.clf = glGetUniformLocation(prog, "u_clf");
+            glUniform1i(glGetUniformLocation(prog, "u_dtex"), 15);
         }
         for (int m = 0; m < 8; ++m) {
             char name[16];
@@ -1756,10 +1872,43 @@ bool init(int window_w, int window_h, const char* screenshot_dir, int max_screen
     // One vertex array per number of texcoord sets in a vertex: the vertex is the clip position, two colours and that many sets
     // (DrawCall::stride); the attributes of the sets that are not there stay disabled, and GL gives them the constant (0, 0, 1) the full
     // vertex held. g_vao_layout[8] is the full vertex (and g_vao).
+    // GCRECOMP_GPU_XFORM: the buffer texture the vertex shader reads the constants of the draws from. It needs the persistent rings (the
+    // vertices get the index of their constants when they are copied), the early-fragment-test program (an early-Z group needs the
+    // vertices' clip boxes), glTexBuffer and batching.
+    if (g_gpu_xform_wanted) {
+        const char* merge_env = std::getenv("GP_DRAW_MERGE");
+        const char* why = nullptr;
+        if (!g_vring.ok()) why = "no persistent mapped rings";
+        else if (!g_program_early) why = "no early fragment tests";
+        else if (!glTexBuffer) why = "no glTexBuffer";
+        else if (merge_env && std::atoi(merge_env) == 0) why = "draw batching is off";
+        else {
+            GLint max_texels = 0;
+            glGetIntegerv(GL_MAX_TEXTURE_BUFFER_SIZE, &max_texels);
+            if (size_t(max_texels) < (size_t(32) << 20) / 16) why = "the buffer texture is too small";
+        }
+        if (!why) {
+            glGenBuffers(1, &g_dbuf);
+            glBindBuffer(GL_TEXTURE_BUFFER, g_dbuf);
+            if (!g_dring.init(GL_TEXTURE_BUFFER, size_t(32) << 20, size_t(4) << 20)) why = "the constants buffer did not map";
+        }
+        if (!why) {
+            glActiveTexture(GL_TEXTURE15);
+            glGenTextures(1, &g_dtex);
+            glBindTexture(GL_TEXTURE_BUFFER, g_dtex);
+            glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32F, g_dbuf);
+            glActiveTexture(GL_TEXTURE0);
+            std::fprintf(stderr, "[GL] vertices transformed by the vertex shader (GCRECOMP_GPU_XFORM=1, experimental)\n");
+        } else {
+            std::fprintf(stderr, "[GL] GCRECOMP_GPU_XFORM off: %s\n", why);
+            g_gpu_xform_wanted = false;
+        }
+    }
     g_vao_layout[8] = g_vao;
-    for (int idx = 0; idx < (g_gpu_light_wanted ? 18 : 9); ++idx) {
+    for (int idx = 0; idx < (g_gpu_xform_wanted ? 54 : g_gpu_light_wanted ? 18 : 9); ++idx) {
         const int nt = idx % 9;
-        const bool gpu = idx >= 9;  // with the view position and the normal after the colours (GCRECOMP_GPU_LIGHT)
+        const bool gpu = idx >= 9 && idx < 18;  // with the view position and the normal after the colours (GCRECOMP_GPU_LIGHT)
+        const bool xf = idx >= 18;              // decoded positions and attributes (GCRECOMP_GPU_XFORM)
         if (idx != 8) {
             glGenVertexArrays(1, &g_vao_layout[idx]);
             glBindVertexArray(g_vao_layout[idx]);
@@ -1767,6 +1916,28 @@ bool init(int window_w, int window_h, const char* screenshot_dir, int max_screen
             glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
         } else {
             glBindVertexArray(g_vao_layout[idx]);
+        }
+        if (xf) {
+            const bool has_pm = idx >= 36;
+            const int rest = idx - 18 - (has_pm ? 18 : 0);
+            const bool has_nrm = rest >= 9;
+            const int ns = rest - (has_nrm ? 9 : 0);
+            const int head = 12 + (has_nrm ? 3 : 0);
+            const GLsizei xstride = GLsizei((head + 2 * ns + (has_pm ? 1 : 0)) * sizeof(float));
+            glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, xstride, (void*)0);
+            glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, xstride, (void*)(4 * sizeof(float)));
+            glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, xstride, (void*)(8 * sizeof(float)));
+            for (int i = 0; i < ns; ++i) glVertexAttribPointer(3 + i, 2, GL_FLOAT, GL_FALSE, xstride, (void*)((head + 2 * i) * sizeof(float)));
+            for (int i = 0; i < 3 + ns; ++i) glEnableVertexAttribArray(i);
+            if (has_nrm) {
+                glVertexAttribPointer(12, 3, GL_FLOAT, GL_FALSE, xstride, (void*)(12 * sizeof(float)));
+                glEnableVertexAttribArray(12);
+            }
+            if (has_pm) {
+                glVertexAttribPointer(13, 1, GL_FLOAT, GL_FALSE, xstride, (void*)((head + 2 * ns) * sizeof(float)));
+                glEnableVertexAttribArray(13);
+            }
+            continue;
         }
         const int head = kVertexHeadFloats + (gpu ? 6 : 0);
         const GLsizei stride = GLsizei((head + 3 * nt) * sizeof(float));
@@ -1789,6 +1960,7 @@ bool init(int window_w, int window_h, const char* screenshot_dir, int max_screen
         const char* env = std::getenv("GCRECOMP_GP_COMPACT");
         gcrecomp::gp::g_compact_vertices = !env || std::atoi(env) != 0;
         gcrecomp::gp::g_gpu_light = g_gpu_light_wanted;
+        gcrecomp::gp::g_gpu_xform = g_gpu_xform_wanted;
         if (g_gpu_light_wanted) std::fprintf(stderr, "[GL] lit vertices: lit by the vertex shader (GCRECOMP_GPU_LIGHT=1, experimental)\n");
         std::fprintf(stderr, "[GL] vertices: %s\n", gcrecomp::gp::g_compact_vertices ? "compact (the texcoord sets the draw uses)" : "full (8 texcoord sets, GCRECOMP_GP_COMPACT=0)");
     }
@@ -1865,7 +2037,13 @@ struct Batch {
     bool retained = false;
     size_t floats = 0;  // floats of all the draws collected
     uint32_t stride = kVertexFloats;  // floats a vertex of the batch has (all draws of a batch have the same layout)
-    bool gpu = false;                 // ... and the same lighting: lit by the shader (DrawCall::gpu_light) or not
+    int layout = 8;                   // ... and the same vertex array (DrawCall::layout(): lit by the shader or not, transformed or not)
+    // Transformed draws: their constants (a copy, vec4s) and, per draw, its first vertex in the batch, its vertex count and where its
+    // constants are in `xdata` (in vec4s). The vertices get the index of their draw's constants when they are copied to the GL buffer.
+    struct XDraw { uint32_t first, count, at; bool pm; };
+    std::vector<XDraw> xdraws;
+    std::vector<float> xdata;
+    int64_t palette_at = -1;  // where the palette the pm draws read is in `xdata` (vec4s), -1 when the batch has none yet
 } g_batch;
 size_t g_ring_used = 0;
 bool g_in_draw = false;
@@ -1884,12 +2062,14 @@ int g_gpu_uniform[2] = {-1, -1}; // u_gpu_light as last set, per program
 int active_program_index() { return g_active == g_program ? 0 : 1; }
 
 // Before a draw call whose vertices are lit by the shader (or are not): the program's uniforms say so and hold the lighting state.
-void prepare_gpu_light(bool gpu) {
+void prepare_gpu_light(int layout) {
     if (!g_gpu_light_wanted) return;
+    const int mode = layout >= 18 ? 2 : layout >= 9 ? 1 : 0;
+    const bool gpu = mode != 0;
     const int pi = active_program_index();
-    if (g_gpu_uniform[pi] != int(gpu)) {
-        glUniform1i(g_loc.gpu, gpu ? 1 : 0);
-        g_gpu_uniform[pi] = gpu ? 1 : 0;
+    if (g_gpu_uniform[pi] != mode) {
+        glUniform1i(g_loc.gpu, mode);
+        g_gpu_uniform[pi] = mode;
     }
     if (gpu && !g_light_uploaded[pi]) {
         const LightingUniforms& u = g_lighting;
@@ -1903,12 +2083,14 @@ void prepare_gpu_light(bool gpu) {
         g_light_uploaded[pi] = true;
     }
 }
-inline int layout_of(uint32_t stride, bool gpu) { return int((stride - kVertexHeadFloats - (gpu ? 6u : 0u)) / 3) + (gpu ? 9 : 0); }
 
 // What a batch drew is done with: forget its vertices, and let the queue have the records back.
 static void batch_forget() {
     g_batch.verts.clear();
     g_batch.segs.clear();
+    g_batch.xdraws.clear();
+    g_batch.xdata.clear();
+    g_batch.palette_at = -1;
     g_batch.floats = 0;
     if (g_batch.retained) {
         g_batch.retained = false;
@@ -1944,12 +2126,28 @@ void flush_batch(int why) {
     const size_t kVertexBytes = size_t(g_batch.stride) * sizeof(float);
     const size_t kRingBytes = (16u << 20) / kVertexBytes * kVertexBytes;
     const size_t bytes = g_batch.floats * sizeof(float);
-    bind_layout(layout_of(g_batch.stride, g_batch.gpu));
-    prepare_gpu_light(g_batch.gpu);
+    bind_layout(g_batch.layout);
+    prepare_gpu_light(g_batch.layout);
     GLint first = 0;
-    size_t vring_off = 0, iring_off = 0;
+    size_t vring_off = 0, iring_off = 0, dring_off = 0;
+    const size_t dbytes = g_batch.xdata.size() * sizeof(float);
     const size_t idx_bytes = g_batch.idx.size() * sizeof(uint32_t);
     if (g_vring.ok()) {
+        if (!g_batch.xdraws.empty()) {
+            // The constants of the draws go to their ring; each vertex says where its draw's are (slot 3, the w of the position). The vertices are
+            // written in the queue's records / the batch (cached memory, about to be copied) rather than in the GL buffer (write-combined).
+            dring_off = g_dring.alloc(dbytes, 16);
+            const uint32_t base = uint32_t(dring_off / 16);
+            for (const auto& xd : g_batch.xdraws)  // the draws with a palette: where it is, in the ring
+                if (xd.pm) g_batch.xdata[size_t(xd.at + 8) * 4 + 3] += float(base);
+            std::memcpy(g_dring.ptr + dring_off, g_batch.xdata.data(), dbytes);
+            for (size_t i = 0; i < g_batch.xdraws.size(); ++i) {
+                const auto& xd = g_batch.xdraws[i];  // (a retained batch's i-th segment is the i-th draw's vertices)
+                float* v = g_batch.retained ? const_cast<float*>(g_batch.segs[i].first) : const_cast<float*>(g_batch.verts.data()) + size_t(xd.first) * g_batch.stride;
+                const float at = float(base + xd.at);
+                for (uint32_t k = 0; k < xd.count; ++k, v += g_batch.stride) v[3] = at;
+            }
+        }
         vring_off = g_vring.alloc(bytes, kVertexBytes);
         if (g_batch.retained) {
             uint8_t* out = g_vring.ptr + vring_off;
@@ -2018,6 +2216,7 @@ void flush_batch(int why) {
     if (g_vring.ok()) {
         g_vring.issued(vring_off, bytes);
         g_iring.issued(iring_off, idx_bytes);
+        if (!g_batch.xdraws.empty()) g_dring.issued(dring_off, dbytes);
     }
     batch_forget();
     g_batch.idx.clear();
@@ -2030,12 +2229,13 @@ void batch_add(const DrawCall& call, const State& s) {
     ++g_render_stats.draws_batched;
     VertexBuffer& verts = g_batch.verts;
     std::vector<uint32_t>& idx = g_batch.idx;
-    if (g_batch.open && g_batch.floats && (g_batch.stride != call.stride || g_batch.gpu != call.gpu_light)) flush_batch(kWhySize);  // another vertex layout
+    const int layout = call.layout();
+    if (g_batch.open && g_batch.floats && g_batch.layout != layout) flush_batch(kWhySize);  // another vertex layout
     if (!g_batch.floats) {
         g_batch.stride = call.stride;
-        g_batch.gpu = call.gpu_light;
+        g_batch.layout = layout;
     }
-    if (g_batch.open && (g_batch.floats * sizeof(float) > (8u << 20) || (g_batch.early_z && g_batch.boxes.size() >= 64) ||
+    if (g_batch.open && (g_batch.floats * sizeof(float) > (8u << 20) || g_batch.xdata.size() * sizeof(float) > (2u << 20) || (g_batch.early_z && g_batch.boxes.size() >= 64) ||
                          (g_batch.floats && g_batch.retained != call.retain)))
         flush_batch(kWhySize);
     const bool early_z = needs_replay(s);
@@ -2090,6 +2290,25 @@ void batch_add(const DrawCall& call, const State& s) {
                 }
             }
             verts.used += floats;
+        }
+        if (call.xform) {
+            // The constants of the draw (a copy: the record is gone before the batch is drawn in the non-retaining modes). The palette the
+            // XF matrix memory made is kept (g_palette) and goes into the batch once for the draws that read it.
+            const uint32_t header = call.xvec4 - (call.new_palette ? uint32_t(kXformPaletteVec4) : 0u);
+            if (call.new_palette) {
+                std::memcpy(g_palette, call.xdata + size_t(header) * 4, sizeof g_palette);
+                g_batch.palette_at = -1;  // the batch's copy is stale
+            }
+            const uint32_t at = uint32_t(g_batch.xdata.size() / 4);
+            g_batch.xdata.insert(g_batch.xdata.end(), call.xdata, call.xdata + size_t(header) * 4);
+            if (call.has_pm) {
+                if (g_batch.palette_at < 0) {
+                    g_batch.palette_at = int64_t(g_batch.xdata.size() / 4);
+                    g_batch.xdata.insert(g_batch.xdata.end(), g_palette, g_palette + kXformPaletteVec4 * 4);
+                }
+                g_batch.xdata[size_t(at + 8) * 4 + 3] = float(g_batch.palette_at);  // relative; the ring's base is added at the flush
+            }
+            g_batch.xdraws.push_back({base, n, at, call.has_pm});
         }
         g_batch.floats += floats;
     }
@@ -2149,8 +2368,8 @@ static void draw_direct(const DrawCall& call, const State& s) {
     // when it is full the buffer is orphaned and filling starts over.
     const size_t kVertexBytes = size_t(call.stride) * sizeof(float);
     const size_t kRingBytes = (16u << 20) / kVertexBytes * kVertexBytes;  // a whole number of vertices
-    bind_layout(layout_of(call.stride, call.gpu_light));
-    prepare_gpu_light(call.gpu_light);
+    bind_layout(call.layout());
+    prepare_gpu_light(call.layout());
     size_t& ring_used = g_ring_used;
     static std::vector<uint8_t> oversized;  // only for a draw larger than the ring
     const size_t bytes = size_t(count) * kVertexBytes;
@@ -2243,17 +2462,17 @@ void set_lighting(const LightingSetup& setup) {
     // The same lighting again (the parser sends it when the registers were written, which often repeats the values): nothing to do. Only
     // the part pack_lighting() fills is compared (the rest is zero in both).
     if (std::memcmp(&next, &g_lighting, sizeof next) == 0) return;
-    if (g_batch.open && g_batch.gpu) flush_batch(kWhyState);  // its draws were made with the lighting it holds
+    if (g_batch.open && g_batch.layout >= 9) flush_batch(kWhyState);  // its draws were made with the lighting it holds
     g_lighting = next;
     g_light_uploaded[0] = g_light_uploaded[1] = false;
 }
 
-float* vertex_storage(Primitive primitive, uint32_t count, uint32_t stride, bool gpu_light) {
+float* vertex_storage(Primitive primitive, uint32_t count, uint32_t stride, int layout) {
     static const bool merge = std::getenv("GP_DRAW_MERGE") == nullptr || std::atoi(std::getenv("GP_DRAW_MERGE")) != 0;
     if (merge && (primitive == kQuads || primitive == kTriangles || primitive == kTriangleStrip || primitive == kTriangleFan)) {
         // The vertices are decoded into the tail of the batch: a draw with another layout starts a new batch (drawn now, with the
         // state its draws were made under: nothing has changed since).
-        if (g_batch.open && g_batch.floats && (g_batch.stride != stride || g_batch.gpu != gpu_light)) flush_batch(kWhySize);
+        if (g_batch.open && g_batch.floats && g_batch.layout != layout) flush_batch(kWhySize);
         g_batch.verts.reserve_more(size_t(count) * stride);
         return g_batch.verts.tail();
     }

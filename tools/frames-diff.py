@@ -28,6 +28,43 @@ def read_ppm(path):
     return np.frombuffer(data, dtype=np.uint8, count=w * h * 3, offset=len(data) - w * h * 3).reshape(h, w, 3)
 
 
+def read_depth(path):
+    """A frame_NNNN.depth file (GP_SHOT_DEPTH=1): "D24 w h\\n" and w * h little-endian uint32, each a 24-bit depth (bottom row first)."""
+    with open(path, "rb") as f:
+        head = f.readline().split()
+        if head[0] != b"D24":
+            raise ValueError(path + ": not a D24 depth file")
+        w, h = int(head[1]), int(head[2])
+        return np.frombuffer(f.read(), dtype="<u4", count=w * h).reshape(h, w).astype(np.int64)
+
+
+def depth_report(a):
+    """The depth buffers the draws left (the files GP_SHOT_DEPTH=1 writes next to the frames): not part of the acceptance, which is the
+    colour; they show how far the depth values are from the reference (24-bit units: 1 is the smallest step of the depth buffer)."""
+    names = sorted(n for n in os.listdir(a.reference) if n.endswith(".depth"))
+    if not names:
+        return
+    worst = 0
+    diffs = []
+    total = 0
+    cnt = {1: 0, 16: 0, 256: 0, 4096: 0}
+    covered = 0
+    for n in names:
+        r = read_depth(os.path.join(a.reference, n))
+        x = read_depth(os.path.join(a.test, n))
+        d = np.abs(r - x)
+        worst = max(worst, int(d.max()))
+        total += d.size
+        covered += int((r < 16777215).sum())  # pixels something was drawn to
+        for k in cnt:
+            cnt[k] += int((d >= k).sum())
+        diffs.append(d[r < 16777215])
+    all_d = np.concatenate(diffs)
+    print(f"depth buffers ({len(names)} frames, {covered} pixels with geometry): max difference {worst} (24-bit steps), "
+          f"mean over drawn pixels {all_d.mean():.4f}, 99.9th percentile {np.percentile(all_d, 99.9):.0f}; "
+          + ", ".join(f"pixels differing by >= {k}: {cnt[k]} ({100.0 * cnt[k] / covered:.4f}% of drawn)" for k in cnt))
+
+
 def write_ppm(path, img):
     with open(path, "wb") as f:
         f.write(b"P6\n%d %d\n255\n" % (img.shape[1], img.shape[0]))
@@ -69,6 +106,7 @@ def main():
     n2 = sum(r[4] for r in rows)
     total = sum(r[5] for r in rows)
     over2_pct = 100.0 * n2 / total
+    depth_report(a)
     print(f"all {len(rows)} frames: max channel difference {mx}, mean absolute difference {mean:.4f}, pixels differing {100.0 * nz / total:.3f}%, "
           f"differing by more than 2: {over2_pct:.4f}%")
     worst = sorted(rows, key=lambda r: (r[1], r[4]), reverse=True)[:a.worst]

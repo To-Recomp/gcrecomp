@@ -63,6 +63,9 @@ struct Stats {
     uint64_t cp_writes = 0;
     uint64_t unknown_commands = 0;
     uint64_t gpu_light_draws = 0;           // lit draws whose vertices the GPU lights (GCRECOMP_GPU_LIGHT)
+    uint64_t gpu_xform_draws = 0;           // draws whose vertices the GPU transforms (GCRECOMP_GPU_XFORM)
+    uint64_t gpu_xform_fallback_draws = 0;  // draws that stayed on the CPU path with the flag on ...
+    uint64_t gpu_xform_fb_matrix_index = 0, gpu_xform_fb_tex_matrix_index = 0, gpu_xform_fb_primitive = 0, gpu_xform_fb_other = 0;  // ... and why
     uint64_t gpu_light_fallback_draws = 0;  // lit draws that stayed on the CPU path with the flag on (a traced draw, one-vertex path)
 };
 const Stats& stats();
