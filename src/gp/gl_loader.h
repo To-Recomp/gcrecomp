@@ -115,6 +115,10 @@ typedef std::uint64_t GLuint64;
 #define GL_STREAM_DRAW 0x88E0
 #define GL_TEXTURE0 0x84C0
 #define GL_TEXTURE_2D 0x0DE1
+#define GL_TEXTURE_BUFFER 0x8C2A
+#define GL_TEXTURE15 0x84CF
+#define GL_MAX_TEXTURE_BUFFER_SIZE 0x8C2B
+#define GL_RGBA32F 0x8814
 #define GL_TEXTURE_BASE_LEVEL 0x813C
 #define GL_TEXTURE_LOD_BIAS 0x8501
 #define GL_TEXTURE_MAG_FILTER 0x2800
@@ -222,6 +226,7 @@ typedef std::uint64_t GLuint64;
 // Entry points a context may lack (loaded, null when missing: the renderer checks the extension and the pointer before use).
 #define GCRECOMP_GL_OPTIONAL_FUNCTIONS(X) \
     X(void, glBufferStorage, (GLenum target, GLsizeiptr size, const void *data, GLbitfield flags)) \
+    X(void, glTexBuffer, (GLenum target, GLenum internalformat, GLuint buffer)) \
 
 #define GCRECOMP_GL_DECLARE(ret, name, params) extern "C++" ret(GCRECOMP_GLAPI* name) params;
 GCRECOMP_GL_FUNCTIONS(GCRECOMP_GL_DECLARE)
