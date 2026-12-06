@@ -16,6 +16,7 @@
 #include "diag.h"
 #include "gcrecomp/runtime.h"
 #include "gp_internal.h"
+#include "gp_record.h"
 #include "test_env.h"
 
 using namespace gcrecomp;
@@ -1087,8 +1088,35 @@ static void test_xform_header_follows_matrices() {
     g_compact_vertices = false;
 }
 
+// F9: record::request() starts a recording at the next frame boundary, whatever the draws, and it holds the frames asked for; the file is a recording
+// (magic, RAM, state, then the stream with a frame mark per frame).
+static void test_record_request() {
+    setup();
+    const std::string path = (std::filesystem::temp_directory_path() / "gcrecomp-f9-test.gprec").string();
+    std::filesystem::remove(path);
+    CHECK(record::request(path.c_str(), 2));
+    CHECK(!record::request(path.c_str(), 2));  // one at a time
+    auto frame = [&] {
+        feed_all(bp(0x49, 0));
+        feed_all(bp(0x4A, 639 | (479u << 10)));
+        feed_all(bp(0x52, 1u << 14));  // copy to the XFB: a frame
+    };
+    frame();  // the request is taken at this frame's end; the snapshot at the next idle point
+    frame();
+    frame();
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(path, ec);
+    CHECK(!ec && size > g_mem.ram_size);
+    std::ifstream f(path, std::ios::binary);
+    char magic[8] = {};
+    f.read(magic, 8);
+    CHECK(std::memcmp(magic, "GPREC001", 8) == 0);
+    std::filesystem::remove(path);
+}
+
 int main() {
     CHECK(g_mem.init());
+    test_record_request();
     test_xform_header_follows_matrices();
     test_cp_registers();
     test_xf_load();
