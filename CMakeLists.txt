@@ -166,6 +166,7 @@ if(GCRECOMP_BUILD_RUNTIME)
             src/gp/gp_parser.cpp src/gp/gp_pipeline.cpp src/gp/gp_queue.cpp
             src/gp/lighting.cpp
             src/gp/gl_renderer.cpp
+            src/gp/window_thread.cpp
             src/gp/gl_loader.cpp
             src/gp/input.cpp
             src/gp/input_script.cpp
@@ -218,6 +219,10 @@ if(GCRECOMP_BUILD_RUNTIME)
             target_include_directories(gp_decode_test PRIVATE src/gp)
             target_link_libraries(gp_decode_test PRIVATE gcrecomp_gp)
             add_test(NAME gp_decode_test COMMAND gp_decode_test)
+            add_executable(window_thread_test tests/window_thread_test.cpp src/gp/window_thread.cpp)
+            target_include_directories(window_thread_test PRIVATE src/gp)
+            target_link_libraries(window_thread_test PRIVATE gcrecomp_sdl3)
+            add_test(NAME window_thread COMMAND window_thread_test)
             # Needs a GL context: SDL_VIDEO_DRIVER=offscreen ./gp_render_check (not run by ctest).
             add_executable(gp_render_check tests/gp_render_check.cpp)
             target_include_directories(gp_render_check PRIVATE src/gp)
