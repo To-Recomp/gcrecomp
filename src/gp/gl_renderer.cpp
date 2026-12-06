@@ -39,6 +39,7 @@
 #include "gcrecomp/audio/audio_sink.h"
 #include "gcrecomp/gp/bindings.h"
 #include "overlay_glue.h"
+#include "window_thread.h"
 #include "gcrecomp/settings.h"
 
 namespace gcrecomp::gx {
@@ -54,6 +55,9 @@ constexpr int kEfbWidth = 640;
 constexpr int kEfbHeight = 528;
 
 SDL_Window* g_window = nullptr;
+// The thread that owns the window and pulls its events (window_thread.h): the window must keep answering the operating system
+// whatever the game's threads are doing. pump_events() hands those events to the game's input and to the overlay.
+WindowThread g_win;
 SDL_GLContext g_context = nullptr;
 int g_window_w = 0, g_window_h = 0;
 // GPU time of the frame's draws (GCRECOMP_BENCH): one GL_TIME_ELAPSED query from the frame's first draw to its presentation, read back a
@@ -1666,18 +1670,16 @@ void write_screenshot() {
 
 }  // namespace
 
-bool init(int window_w, int window_h, const char* screenshot_dir, int max_screenshots) {
-    if (!SDL_Init(SDL_INIT_VIDEO)) {
-        std::fprintf(stderr, "[GL] SDL_Init failed: %s\n", SDL_GetError());
-        return false;
-    }
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
-    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
-    g_window = SDL_CreateWindow("tos-recomp", window_w, window_h, SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
+static bool init_window_and_gl(int window_w, int window_h, const char* screenshot_dir, int max_screenshots) {
+    // The window thread initialises SDL's video subsystem, creates the window and keeps pulling its events from now on.
+    g_window = g_win.start("tos-recomp", window_w, window_h, SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE, [] {
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+        SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+    });
     if (!g_window) {
-        std::fprintf(stderr, "[GL] cannot create a window: %s\n", SDL_GetError());
+        std::fprintf(stderr, "[GL] cannot create a window: %s\n", g_win.error().c_str());
         return false;
     }
     g_context = SDL_GL_CreateContext(g_window);
@@ -2055,6 +2057,16 @@ bool init(int window_w, int window_h, const char* screenshot_dir, int max_screen
     return true;
 }
 
+bool init(int window_w, int window_h, const char* screenshot_dir, int max_screenshots) {
+    if (init_window_and_gl(window_w, window_h, screenshot_dir, max_screenshots)) return true;
+    // A renderer that did not come up is never shut down (gp::init reports no graphics): give back the window thread and the context.
+    if (g_context) SDL_GL_DestroyContext(g_context);
+    g_context = nullptr;
+    g_window = nullptr;
+    g_win.stop();
+    return false;
+}
+
 void flush_copies() {
     // A sync point: write the copies the GPU has finished, and any that is two frames old. The others stay pending: a read of their
     // bytes by the CPU is caught by the read guard (Memory::read_guard_hook) and writes them then.
@@ -2073,10 +2085,9 @@ void shutdown() {
     print_feature_use();
     overlay_glue::stop();
     if (g_context) SDL_GL_DestroyContext(g_context);
-    if (g_window) SDL_DestroyWindow(g_window);
     g_context = nullptr;
     g_window = nullptr;
-    SDL_Quit();
+    g_win.stop();  // destroys the window and shuts SDL down on the thread that made them
 }
 
 namespace {
@@ -2972,17 +2983,16 @@ void attach_settings(settings::Store& store, const char* manifest) {
 }
 
 bool pump_events() {
-    SDL_Event e;
-    while (SDL_PollEvent(&e)) {
+    g_win.drain([](SDL_Event& e) {
         if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) g_closed = true;
         bool taken;
         {
             std::lock_guard<std::mutex> overlay_lock(g_overlay_mutex);
             taken = overlay_glue::process_event(e);
         }
-        if (taken) continue;  // the overlay is open: the game's input does not see it
+        if (taken) return;  // the overlay is open: the game's input does not see it
         input::handle_event(e);
-    }
+    });
     input::update();
     if (g_store) {
         const auto now = std::chrono::steady_clock::now();
