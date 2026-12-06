@@ -57,12 +57,17 @@ extern bool g_gpu_xform;  // GCRECOMP_GPU_XFORM=1 and the renderer can do it (it
 // The matrix palette a draw with per-vertex matrix indices reads: XF words 0..263 (66 rows: 64 position matrices of 3 rows, the last ones
 // reach past the memory like the CPU path's read) and the normal matrices, XF 0x400.. (104 words).
 constexpr int kXformPaletteVec4 = 66 + 26;
-constexpr int kXformHeaderSlotVec4 = 9 + 4 * 8;             // a header has 9 vec4s + 4 per texgen (at most 8)
-constexpr int kXformMaxVec4 = kXformHeaderSlotVec4 + kXformPaletteVec4;  // the most vec4s a draw sends
-constexpr uint32_t kXformSlots = 16384, kXformPaletteSlots = 2048;      // slots of the two rings
+constexpr int kXformHeaderMaxVec4 = 9 + 4 * 8;  // a header has 9 vec4s + 4 per texgen (at most 8)
+// A slot is a whole number of 64-byte cache lines: a GPU that has read a slot's neighbour holds the line they share, and a texture cache is not
+// coherent with the CPU writes that follow (the slot would then read as it was before it was written: zero matrices on Intel).
+constexpr int kXformHeaderSlotVec4 = 44;
+static_assert(kXformHeaderSlotVec4 >= kXformHeaderMaxVec4 && kXformHeaderSlotVec4 * 16 % 64 == 0 && kXformPaletteVec4 * 16 % 64 == 0, "slots are cache-line multiples");
+constexpr int kXformMaxVec4 = kXformHeaderMaxVec4 + kXformPaletteVec4;  // the most vec4s a draw sends
+// Slots of the two rings (multiples of 16: a ring is 16 fenced segments); GCRECOMP_GP_XFORM_SLOTS=N (a test) makes them few, so that they wrap.
+extern uint32_t g_xform_slots, g_xform_palette_slots;
 // The slot (in vec4s) a vertex names for header number `hserial`, and where the palette `pserial` is.
-inline float xform_header_index(uint32_t hserial) { return float((hserial % kXformSlots) * kXformHeaderSlotVec4); }
-inline int xform_palette_index(uint32_t pserial) { return int((pserial % kXformPaletteSlots) * kXformPaletteVec4); }
+inline float xform_header_index(uint32_t hserial) { return float((hserial % g_xform_slots) * kXformHeaderSlotVec4); }
+inline int xform_palette_index(uint32_t pserial) { return int((pserial % g_xform_palette_slots) * kXformPaletteVec4); }
 extern bool g_gpu_light;  // GCRECOMP_GPU_LIGHT=1 and the renderer's lighting vertex shader built: lit draws may be lit on the GPU
 
 struct DrawCall {
@@ -84,7 +89,7 @@ struct DrawCall {
     // matrices from the palette: the first `kXformPaletteVec4` vec4s after the header of the constants when `new_palette` (it is sent when
     // the XF matrix memory changed since the last one), else the renderer's last one.
     // The constants live in two rings the renderer writes and the shader reads, in slots the parser names (kXformHeaderSlotVec4 / kXformPaletteVec4 vec4s
-    // each): header number `hserial` is at slot hserial % kXformSlots, and the vertices carry that slot's first vec4 (the w of the position); a draw
+    // each): header number `hserial` is at slot hserial % g_xform_slots, and the vertices carry that slot's first vec4 (the w of the position); a draw
     // whose constants equal those of the draw before it sends none (`xsent` 0) and names the same slot. `xdata` is the `xsent` vec4s of header, then
     // (`new_palette`) the palette `pserial` goes to its slot of the palette ring; a vertex with a matrix index reads the palette the header names.
     bool xform = false, has_nrm = false, has_pm = false, new_palette = false;
@@ -122,6 +127,10 @@ void stop_pipeline();
 void sync_pipeline();
 // Runs fn(arg) on the render thread after the commands fed so far (at once, on this thread, without a render thread).
 void run_on_render_thread(void (*fn)(void*), void* arg);
+
+// GCRECOMP_GP_STRESS=seed (a test): randomised pauses and spins at the draws of the parse thread and of the GL thread (different streams), to move the
+// threads against each other; the pictures and the vertex hash must not change.
+void stress_point();
 
 // Clears the register state, the counters and any half-received command.
 void reset();

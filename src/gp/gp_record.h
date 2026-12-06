@@ -16,6 +16,9 @@ namespace gcrecomp::gp::record {
 // Reads GP_RECORD, GP_RECORD_MIN_DRAWS (draws of the frame that triggers, default 8500), GP_RECORD_AFTER (seconds since the start of the
 // run, default 0) and GP_RECORD_SLOW (default 1: only a frame that took two retraces or more triggers).
 void configure_from_env();
+// F9 (input.cpp): record the next `frames` presented frames into `path` now, whatever the draws (a frame the player saw go wrong, to replay it
+// with tools/gp_replay on another machine and flags). Returns false when a recording is under way or already asked for.
+bool request(const char* path, int frames);
 // The parser was fed these bytes.
 void on_feed(const uint8_t* data, size_t n);
 // A frame was presented (the copy to the XFB just ran).

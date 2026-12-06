@@ -13,7 +13,9 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <chrono>
 #include <memory>
+#include <thread>
 #include <vector>
 #include <string>
 
@@ -77,6 +79,7 @@ bool g_graphics = false;
 bool g_compact_vertices = false;
 bool g_gpu_light = false;
 bool g_gpu_xform = false;
+uint32_t g_xform_slots = 16384, g_xform_palette_slots = 2048;
 std::string (*g_timeline_text)() = nullptr;  // bench.cpp's frame timeline, when GCRECOMP_BENCH is set
 
 namespace {
@@ -557,6 +560,7 @@ void sink_sync() {
 }
 
 void gl_thread_handle(const queue::Header* h) {
+    stress_point();
     State& s = *g_gl_state;
     switch (h->type) {
         case queue::kSnapshot: {
@@ -829,18 +833,22 @@ private:
     // the ambient, material and channel control registers, not per vertex or per draw.
     LightingSetup light_;
     bool light_valid_ = false;
-    float xhdr_[kXformHeaderSlotVec4 * 4];  // the header being built, and the last one sent (what a draw is compared with)
-    float xlast_[kXformHeaderSlotVec4 * 4];
+    float xhdr_[kXformHeaderMaxVec4 * 4];  // the header being built, and the last one sent (what a draw is compared with)
+    float xlast_[kXformHeaderMaxVec4 * 4];
     uint32_t xlast_n_ = 0, xgen_ = 0, xgen_pserial_ = 0;
     bool xgen_pm_ = false;
     bool xlast_valid_ = false;
-    bool pal_dirty_ = true;  // the XF matrix memory changed since the last palette sent with a draw (GCRECOMP_GPU_XFORM)
+    bool pal_dirty_ = true;
+    bool xhdr_stale_ = true;  // a write to what the header is made of since it was built (xf_written, cp_write)  // the XF matrix memory changed since the last palette sent with a draw (GCRECOMP_GPU_XFORM)
     uint32_t light_gen_ = 0;  // counts the rebuilds of light_ (what the GL side was sent)
     uint32_t mat_words_[2] = {};
     float mat_cache_[2][4] = {};
     bool mat_valid_ = false;
     void xf_written(uint32_t addr, uint32_t count) {
         if (addr < 264 || (addr < 0x468 && addr + count > 0x400)) pal_dirty_ = true;
+        // What the constants header is made of: the matrices (as the palette), the viewport / projection / depth registers and the texgens. s.gen
+        // does not count these writes (matrices and projection are not what the renderer's state is made of): a header is stale after them.
+        if (addr < 264 || (addr < 0x468 && addr + count > 0x400) || (addr < 0x1050 && addr + count > 0x101A)) xhdr_stale_ = true;
         if ((addr < kXfLights + 128 && addr + count > kXfLights) || (addr < kXfColorCtrl0 + 4 && addr + count > kXfAmbient0)) light_valid_ = false;
     }
 
@@ -1011,8 +1019,8 @@ private:
             if (all_formats) std::memset(layout_valid_, 0, sizeof layout_valid_);
             else layout_valid_[fmt] = false;
         };
-        if (reg == 0x30) s.matidx_a = value;
-        else if (reg == 0x40) s.matidx_b = value;
+        if (reg == 0x30) s.matidx_a = value, xhdr_stale_ = true;  // (the base matrix indices are in the header)
+        else if (reg == 0x40) s.matidx_b = value, xhdr_stale_ = true;
         else if (reg == 0x50) set(s.vcd_lo, true, 0);
         else if (reg == 0x60) set(s.vcd_hi, true, 0);
         else if (reg >= 0x70 && reg < 0x78) set(s.vat[0][reg - 0x70], false, reg - 0x70);
@@ -1307,10 +1315,11 @@ private:
             }
             // The header is a function of the register state (s.gen counts every BP / XF write) and of the palette: while those are those of the
             // last draw's, so is the header, and it is not built.
-            const bool unchanged = xlast_valid_ && xgen_ == s.gen && xgen_pm_ == xpm && (!xpm || xgen_pserial_ == g_pserial);
+            const bool unchanged = xlast_valid_ && !xhdr_stale_ && xgen_ == s.gen && xgen_pm_ == xpm && (!xpm || xgen_pserial_ == g_pserial);
             if (!unchanged) {
                 const uint32_t hdr = xform_constants(s, base_pos_mtx, base_tex_mtx, xpm ? xform_palette_index(g_pserial) : -1, xhdr_);
                 xgen_ = s.gen, xgen_pm_ = xpm, xgen_pserial_ = g_pserial;
+                xhdr_stale_ = false;
                 if (!xlast_valid_ || xlast_n_ != hdr || std::memcmp(xlast_, xhdr_, size_t(hdr) * 16) != 0) {
                     std::memcpy(xlast_, xhdr_, size_t(hdr) * 16);
                     xlast_n_ = hdr;
@@ -1327,6 +1336,7 @@ private:
         const int layout_idx = xform ? 18 + (xpm ? 18 : 0) + (lit ? 9 : 0) + int(xns) : int(compact ? ntexgens : 8u) + (gpu_lit ? 9 : 0);
         float* const vertices = sink_vertex_storage(prim, count, stride, layout_idx, xvec4);
         const float xidx = xform_header_index(g_hserial);
+        stress_point();
 
         // Projection (XF 0x1020..0x1026).
         const float p0 = s.xf_float(0x1020), p1 = s.xf_float(0x1021), p2 = s.xf_float(0x1022),
@@ -1751,6 +1761,22 @@ private:
 Parser g_parser;
 
 }  // namespace
+
+void stress_point() {
+    static const uint32_t seed = [] {
+        const char* e = std::getenv("GCRECOMP_GP_STRESS");
+        return e ? uint32_t(std::atoi(e)) | 1u : 0u;
+    }();
+    if (!seed) return;
+    static std::atomic<uint32_t> streams{0};
+    thread_local uint32_t x = seed * 2654435761u + 40503u * (streams.fetch_add(1) + 1);
+    x ^= x << 13, x ^= x >> 17, x ^= x << 5;
+    if ((x & 7) != 0) return;
+    const uint32_t r = x >> 8;
+    if (r & 1) std::this_thread::sleep_for(std::chrono::microseconds(r % 400));
+    else
+        for (volatile uint32_t i = 0; i < r % 3000; i = i + 1) {}
+}
 
 void reset() {
     sync_pipeline();  // the render thread is between commands while the state is cleared

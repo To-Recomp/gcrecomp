@@ -607,6 +607,20 @@ What is left on the GL thread is the texture lookup per draw (`texture_for_map`:
 to the ring; the vertex's bytes dominate the latter (a vertex carrying 16-bit positions and texture coordinates, exact for the formats that are integers, would be
 about 20-30 bytes, but needs a layout per source format: not done).
 
+### A stale header, and the stress test
+
+The owner's laptop showed black smears and wrong shading on static rooms (Tower of Salvation) with the balanced build, not with the one before. The cause: the
+parser skipped building the constants header while `s.gen` was unchanged, but `s.gen` does not count XF matrix, projection or CP matrix-index writes, so an
+object of the same material somewhere else was drawn with the previous object's matrices (skinned characters, which read a palette, were right). A recording of
+the tower entrance reproduces it on any GPU: 1.3% of the pixels differ from the default path (max channel 57), 0 after the fix (`xhdr_stale_`, set by
+`xf_written()` and `cp_write()`; `test_xform_header_follows_matrices` in `gp_parser_test`). Also changed after reading the code for Intel's caches: a header slot is a
+whole number of 64-byte cache lines (a texture cache that read the line a slot shares with its neighbour does not see the CPU's later write), and a batch that
+wrote constants is preceded by `glMemoryBarrier(TEXTURE_FETCH | VERTEX_ATTRIB_ARRAY | ELEMENT_ARRAY | CLIENT_MAPPED_BUFFER)`.
+
+`tools/stress-replay.sh build/gp_replay scene.gprec [runs] [slots]` replays with `GCRECOMP_GPU_XFORM=1`, the render threads, `GCRECOMP_GP_XFORM_SLOTS=32` (the rings
+wrap every few draws) and `GCRECOMP_GP_STRESS=seed` (random pauses and spins in the parse and the GL thread) and compares every frame with the synchronous result;
+without the fence wait of `SlotRing` it fails (all frames differ), with it 12 runs of each scene are identical.
+
 ## Watching a game you are playing: `tools/perf-watch.py`
 
 When the slow moment is somewhere a script cannot reach (a long route from a save, a cutscene), play it yourself and let

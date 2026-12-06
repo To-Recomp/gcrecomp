@@ -25,6 +25,14 @@ Switches and tools for finding out why a frame looks wrong. Nothing here needs a
 | `GP_COPY_FILTER=on` | Applies the vertical copy filter (BP 0x53 / 0x54, docs/EFB_COPY.md) to copies and presented frames: the deflicker taps a game sets then blur them as on a console. Off by default (implemented, not yet compared with hardware or Dolphin). |
 | `GCRECOMP_DIAG_DIR=dir` | Where diagnostic bundles (below) are written; without it the screenshot directory of the host program (`TOS_SCREENSHOT_DIR`), without that the current directory. |
 
+## Recording frames to replay elsewhere (F9)
+
+F9 records the next 30 presented frames as `frames-YYYYMMDD-HHMMSS.gprec` in the diagnostic directory (`GCRECOMP_DIAG_DIR`, else as the F10 bundles): the
+register state, the guest memory at the start and every byte the GPU command parser is fed. `tools/gp_replay FILE --loops N` plays it without the game, with any
+flags (`tools/gpu-compare.sh`, `tools/frames-diff.py`): a picture that is wrong on one machine can be rendered on another. The memory is copied while the guest
+goes on running, so a recording made with the render threads may differ a little in what vertex arrays and textures hold (run with `GCRECOMP_GP_THREADS=0` when
+it must be exact). A recording is 30-50 MB and holds game data: never commit it.
+
 ## The diagnostic bundle (F10)
 
 Press **F10** in the game window (or run the script command `diag NAME`, docs/INPUT_SCRIPT.md) when the picture shows

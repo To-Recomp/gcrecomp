@@ -2,6 +2,8 @@
 #include "gp_record.h"
 
 #include <algorithm>
+#include <atomic>
+#include <mutex>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -49,6 +51,10 @@ struct Recorder {
     uint64_t last_draws = 0, last_retraces = 0;
     std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
 } g_rec;
+std::mutex g_request_mutex;
+std::string g_request_path;
+int g_request_frames = 0;
+std::atomic<bool> g_request_pending{false};
 
 void put32(std::vector<uint8_t>& v, uint32_t x) {
     uint8_t b[4];
@@ -83,6 +89,15 @@ void configure_from_env() {
                  (unsigned long long)g_rec.min_draws, g_rec.slow_only ? " that took two retraces or more" : "", g_rec.after_s);
 }
 
+bool request(const char* path, int frames) {
+    std::lock_guard<std::mutex> lock(g_request_mutex);
+    if (g_request_pending.load() || g_rec.mode == Mode::Recording || g_rec.mode == Mode::StartPending) return false;
+    g_request_path = path;
+    g_request_frames = std::max(1, frames);
+    g_request_pending.store(true);
+    return true;
+}
+
 void on_feed(const uint8_t* data, size_t n) {
     if (g_rec.mode != Mode::Recording || n == 0) return;
     put32(g_rec.pending, uint32_t(n));
@@ -91,6 +106,14 @@ void on_feed(const uint8_t* data, size_t n) {
 }
 
 void on_frame_end() {
+    if (g_request_pending.load() && (g_rec.mode == Mode::Off || g_rec.mode == Mode::Armed)) {
+        std::lock_guard<std::mutex> lock(g_request_mutex);
+        g_rec.path = g_request_path;
+        g_rec.frames = g_request_frames;
+        g_rec.mode = Mode::StartPending;  // the snapshot is taken once the parser sits between two commands
+        g_request_pending.store(false);
+        return;
+    }
     if (g_rec.mode == Mode::Off) return;
     const uint64_t draws = g_stats.draws - g_rec.last_draws;
     g_rec.last_draws = g_stats.draws;

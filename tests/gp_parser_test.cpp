@@ -52,6 +52,9 @@ struct RecordedDraw {
     Primitive primitive;
     uint32_t count;
     std::vector<float> v;  // count * kVertexFloats
+    bool xform = false;
+    uint32_t xsent = 0, hserial = 0;
+    std::vector<float> header;  // the constants sent with a transformed draw
     float vertex(uint32_t i, int field) const { return v[size_t(i) * kVertexFloats + field]; }
 };
 static std::vector<RecordedDraw> g_draws;
@@ -68,8 +71,13 @@ float* vertex_storage(Primitive, uint32_t count, uint32_t stride, int) {
     return storage.data();
 }
 void draw(const DrawCall& call, const State&) {
-    g_draws.push_back({call.primitive, call.vertex_count,
-                       std::vector<float>(call.vertices, call.vertices + size_t(call.vertex_count) * kVertexFloats)});
+    RecordedDraw d{call.primitive, call.vertex_count,
+                   std::vector<float>(call.vertices, call.vertices + size_t(call.vertex_count) * (call.xform ? call.stride : kVertexFloats))};
+    d.xform = call.xform;
+    d.xsent = call.xsent;
+    d.hserial = call.hserial;
+    if (call.xform && call.xsent) d.header.assign(call.xdata, call.xdata + size_t(call.xsent) * 4);
+    g_draws.push_back(std::move(d));
 }
 void copy_efb(const CopyRequest& request, const State&) { g_copies.push_back(request); }
 void acquire_context() {}
@@ -1038,8 +1046,50 @@ static void test_wgp_store_sizes() {
     CHECK_EQ(g_state.bp[0x41], 0x112233);
 }
 
+// GCRECOMP_GPU_XFORM: the constants header of a draw follows the matrices, the projection and the matrix index, which s.gen does not count: a draw
+// that changes only those (an object of the same material somewhere else) sends a header again; a draw that changes nothing sends none.
+static void test_xform_header_follows_matrices() {
+    setup();
+    g_gpu_xform = true;
+    g_compact_vertices = true;
+    feed_all(cp(0x50, vcd_lo(false, 1)));
+    feed_all(cp(0x70, vat_a(1, 4, 0)));
+    auto draw_one = [&] {
+        Bytes s = draw_cmd(kTriangles, 0, 3);
+        for (int i = 0; i < 3; ++i)
+            for (float f : {1.f, 2.f, 3.f}) putf(s, f);
+        feed_all(s);
+    };
+    draw_one();
+    draw_one();  // nothing changed
+    feed_all(xf(0, {fbits(1), 0, 0, fbits(5), 0, fbits(1), 0, 0, 0, 0, fbits(1), 0}));  // the position matrix 0 moves
+    draw_one();
+    feed_all(cp(0x30, 3));  // another matrix index
+    draw_one();
+    feed_all(xf(0x1020, {fbits(2), 0, fbits(2), 0, fbits(1), 0, 1}));  // the projection
+    draw_one();
+    feed_all(xf(0x1040, {6u << 7, 6u << 7}));  // a texgen reads another set
+    draw_one();
+    CHECK_EQ(g_draws.size(), 6);
+    if (g_draws.size() == 6) {
+        CHECK(g_draws[0].xform && g_draws[0].xsent > 0);
+        CHECK_EQ(g_draws[1].xsent, 0);
+        CHECK_EQ(g_draws[1].hserial, g_draws[0].hserial);
+        for (int i = 2; i < 6; ++i) {
+            CHECK(g_draws[size_t(i)].xsent > 0);
+            CHECK_EQ(g_draws[size_t(i)].hserial, g_draws[size_t(i) - 1].hserial + 1);
+        }
+        if (g_draws[2].header.size() > 3) CHECK_NEAR(g_draws[2].header[3], 5);    // the moved matrix: row 0, translation
+        if (g_draws[3].header.size() > 3) CHECK_NEAR(g_draws[3].header[3], 10);   // matrix 3 (the setup's, moved by (10, 20, 30))
+        if (g_draws[4].header.size() > 24) CHECK_NEAR(g_draws[4].header[24], 2);  // p0
+    }
+    g_gpu_xform = false;
+    g_compact_vertices = false;
+}
+
 int main() {
     CHECK(g_mem.init());
+    test_xform_header_follows_matrices();
     test_cp_registers();
     test_xf_load();
     test_xf_indexed_load();

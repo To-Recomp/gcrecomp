@@ -116,7 +116,7 @@ PadState keyboard_to_pad(const KeyMap& map, const bool* keys, int count);
 // True when nothing is pressed or deflected (used to decide when a device starts being "used").
 bool is_neutral(const PadState& p);
 
-// Keys the host program keeps for itself: F10, the diagnostic hotkey (docs/DEBUGGING.md), and F1, the settings overlay.
+// Keys the host program keeps for itself: F10, the diagnostic hotkey (docs/DEBUGGING.md), F9, the frame recording (gp_record.h), and F1, the settings overlay.
 // A keyboard map cannot bind them.
 bool is_reserved_key(int scancode);
 
