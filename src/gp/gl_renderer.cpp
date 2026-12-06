@@ -220,6 +220,7 @@ struct MappedRing {
     }
 };
 MappedRing g_vring, g_iring;
+bool g_xform_written = false;  // headers or palettes were written since the last draw call: the GPU's texture cache must not keep what it read before
 // GCRECOMP_GPU_XFORM: the constants of the draws (headers) and the matrix palettes are written once, into the slot the parser named for them
 // (xform_header_index), and read by the vertex shader as buffer textures: nothing is patched into the vertices. The slots follow one another
 // (serial % slots), so a segment is entered, never allocated; entering one waits for the fence of the draws that read it a lap ago.
@@ -1938,20 +1939,24 @@ bool init(int window_w, int window_h, const char* screenshot_dir, int max_screen
         const char* why = nullptr;
         if (!g_vring.ok()) why = "no persistent mapped rings";
         else if (!g_program_early) why = "no early fragment tests";
-        else if (!glTexBuffer) why = "no glTexBuffer";
+        else if (!glTexBuffer || !glMemoryBarrier) why = "no glTexBuffer / glMemoryBarrier";
         else if (merge_env && std::atoi(merge_env) == 0) why = "draw batching is off";
         else {
             GLint max_texels = 0;
             glGetIntegerv(GL_MAX_TEXTURE_BUFFER_SIZE, &max_texels);
-            if (size_t(max_texels) < size_t(kXformHeaderSlotVec4) * kXformSlots) why = "the buffer texture is too small";
+            if (const char* e = std::getenv("GCRECOMP_GP_XFORM_SLOTS")) {  // a test: few slots, so that the rings wrap often
+                const uint32_t n = uint32_t(std::atoi(e)) / 16 * 16;
+                if (n >= 32) g_xform_slots = n, g_xform_palette_slots = std::max<uint32_t>(32, n / 8 / 16 * 16);
+            }
+            if (size_t(max_texels) < size_t(kXformHeaderSlotVec4) * g_xform_slots) why = "the buffer texture is too small";
         }
         if (!why) {
             glGenBuffers(1, &g_dbuf);
             glBindBuffer(GL_TEXTURE_BUFFER, g_dbuf);
-            if (!g_dring.init(GL_TEXTURE_BUFFER, kXformHeaderSlotVec4 * 16, kXformSlots, kXformSlots / 16)) why = "the constants buffer did not map";
+            if (!g_dring.init(GL_TEXTURE_BUFFER, kXformHeaderSlotVec4 * 16, g_xform_slots, g_xform_slots / 16)) why = "the constants buffer did not map";
             glGenBuffers(1, &g_pbuf);
             glBindBuffer(GL_TEXTURE_BUFFER, g_pbuf);
-            if (!why && !g_pring.init(GL_TEXTURE_BUFFER, kXformPaletteVec4 * 16, kXformPaletteSlots, kXformPaletteSlots / 16)) why = "the palette buffer did not map";
+            if (!why && !g_pring.init(GL_TEXTURE_BUFFER, kXformPaletteVec4 * 16, g_xform_palette_slots, g_xform_palette_slots / 16)) why = "the palette buffer did not map";
         }
         if (!why) {
             glActiveTexture(GL_TEXTURE15);
@@ -2241,6 +2246,12 @@ void flush_batch(int why) {
     }
     if (!g_vring.ok()) glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(idx_bytes), g_batch.idx.data(), GL_STREAM_DRAW);
     const void* const index_at = reinterpret_cast<const void*>(iring_off);  // a byte offset into the element buffer
+    if (g_xform_written || g_batch.layout >= 18) {
+        // The constants and the vertices were written by the CPU into mapped memory that earlier draws of this command stream read: a texture or
+        // vertex cache that kept a line they share with this batch's data (Intel's do not snoop the CPU's writes) would hand out the old bytes.
+        glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT | GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT | GL_ELEMENT_ARRAY_BARRIER_BIT | GL_CLIENT_MAPPED_BUFFER_BARRIER_BIT);
+        g_xform_written = false;
+    }
     glDrawElementsBaseVertex(GL_TRIANGLES, GLsizei(g_batch.idx.size()), GL_UNSIGNED_INT, index_at, first);
     ++g_render_stats.gl_draws;
     if (g_batch.early_z) {
@@ -2344,6 +2355,7 @@ void batch_add(const DrawCall& call, const State& s) {
                 ++g_batch.xheaders;
             }
             if (call.new_palette) g_pring.write(call.pserial, call.xdata + size_t(call.xsent) * 4, kXformPaletteVec4);
+            if (call.xsent || call.new_palette) g_xform_written = true;
         }
         g_batch.floats += floats;
     }

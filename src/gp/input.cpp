@@ -4,6 +4,7 @@
 #include "gcrecomp/gp/bindings.h"
 #include "gcrecomp/gp/gp.h"
 #include "diag.h"
+#include "gp_record.h"
 
 #include <SDL3/SDL.h>
 
@@ -405,7 +406,7 @@ PadState keyboard_to_pad(const KeyMap& map, const bool* keys, int count) {
     return p;
 }
 
-bool is_reserved_key(int scancode) { return scancode == SDL_SCANCODE_F10 || scancode == SDL_SCANCODE_F1; }
+bool is_reserved_key(int scancode) { return scancode == SDL_SCANCODE_F10 || scancode == SDL_SCANCODE_F9 || scancode == SDL_SCANCODE_F1; }
 
 bool is_neutral(const PadState& p) {
     return p.buttons == 0 && p.stick_x == 0 && p.stick_y == 0 && p.substick_x == 0 && p.substick_y == 0 &&
@@ -611,6 +612,15 @@ void handle_event(const SDL_Event& e) {
     }
     if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.scancode == SDL_SCANCODE_F10) {
         request_diag("");
+    } else if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.scancode == SDL_SCANCODE_F9) {
+        // F9: the next 30 presented frames, as a recording gp_replay plays (the draws and the guest memory they read), next to the F10 bundles.
+        const auto now = std::chrono::system_clock::now();
+        const std::time_t t = std::chrono::system_clock::to_time_t(now);
+        char stamp[32];
+        std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", std::localtime(&t));
+        const std::string path = diag::output_dir() + "/frames-" + stamp + ".gprec";
+        if (record::request(path.c_str(), 30)) std::fprintf(stderr, "[record] F9: the next 30 frames go to %s\n", path.c_str());
+        else std::fprintf(stderr, "[record] F9: a recording is already under way\n");
     } else if (e.type == SDL_EVENT_GAMEPAD_ADDED) {
         open_gamepad(e.gdevice.which);
     } else if (e.type == SDL_EVENT_GAMEPAD_REMOVED) {

@@ -118,6 +118,10 @@ typedef std::uint64_t GLuint64;
 #define GL_TEXTURE_BUFFER 0x8C2A
 #define GL_TEXTURE15 0x84CF
 #define GL_TEXTURE14 0x84CE
+#define GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT 0x00000001
+#define GL_ELEMENT_ARRAY_BARRIER_BIT 0x00000002
+#define GL_TEXTURE_FETCH_BARRIER_BIT 0x00000008
+#define GL_CLIENT_MAPPED_BUFFER_BARRIER_BIT 0x00004000
 #define GL_MAX_TEXTURE_BUFFER_SIZE 0x8C2B
 #define GL_RGBA32F 0x8814
 #define GL_TEXTURE_BASE_LEVEL 0x813C
@@ -229,6 +233,7 @@ typedef std::uint64_t GLuint64;
 #define GCRECOMP_GL_OPTIONAL_FUNCTIONS(X) \
     X(void, glBufferStorage, (GLenum target, GLsizeiptr size, const void *data, GLbitfield flags)) \
     X(void, glTexBuffer, (GLenum target, GLenum internalformat, GLuint buffer)) \
+    X(void, glMemoryBarrier, (GLbitfield barriers)) \
 
 #define GCRECOMP_GL_DECLARE(ret, name, params) extern "C++" ret(GCRECOMP_GLAPI* name) params;
 GCRECOMP_GL_FUNCTIONS(GCRECOMP_GL_DECLARE)
