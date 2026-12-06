@@ -2,7 +2,6 @@
 // Unit tests for the window thread (src/gp/window_thread.*): the thread that owns the game window and pulls its events, so
 // that the window keeps answering Windows whatever the game's own threads are doing. Runs on SDL's dummy video driver: no
 // display, no GL.
-#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <string>
@@ -107,39 +106,6 @@ int main() {
     CHECK(w.start("again", 320, 240, 0) != nullptr);
     CHECK(w.running());
     w.stop();
-
-    // A close request that nothing answers within the grace period is reported once, on the window thread, no sooner than the grace
-    // period after the request; nothing is reported while no close request has been made.
-    {
-        using Clock = std::chrono::steady_clock;
-        WindowThread v;
-        std::atomic<int> fired{0};
-        std::thread::id fired_on;
-        Clock::time_point fired_at;
-        v.on_close_unanswered(std::chrono::milliseconds(150), [&] {
-            fired_on = std::this_thread::get_id();
-            fired_at = Clock::now();
-            ++fired;
-        });
-        SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
-        CHECK(v.start("close", 320, 240, 0) != nullptr);
-        std::this_thread::sleep_for(std::chrono::milliseconds(400));
-        CHECK(fired == 0);  // windows events (shown, focus) are not close requests
-        SDL_Event quit;
-        SDL_zero(quit);
-        quit.type = SDL_EVENT_QUIT;
-        const auto asked = Clock::now();
-        SDL_PushEvent(&quit);
-        for (int i = 0; i < 400 && fired == 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        CHECK(fired == 1);
-        CHECK(fired_on == v.thread_id());
-        CHECK(fired_at - asked >= std::chrono::milliseconds(150));
-        // The game still gets the request through drain(), and the callback is not repeated.
-        CHECK(collect(v, SDL_EVENT_QUIT, 1).size() == 1);
-        std::this_thread::sleep_for(std::chrono::milliseconds(400));
-        CHECK(fired == 1);
-        v.stop();
-    }
 
     if (g_failures == 0) std::printf("window_thread_test: all passed\n");
     return g_failures == 0 ? 0 : 1;

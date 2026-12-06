@@ -16,7 +16,6 @@
 
 #include <SDL3/SDL.h>
 
-#include <chrono>
 #include <condition_variable>
 #include <functional>
 #include <mutex>
@@ -33,12 +32,6 @@ public:
     // Starts the thread: SDL_Init(SDL_INIT_VIDEO), `prepare` (the SDL_GL_SetAttribute calls: they belong to the thread that
     // creates the window), SDL_CreateWindow. Returns the window, or nullptr (error() says why) with the thread already gone.
     SDL_Window* start(const char* title, int width, int height, SDL_WindowFlags flags, const std::function<void()>& prepare = {});
-
-    // Before start(): when a close request (SDL_EVENT_QUIT, SDL_EVENT_WINDOW_CLOSE_REQUESTED) has not ended the process `grace` after it
-    // was seen, `unanswered` is called once, on the window thread. The game normally answers within a frame (the events are handed to it
-    // by drain() and it exits); this is for when it cannot: a guest thread that keeps interrupts masked never reaches the place where
-    // the host looks at the window's events, and a window nobody can close is worse than a game that leaves without ceremony.
-    void on_close_unanswered(std::chrono::milliseconds grace, std::function<void()> unanswered);
 
     // Calls `handle` for every event the thread has pulled since the last call, oldest first, on the calling thread. The
     // text of text input events stays valid during the call.
@@ -75,8 +68,6 @@ private:
     std::vector<Entry> events_;
     std::vector<std::function<void()>> tasks_;
     unsigned tasks_done_ = 0, tasks_posted_ = 0;
-    std::chrono::milliseconds close_grace_{0};
-    std::function<void()> close_unanswered_;
 };
 
 }  // namespace gcrecomp::gp

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "window_thread.h"
 
-#include <cstdio>
 #include <utility>
 
 namespace gcrecomp::gp {
@@ -44,12 +43,6 @@ constexpr size_t kHardLimit = 65536;   // everything is dropped beyond this many
 
 }  // namespace
 
-void WindowThread::on_close_unanswered(std::chrono::milliseconds grace, std::function<void()> unanswered) {
-    std::lock_guard<std::mutex> lk(m_);
-    close_grace_ = grace;
-    close_unanswered_ = std::move(unanswered);
-}
-
 SDL_Window* WindowThread::start(const char* title, int width, int height, SDL_WindowFlags flags, const std::function<void()>& prepare) {
     std::unique_lock<std::mutex> lk(m_);
     if (state_ == State::Running || state_ == State::Starting) return window_;
@@ -88,7 +81,6 @@ void WindowThread::main(const std::string& title, int width, int height, SDL_Win
         fail("cannot create a window");
         return;
     }
-    std::fprintf(stderr, "[gp] window thread: running\n");
     {
         std::lock_guard<std::mutex> lk(m_);
         window_ = window;
@@ -96,33 +88,12 @@ void WindowThread::main(const std::string& title, int width, int height, SDL_Win
         state_ = State::Running;
         cv_.notify_all();
     }
-    std::function<void()> unanswered;
-    std::chrono::milliseconds grace{0};
-    {
-        std::lock_guard<std::mutex> lk(m_);
-        unanswered = close_unanswered_;
-        grace = close_grace_;
-    }
-    bool close_seen = false, close_fired = false;
-    std::chrono::steady_clock::time_point close_at;
     for (;;) {
         // Waking up every few milliseconds is what keeps the window answering; an event wakes it at once.
         SDL_Event e;
         if (SDL_WaitEventTimeout(&e, 4)) {
-            auto take = [&](const SDL_Event& ev) {
-                if (!close_seen && (ev.type == SDL_EVENT_QUIT || ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)) {
-                    close_seen = true;
-                    close_at = std::chrono::steady_clock::now();
-                    std::fprintf(stderr, "[gp] window thread: close request seen (event %u)\n", unsigned(ev.type));
-                }
-                enqueue(ev);
-            };
-            take(e);
-            while (SDL_PollEvent(&e)) take(e);
-        }
-        if (close_seen && !close_fired && unanswered && std::chrono::steady_clock::now() - close_at >= grace) {
-            close_fired = true;
-            unanswered();
+            enqueue(e);
+            while (SDL_PollEvent(&e)) enqueue(e);
         }
         std::vector<std::function<void()>> tasks;
         bool stop;
