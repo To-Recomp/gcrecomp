@@ -219,9 +219,62 @@ struct MappedRing {
         for (int s = seg_of(from); s < cur && s <= last; ++s) put_fence(s);
     }
 };
-float g_palette[kXformPaletteVec4 * 4] = {};  // the last palette a transformed draw brought (DrawCall::new_palette)
-MappedRing g_vring, g_iring, g_dring;  // g_dring: the constants of transformed draws (a buffer texture)
-GLuint g_dbuf = 0, g_dtex = 0;
+MappedRing g_vring, g_iring;
+// GCRECOMP_GPU_XFORM: the constants of the draws (headers) and the matrix palettes are written once, into the slot the parser named for them
+// (xform_header_index), and read by the vertex shader as buffer textures: nothing is patched into the vertices. The slots follow one another
+// (serial % slots), so a segment is entered, never allocated; entering one waits for the fence of the draws that read it a lap ago.
+struct SlotRing {
+    static constexpr int kMaxSegments = 32;
+    uint8_t* ptr = nullptr;
+    size_t slot_bytes = 0;
+    uint32_t nslots = 0, seg_slots = 0;
+    int nseg = 0, cur = -1;
+    GLsync fence[kMaxSegments] = {};
+    bool pending[kMaxSegments] = {};  // left since the last draws: a fence goes behind the next ones
+    bool ok() const { return ptr != nullptr; }
+    bool init(GLenum target, size_t slot, uint32_t slots, uint32_t seg) {
+        const size_t bytes = slot * slots;
+        glBufferStorage(target, GLsizeiptr(bytes), nullptr, GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT);
+        void* m = glMapBufferRange(target, 0, GLsizeiptr(bytes), GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT);
+        if (!m) return false;
+        ptr = static_cast<uint8_t*>(m);
+        slot_bytes = slot;
+        nslots = slots;
+        seg_slots = seg;
+        nseg = int(slots / seg);
+        return nseg <= kMaxSegments;
+    }
+    void write(uint32_t serial, const float* data, uint32_t vec4) {
+        const uint32_t slot = serial % nslots;
+        const int seg = int(slot / seg_slots);
+        if (seg != cur) {
+            if (cur >= 0) pending[cur] = true;
+            if (fence[seg]) {
+                const GLenum r = glClientWaitSync(fence[seg], 0, 0);
+                if (r != GL_ALREADY_SIGNALED && r != GL_CONDITION_SATISFIED) {
+                    ++g_render_stats.ring_waits;
+                    bench::ScopedNs timer(g_render_stats.ring_wait_ns);
+                    glClientWaitSync(fence[seg], GL_SYNC_FLUSH_COMMANDS_BIT, 2000000000ull);
+                }
+                glDeleteSync(fence[seg]);
+                fence[seg] = nullptr;
+            }
+            pending[seg] = false;
+            cur = seg;
+        }
+        std::memcpy(ptr + size_t(slot) * slot_bytes, data, size_t(vec4) * 16);
+    }
+    // Draws that read what was written are issued: the segments that were left get their fences.
+    void issued() {
+        for (int i = 0; i < nseg; ++i)
+            if (pending[i] && !fence[i]) {
+                fence[i] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+                pending[i] = false;
+            }
+    }
+};
+SlotRing g_dring, g_pring;
+GLuint g_dbuf = 0, g_dtex = 0, g_pbuf = 0, g_ptex = 0;
 bool g_efb_bound = false;  // GL_FRAMEBUFFER is the EFB framebuffer (draw() binds it lazily; EFB copies unbind it)
 uint64_t g_indirect_draws = 0;
 // How often the game used the features that are only visible on screen, reported at shutdown.
@@ -271,9 +324,12 @@ layout(location = 9) in vec3 a_uv6;
 layout(location = 10) in vec3 a_uv7;
 layout(location = 11) in vec3 a_view;
 layout(location = 12) in vec3 a_nrm;
-layout(location = 13) in float a_pmidx;  // GCRECOMP_GPU_XFORM: the vertex's own matrix index (a draw with a palette)
+layout(location = 13) in float a_pmidx;
+layout(location = 14) in uvec4 a_ic0;  // GCRECOMP_GPU_XFORM: the vertex colours, 8 bits a component
+layout(location = 15) in uvec4 a_ic1;  // GCRECOMP_GPU_XFORM: the vertex's own matrix index (a draw with a palette)
 uniform int u_gpu_light;   // 0: the colours are the vertex's, 1: lit here, 2: transformed and lit here (GCRECOMP_GPU_XFORM)
-uniform samplerBuffer u_dtex;  // the constants of the draws of a batch (DrawCall::xdata)
+uniform samplerBuffer u_dtex;  // the headers of constants of the draws (DrawCall::xdata)
+uniform samplerBuffer u_ptex;  // the matrix palettes
 uniform int u_nfactors;
 uniform vec4 u_fa[128];
 uniform vec4 u_lcolor[8];
@@ -293,7 +349,8 @@ float xdiv(float a, float b) {
     precise float r = fma(-q, b, a);
     return fma(r, 1.0 / b, q);
 }
-float dword(int at, int k) { return texelFetch(u_dtex, at + (k >> 2))[k & 3]; }  // word k of the vec4s from `at`
+vec4 ucolor(uvec4 c) { return vec4(xdiv(float(c.x), 255.0), xdiv(float(c.y), 255.0), xdiv(float(c.z), 255.0), xdiv(float(c.w), 255.0)); }
+float dword(int at, int k) { return texelFetch(u_ptex, at + (k >> 2))[k & 3]; }  // word k of the vec4s from `at`
 float clamp01(float v) { return min(max(v, 0.0), 1.0); }
 float light_factor(int f, vec3 pos, vec3 nrm) {
     vec4 A = u_fa[4 * f], K = u_fa[4 * f + 1];
@@ -354,7 +411,7 @@ void main() {
         bool pm = F.w >= 0.0;  // the matrices are the vertex's own from the palette (F.w: where the palette is)
         int pal = int(F.w + 0.5), pi = int(a_pmidx + 0.5);
         vec4 m0, m1, m2;
-        if (pm) { m0 = texelFetch(u_dtex, pal + pi); m1 = texelFetch(u_dtex, pal + pi + 1); m2 = texelFetch(u_dtex, pal + pi + 2); }
+        if (pm) { m0 = texelFetch(u_ptex, pal + pi); m1 = texelFetch(u_ptex, pal + pi + 1); m2 = texelFetch(u_ptex, pal + pi + 2); }
         else { m0 = texelFetch(u_dtex, d); m1 = texelFetch(u_dtex, d + 1); m2 = texelFetch(u_dtex, d + 2); }
         precise vec3 view = vec3(m0.x * p.x + m0.y * p.y + m0.z * p.z + m0.w,
                          m1.x * p.x + m1.y * p.y + m1.z * p.z + m1.w,
@@ -393,8 +450,8 @@ void main() {
             if (len > 0.0) { t.x /= len; t.y /= len; t.z /= len; }
             for (int f = 0; f < u_nfactors; ++f) g_factor[f] = light_factor(f, view, t);
         }
-        v_c0 = lit_channel(0, a_c0);
-        v_c1 = lit_channel(1, a_c1);
+        v_c0 = lit_channel(0, ucolor(a_ic0));
+        v_c1 = lit_channel(1, ucolor(a_ic1));
         vec2 st[8] = vec2[8](a_uv0.xy, a_uv1.xy, a_uv2.xy, a_uv3.xy, a_uv4.xy, a_uv5.xy, a_uv6.xy, a_uv7.xy);
         int nt = int(F.y + 0.5);
         for (int i = 0; i < 8; ++i) {
@@ -1726,6 +1783,7 @@ bool init(int window_w, int window_h, const char* screenshot_dir, int max_screen
             l.camb = glGetUniformLocation(prog, "u_camb");
             l.clf = glGetUniformLocation(prog, "u_clf");
             glUniform1i(glGetUniformLocation(prog, "u_dtex"), 15);
+            glUniform1i(glGetUniformLocation(prog, "u_ptex"), 14);
         }
         for (int m = 0; m < 8; ++m) {
             char name[16];
@@ -1885,18 +1943,25 @@ bool init(int window_w, int window_h, const char* screenshot_dir, int max_screen
         else {
             GLint max_texels = 0;
             glGetIntegerv(GL_MAX_TEXTURE_BUFFER_SIZE, &max_texels);
-            if (size_t(max_texels) < (size_t(32) << 20) / 16) why = "the buffer texture is too small";
+            if (size_t(max_texels) < size_t(kXformHeaderSlotVec4) * kXformSlots) why = "the buffer texture is too small";
         }
         if (!why) {
             glGenBuffers(1, &g_dbuf);
             glBindBuffer(GL_TEXTURE_BUFFER, g_dbuf);
-            if (!g_dring.init(GL_TEXTURE_BUFFER, size_t(32) << 20, size_t(4) << 20)) why = "the constants buffer did not map";
+            if (!g_dring.init(GL_TEXTURE_BUFFER, kXformHeaderSlotVec4 * 16, kXformSlots, kXformSlots / 16)) why = "the constants buffer did not map";
+            glGenBuffers(1, &g_pbuf);
+            glBindBuffer(GL_TEXTURE_BUFFER, g_pbuf);
+            if (!why && !g_pring.init(GL_TEXTURE_BUFFER, kXformPaletteVec4 * 16, kXformPaletteSlots, kXformPaletteSlots / 16)) why = "the palette buffer did not map";
         }
         if (!why) {
             glActiveTexture(GL_TEXTURE15);
             glGenTextures(1, &g_dtex);
             glBindTexture(GL_TEXTURE_BUFFER, g_dtex);
             glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32F, g_dbuf);
+            glActiveTexture(GL_TEXTURE14);
+            glGenTextures(1, &g_ptex);
+            glBindTexture(GL_TEXTURE_BUFFER, g_ptex);
+            glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32F, g_pbuf);
             glActiveTexture(GL_TEXTURE0);
             std::fprintf(stderr, "[GL] vertices transformed by the vertex shader (GCRECOMP_GPU_XFORM=1, experimental)\n");
         } else {
@@ -1922,15 +1987,20 @@ bool init(int window_w, int window_h, const char* screenshot_dir, int max_screen
             const int rest = idx - 18 - (has_pm ? 18 : 0);
             const bool has_nrm = rest >= 9;
             const int ns = rest - (has_nrm ? 9 : 0);
-            const int head = 12 + (has_nrm ? 3 : 0);
+            const int head = 6 + (has_nrm ? 3 : 0);
             const GLsizei xstride = GLsizei((head + 2 * ns + (has_pm ? 1 : 0)) * sizeof(float));
             glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, xstride, (void*)0);
-            glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, xstride, (void*)(4 * sizeof(float)));
-            glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, xstride, (void*)(8 * sizeof(float)));
-            for (int i = 0; i < ns; ++i) glVertexAttribPointer(3 + i, 2, GL_FLOAT, GL_FALSE, xstride, (void*)((head + 2 * i) * sizeof(float)));
-            for (int i = 0; i < 3 + ns; ++i) glEnableVertexAttribArray(i);
+            glVertexAttribIPointer(14, 4, GL_UNSIGNED_BYTE, xstride, (void*)(4 * sizeof(float)));
+            glVertexAttribIPointer(15, 4, GL_UNSIGNED_BYTE, xstride, (void*)(5 * sizeof(float)));
+            glEnableVertexAttribArray(0);
+            glEnableVertexAttribArray(14);
+            glEnableVertexAttribArray(15);
+            for (int i = 0; i < ns; ++i) {
+                glVertexAttribPointer(3 + i, 2, GL_FLOAT, GL_FALSE, xstride, (void*)((head + 2 * i) * sizeof(float)));
+                glEnableVertexAttribArray(3 + i);
+            }
             if (has_nrm) {
-                glVertexAttribPointer(12, 3, GL_FLOAT, GL_FALSE, xstride, (void*)(12 * sizeof(float)));
+                glVertexAttribPointer(12, 3, GL_FLOAT, GL_FALSE, xstride, (void*)(6 * sizeof(float)));
                 glEnableVertexAttribArray(12);
             }
             if (has_pm) {
@@ -2038,12 +2108,7 @@ struct Batch {
     size_t floats = 0;  // floats of all the draws collected
     uint32_t stride = kVertexFloats;  // floats a vertex of the batch has (all draws of a batch have the same layout)
     int layout = 8;                   // ... and the same vertex array (DrawCall::layout(): lit by the shader or not, transformed or not)
-    // Transformed draws: their constants (a copy, vec4s) and, per draw, its first vertex in the batch, its vertex count and where its
-    // constants are in `xdata` (in vec4s). The vertices get the index of their draw's constants when they are copied to the GL buffer.
-    struct XDraw { uint32_t first, count, at; bool pm; };
-    std::vector<XDraw> xdraws;
-    std::vector<float> xdata;
-    int64_t palette_at = -1;  // where the palette the pm draws read is in `xdata` (vec4s), -1 when the batch has none yet
+    uint32_t xheaders = 0;  // headers written for the draws of the batch (it is drawn before the rings could lap)
 } g_batch;
 size_t g_ring_used = 0;
 bool g_in_draw = false;
@@ -2088,9 +2153,7 @@ void prepare_gpu_light(int layout) {
 static void batch_forget() {
     g_batch.verts.clear();
     g_batch.segs.clear();
-    g_batch.xdraws.clear();
-    g_batch.xdata.clear();
-    g_batch.palette_at = -1;
+    g_batch.xheaders = 0;
     g_batch.floats = 0;
     if (g_batch.retained) {
         g_batch.retained = false;
@@ -2129,25 +2192,9 @@ void flush_batch(int why) {
     bind_layout(g_batch.layout);
     prepare_gpu_light(g_batch.layout);
     GLint first = 0;
-    size_t vring_off = 0, iring_off = 0, dring_off = 0;
-    const size_t dbytes = g_batch.xdata.size() * sizeof(float);
+    size_t vring_off = 0, iring_off = 0;
     const size_t idx_bytes = g_batch.idx.size() * sizeof(uint32_t);
     if (g_vring.ok()) {
-        if (!g_batch.xdraws.empty()) {
-            // The constants of the draws go to their ring; each vertex says where its draw's are (slot 3, the w of the position). The vertices are
-            // written in the queue's records / the batch (cached memory, about to be copied) rather than in the GL buffer (write-combined).
-            dring_off = g_dring.alloc(dbytes, 16);
-            const uint32_t base = uint32_t(dring_off / 16);
-            for (const auto& xd : g_batch.xdraws)  // the draws with a palette: where it is, in the ring
-                if (xd.pm) g_batch.xdata[size_t(xd.at + 8) * 4 + 3] += float(base);
-            std::memcpy(g_dring.ptr + dring_off, g_batch.xdata.data(), dbytes);
-            for (size_t i = 0; i < g_batch.xdraws.size(); ++i) {
-                const auto& xd = g_batch.xdraws[i];  // (a retained batch's i-th segment is the i-th draw's vertices)
-                float* v = g_batch.retained ? const_cast<float*>(g_batch.segs[i].first) : const_cast<float*>(g_batch.verts.data()) + size_t(xd.first) * g_batch.stride;
-                const float at = float(base + xd.at);
-                for (uint32_t k = 0; k < xd.count; ++k, v += g_batch.stride) v[3] = at;
-            }
-        }
         vring_off = g_vring.alloc(bytes, kVertexBytes);
         if (g_batch.retained) {
             uint8_t* out = g_vring.ptr + vring_off;
@@ -2216,7 +2263,7 @@ void flush_batch(int why) {
     if (g_vring.ok()) {
         g_vring.issued(vring_off, bytes);
         g_iring.issued(iring_off, idx_bytes);
-        if (!g_batch.xdraws.empty()) g_dring.issued(dring_off, dbytes);
+        if (g_dring.ok()) g_dring.issued(), g_pring.issued();
     }
     batch_forget();
     g_batch.idx.clear();
@@ -2235,7 +2282,7 @@ void batch_add(const DrawCall& call, const State& s) {
         g_batch.stride = call.stride;
         g_batch.layout = layout;
     }
-    if (g_batch.open && (g_batch.floats * sizeof(float) > (8u << 20) || g_batch.xdata.size() * sizeof(float) > (2u << 20) || (g_batch.early_z && g_batch.boxes.size() >= 64) ||
+    if (g_batch.open && (g_batch.floats * sizeof(float) > (8u << 20) || g_batch.xheaders > 2000 || (g_batch.early_z && g_batch.boxes.size() >= 64) ||
                          (g_batch.floats && g_batch.retained != call.retain)))
         flush_batch(kWhySize);
     const bool early_z = needs_replay(s);
@@ -2292,56 +2339,57 @@ void batch_add(const DrawCall& call, const State& s) {
             verts.used += floats;
         }
         if (call.xform) {
-            // The constants of the draw (a copy: the record is gone before the batch is drawn in the non-retaining modes). The palette the
-            // XF matrix memory made is kept (g_palette) and goes into the batch once for the draws that read it.
-            const uint32_t header = call.xvec4 - (call.new_palette ? uint32_t(kXformPaletteVec4) : 0u);
-            if (call.new_palette) {
-                std::memcpy(g_palette, call.xdata + size_t(header) * 4, sizeof g_palette);
-                g_batch.palette_at = -1;  // the batch's copy is stale
+            if (call.xsent) {
+                g_dring.write(call.hserial, call.xdata, call.xsent);
+                ++g_batch.xheaders;
             }
-            const uint32_t at = uint32_t(g_batch.xdata.size() / 4);
-            g_batch.xdata.insert(g_batch.xdata.end(), call.xdata, call.xdata + size_t(header) * 4);
-            if (call.has_pm) {
-                if (g_batch.palette_at < 0) {
-                    g_batch.palette_at = int64_t(g_batch.xdata.size() / 4);
-                    g_batch.xdata.insert(g_batch.xdata.end(), g_palette, g_palette + kXformPaletteVec4 * 4);
-                }
-                g_batch.xdata[size_t(at + 8) * 4 + 3] = float(g_batch.palette_at);  // relative; the ring's base is added at the flush
-            }
-            g_batch.xdraws.push_back({base, n, at, call.has_pm});
+            if (call.new_palette) g_pring.write(call.pserial, call.xdata + size_t(call.xsent) * 4, kXformPaletteVec4);
         }
         g_batch.floats += floats;
     }
+    // The triangle list of the draw, written straight into the index array (no push_back per index).
+    const size_t old_size = idx.size();
     switch (call.primitive) {
-        case kTriangles:
-            for (uint32_t i = 0; i + 2 < n; i += 3) {
-                idx.push_back(base + i);
-                idx.push_back(base + i + 1);
-                idx.push_back(base + i + 2);
+        case kTriangles: {
+            idx.resize(old_size + size_t(n / 3) * 3);
+            uint32_t* o = idx.data() + old_size;
+            for (uint32_t i = 0; i + 2 < n; i += 3, o += 3) {
+                o[0] = base + i;
+                o[1] = base + i + 1;
+                o[2] = base + i + 2;
             }
             break;
-        case kQuads:
-            for (uint32_t q = 0; q + 3 < n; q += 4) {
+        }
+        case kQuads: {
+            idx.resize(old_size + size_t(n / 4) * 6);
+            uint32_t* o = idx.data() + old_size;
+            for (uint32_t q = 0; q + 3 < n; q += 4, o += 6) {
                 const uint32_t b = base + q;
-                const uint32_t quad[6] = {b, b + 1, b + 2, b, b + 2, b + 3};
-                idx.insert(idx.end(), quad, quad + 6);
+                o[0] = b, o[1] = b + 1, o[2] = b + 2, o[3] = b, o[4] = b + 2, o[5] = b + 3;
             }
             break;
-        case kTriangleStrip:
-            for (uint32_t i = 0; i + 2 < n; ++i) {
+        }
+        case kTriangleStrip: {
+            idx.resize(old_size + (n >= 2 ? size_t(n - 2) * 3 : 0));
+            uint32_t* o = idx.data() + old_size;
+            for (uint32_t i = 0; i + 2 < n; ++i, o += 3) {
                 // GL's own decomposition: every odd triangle swaps its first two vertices to keep the winding.
-                idx.push_back(base + i + (i & 1));
-                idx.push_back(base + i + 1 - (i & 1));
-                idx.push_back(base + i + 2);
+                o[0] = base + i + (i & 1);
+                o[1] = base + i + 1 - (i & 1);
+                o[2] = base + i + 2;
             }
             break;
-        default:  // kTriangleFan
-            for (uint32_t i = 0; i + 2 < n; ++i) {
-                idx.push_back(base);
-                idx.push_back(base + i + 1);
-                idx.push_back(base + i + 2);
+        }
+        default: {  // kTriangleFan
+            idx.resize(old_size + (n >= 2 ? size_t(n - 2) * 3 : 0));
+            uint32_t* o = idx.data() + old_size;
+            for (uint32_t i = 0; i + 2 < n; ++i, o += 3) {
+                o[0] = base;
+                o[1] = base + i + 1;
+                o[2] = base + i + 2;
             }
             break;
+        }
     }
 }
 

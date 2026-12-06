@@ -57,7 +57,12 @@ extern bool g_gpu_xform;  // GCRECOMP_GPU_XFORM=1 and the renderer can do it (it
 // The matrix palette a draw with per-vertex matrix indices reads: XF words 0..263 (66 rows: 64 position matrices of 3 rows, the last ones
 // reach past the memory like the CPU path's read) and the normal matrices, XF 0x400.. (104 words).
 constexpr int kXformPaletteVec4 = 66 + 26;
-constexpr int kXformMaxVec4 = 9 + 4 * 8 + kXformPaletteVec4;  // the most vec4s of constants a draw has (9 + 4 per texgen, and a palette)
+constexpr int kXformHeaderSlotVec4 = 9 + 4 * 8;             // a header has 9 vec4s + 4 per texgen (at most 8)
+constexpr int kXformMaxVec4 = kXformHeaderSlotVec4 + kXformPaletteVec4;  // the most vec4s a draw sends
+constexpr uint32_t kXformSlots = 16384, kXformPaletteSlots = 2048;      // slots of the two rings
+// The slot (in vec4s) a vertex names for header number `hserial`, and where the palette `pserial` is.
+inline float xform_header_index(uint32_t hserial) { return float((hserial % kXformSlots) * kXformHeaderSlotVec4); }
+inline int xform_palette_index(uint32_t pserial) { return int((pserial % kXformPaletteSlots) * kXformPaletteVec4); }
 extern bool g_gpu_light;  // GCRECOMP_GPU_LIGHT=1 and the renderer's lighting vertex shader built: lit draws may be lit on the GPU
 
 struct DrawCall {
@@ -70,15 +75,20 @@ struct DrawCall {
     // and normal (3 + 3 floats); the vertex shader lights it (renderer::set_lighting is the state it uses).
     bool gpu_light = false;
     uint32_t ntex() const { return (stride - kVertexHeadFloats - (gpu_light ? 6u : 0u)) / 3; }
-    // GCRECOMP_GPU_XFORM: the vertex shader also transforms. The vertex is the decoded position (xyz) and the index of its draw's constants (w), the two
-    // vertex colours, the normal when there is one (`has_nrm`), and `ns` texture coordinate sets as decoded (2 floats each): 12 (+3) + 2 * ns floats.
+    // GCRECOMP_GPU_XFORM: the vertex shader also transforms. The vertex is the decoded position (xyz) and the slot of its draw's constants (w), the two
+    // vertex colours as 8-bit integers (every colour format widens to 8 bits, so nothing is lost: 4 bytes each), the normal when there is one (`has_nrm`),
+    // and `ns` texture coordinate sets as decoded (2 floats each): 6 (+3) + 2 * ns (+1 for a matrix index) floats.
     // The constants of the draw (the position and normal matrices, the projection, the depth mapping, the texgens and their matrices) are
     // `xvec4` vec4s at `xdata`; the renderer puts them where the shader reads them and writes their index into the vertices.
     // A vertex with a matrix index of its own (`has_pm`, GX_VA_PNMTXIDX; the 6 bits as a float after the texcoords) takes its position and normal
     // matrices from the palette: the first `kXformPaletteVec4` vec4s after the header of the constants when `new_palette` (it is sent when
     // the XF matrix memory changed since the last one), else the renderer's last one.
+    // The constants live in two rings the renderer writes and the shader reads, in slots the parser names (kXformHeaderSlotVec4 / kXformPaletteVec4 vec4s
+    // each): header number `hserial` is at slot hserial % kXformSlots, and the vertices carry that slot's first vec4 (the w of the position); a draw
+    // whose constants equal those of the draw before it sends none (`xsent` 0) and names the same slot. `xdata` is the `xsent` vec4s of header, then
+    // (`new_palette`) the palette `pserial` goes to its slot of the palette ring; a vertex with a matrix index reads the palette the header names.
     bool xform = false, has_nrm = false, has_pm = false, new_palette = false;
-    uint32_t ns = 0, xvec4 = 0;
+    uint32_t ns = 0, xvec4 = 0, xsent = 0, hserial = 0, pserial = 0;
     const float* xdata = nullptr;
     // Which vertex array the draw needs: the texcoord sets (0..8), +9 when the shader lights it, 18 + (matrix index ? 18 : 0) + (normal ? 9 : 0) + sets
     // for a transformed one (54 in all).
@@ -121,9 +131,11 @@ void feed(const uint8_t* data, size_t n);
 // Implemented by gl_renderer.cpp (tests provide a recording one).
 // The constants of a transformed draw (DrawCall::xdata) from the XF and BP state: [0..2] the position matrix of `base_pos_mtx` (3 rows), [3..5] its
 // normal matrix, [6] p0..p3, [7] p4, p5, the far depth and the depth range of the viewport, [8] orthographic, the number of texgens, 16777215, and
-// where the palette is (-1: the renderer fills it in); then per texgen 4 vec4s: row and projective, and the 3 rows of its matrix. `palette` adds the
-// kXformPaletteVec4 vec4s of the matrix palette. Returns the vec4s written.
-uint32_t xform_constants(const State& s, uint32_t base_pos_mtx, const uint32_t base_tex_mtx[8], bool palette, float* d);
+// where the palette is (`palette_index`, -1 for a draw without matrix indices, whose position and normal matrices are then in [0..5]; with indices they are
+// zero, so that draws of one object send one header); then per texgen 4 vec4s: row and projective, and the 3 rows of its matrix. Returns the vec4s written.
+uint32_t xform_constants(const State& s, uint32_t base_pos_mtx, const uint32_t base_tex_mtx[8], int palette_index, float* d);
+// The matrix palette (kXformPaletteVec4 vec4s): XF words 0..263 and the normal matrices from 0x400.
+void xform_palette(const State& s, float* d);
 
 namespace renderer {
 bool init(int window_w, int window_h, const char* screenshot_dir, int max_screenshots);

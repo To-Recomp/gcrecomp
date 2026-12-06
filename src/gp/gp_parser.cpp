@@ -42,28 +42,29 @@ float State::xf_float(uint32_t addr) const {
     return f;
 }
 
-uint32_t xform_constants(const State& s, uint32_t base_pos_mtx, const uint32_t base_tex_mtx[8], bool palette, float* d) {
+uint32_t xform_constants(const State& s, uint32_t base_pos_mtx, const uint32_t base_tex_mtx[8], int palette_index, float* d) {
     const uint32_t ntexgens = std::min<uint32_t>(s.bp[0x00] & 0xF, 8);
-    for (uint32_t k = 0; k < 12; ++k) d[k] = s.xf_float(base_pos_mtx * 4 + k);
+    const bool own = palette_index < 0;
+    for (uint32_t k = 0; k < 12; ++k) d[k] = own ? s.xf_float(base_pos_mtx * 4 + k) : 0.0f;
     for (uint32_t r = 0; r < 3; ++r) {
-        for (uint32_t c = 0; c < 3; ++c) d[12 + r * 4 + c] = s.xf_float(0x400 + (base_pos_mtx & 31) * 3 + r * 3 + c);
+        for (uint32_t c = 0; c < 3; ++c) d[12 + r * 4 + c] = own ? s.xf_float(0x400 + (base_pos_mtx & 31) * 3 + r * 3 + c) : 0.0f;
         d[12 + r * 4 + 3] = 0.0f;
     }
     d[24] = s.xf_float(0x1020), d[25] = s.xf_float(0x1021), d[26] = s.xf_float(0x1022), d[27] = s.xf_float(0x1023);
     d[28] = s.xf_float(0x1024), d[29] = s.xf_float(0x1025), d[30] = s.xf_float(0x101F), d[31] = s.xf_float(0x101C);  // projection, far, z range
-    d[32] = s.xf[0x1026] != 0 ? 1.0f : 0.0f, d[33] = float(ntexgens), d[34] = 16777215.0f, d[35] = -1.0f;  // (the renderer puts the palette's index in w)
+    d[32] = s.xf[0x1026] != 0 ? 1.0f : 0.0f, d[33] = float(ntexgens), d[34] = 16777215.0f, d[35] = float(palette_index);
     for (uint32_t i = 0; i < ntexgens; ++i) {
         const uint32_t info = s.xf[0x1040 + i];
         float* g = d + 36 + 16 * i;
         g[0] = float((info >> 7) & 0x1F), g[1] = ((info >> 1) & 1) ? 1.0f : 0.0f, g[2] = 0.0f, g[3] = 0.0f;
         for (uint32_t k = 0; k < 12; ++k) g[4 + k] = s.xf_float(base_tex_mtx[i] * 4 + k);
     }
-    const uint32_t header = 9 + 4 * ntexgens;
-    if (palette) {
-        std::memcpy(d + 4 * header, s.xf, 264 * sizeof(uint32_t));
-        std::memcpy(d + 4 * (header + 66), s.xf + 0x400, 104 * sizeof(uint32_t));
-    }
-    return header + (palette ? uint32_t(kXformPaletteVec4) : 0u);
+    return 9 + 4 * ntexgens;
+}
+
+void xform_palette(const State& s, float* d) {
+    std::memcpy(d, s.xf, 264 * sizeof(uint32_t));
+    std::memcpy(d + 4 * 66, s.xf + 0x400, 104 * sizeof(uint32_t));
 }
 
 Stats g_stats;
@@ -86,7 +87,7 @@ uint64_t g_vertex_hash = 0xcbf29ce484222325ull;
 // FNV-1a over 32-bit words: what a draw handed to the renderer, folded into g_vertex_hash. Any NaN counts as one value (which
 // payload a NaN keeps depends on the operand order the compiler picked).
 // A compact vertex (DrawCall::stride) is hashed as the full vertex it stands for: the texcoord sets it leaves out are (0, 0, 1).
-void hash_draw(Primitive prim, uint32_t count, const float* vertices, uint32_t stride, bool gpu_light) {
+void hash_draw(Primitive prim, uint32_t count, const float* vertices, uint32_t stride, bool gpu_light, bool xform = false) {
     uint64_t h = g_vertex_hash;
     h = (h ^ uint32_t(prim)) * 0x100000001b3ull;
     h = (h ^ count) * 0x100000001b3ull;
@@ -96,6 +97,10 @@ void hash_draw(Primitive prim, uint32_t count, const float* vertices, uint32_t s
         for (uint32_t i = 0; i < stride; ++i) {
             uint32_t w;
             std::memcpy(&w, f + i, 4);
+            if (xform) {  // raw words (the colours are bytes); the slot of the draw's constants depends on how many were sent before: not hashed
+                fold(i == 3 ? 0u : w);
+                continue;
+            }
             fold(f[i] != f[i] ? 0x7FC00000u : w);
         }
         if (!gpu_light)  // (a vertex the GPU lights has another layout: its hash is of the floats it has)
@@ -401,8 +406,8 @@ struct TlutRec {
 };
 struct DrawRec {
     queue::Header h;
-    uint32_t prim, count, pad[4];
-    // count * stride floats follow (stride in `pad[0]`)
+    uint32_t prim, count, pad[8];  // stride, flags, header vec4s sent, texcoord sets, header serial, palette serial
+    // the constants (header, palette) and then count * stride floats follow
 };
 struct CopyRec {
     queue::Header h;
@@ -435,6 +440,7 @@ void sink_snapshot() {
         sink_tlut(0, s.tlut, sizeof s.tlut);
         g_snap_full = false;
     }
+    ++g_stats.snapshots;
     SnapshotRec* r = reinterpret_cast<SnapshotRec*>(queue::reserve(sizeof(SnapshotRec)));
     r->h = {queue::kSnapshot, uint32_t(sizeof(SnapshotRec))};
     r->gen = s.gen;
@@ -469,6 +475,8 @@ uint8_t* g_draw_rec = nullptr;  // the record reserved by sink_vertex_storage(),
 float g_xdata_local[kXformMaxVec4 * 4];
 float* g_xdata = g_xdata_local;  // where the constants of the draw go (the record's, or the parser's own when the renderer is called at once)
 
+uint32_t g_hserial = 0, g_pserial = 0;  // the constants headers and palettes sent so far (they outlive reset(): the renderer's rings go on)
+
 float* sink_vertex_storage(Primitive prim, uint32_t count, uint32_t stride, int layout, uint32_t xvec4) {
     g_xdata = g_xdata_local;
     if (!g_two_stage) return renderer::vertex_storage(prim, count, stride, layout);
@@ -491,8 +499,10 @@ void sink_draw(const DrawCall& call) {
     r->count = call.vertex_count;
     r->pad[0] = call.stride;
     r->pad[1] = (call.gpu_light ? 1u : 0u) | (call.xform ? 2u : 0u) | (call.has_nrm ? 4u : 0u) | (call.has_pm ? 8u : 0u) | (call.new_palette ? 16u : 0u);
-    r->pad[2] = call.xvec4;
+    r->pad[2] = call.xsent;
     r->pad[3] = call.ns;
+    r->pad[4] = call.hserial;
+    r->pad[5] = call.pserial;
     queue::commit(size);
 }
 
@@ -574,7 +584,10 @@ void gl_thread_handle(const queue::Header* h) {
             call.has_nrm = (r->pad[1] & 4) != 0;
             call.has_pm = (r->pad[1] & 8) != 0;
             call.new_palette = (r->pad[1] & 16) != 0;
-            call.xvec4 = r->pad[2];
+            call.xsent = r->pad[2];
+            call.hserial = r->pad[4];
+            call.pserial = r->pad[5];
+            call.xvec4 = call.xsent + (call.new_palette ? uint32_t(kXformPaletteVec4) : 0u);
             call.ns = r->pad[3];
             call.xdata = reinterpret_cast<const float*>(r + 1);
             call.vertices = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(r + 1) + size_t(call.xvec4) * 16);
@@ -816,6 +829,11 @@ private:
     // the ambient, material and channel control registers, not per vertex or per draw.
     LightingSetup light_;
     bool light_valid_ = false;
+    float xhdr_[kXformHeaderSlotVec4 * 4];  // the header being built, and the last one sent (what a draw is compared with)
+    float xlast_[kXformHeaderSlotVec4 * 4];
+    uint32_t xlast_n_ = 0, xgen_ = 0, xgen_pserial_ = 0;
+    bool xgen_pm_ = false;
+    bool xlast_valid_ = false;
     bool pal_dirty_ = true;  // the XF matrix memory changed since the last palette sent with a draw (GCRECOMP_GPU_XFORM)
     uint32_t light_gen_ = 0;  // counts the rebuilds of light_ (what the GL side was sent)
     uint32_t mat_words_[2] = {};
@@ -1233,6 +1251,11 @@ private:
         // the vertex colours as decoded and the view-space position and normal, 6 floats more.
         static const bool g_simd = !std::getenv("GCRECOMP_GP_SIMD_LIGHT") || std::atoi(std::getenv("GCRECOMP_GP_SIMD_LIGHT")) != 0;  // =0: one vertex at a time (A/B)
         const bool lit = ((s.xf[0x100E] | s.xf[0x100F] | s.xf[0x1010] | s.xf[0x1011]) & 2) != 0;
+        // Matrix indices of the draw; a vertex may override them with the indices stored in it.
+        const uint32_t base_pos_mtx = s.matidx_a & 0x3F;
+        uint32_t base_tex_mtx[8];
+        for (int i = 0; i < 8; ++i)
+            base_tex_mtx[i] = i < 4 ? (s.matidx_a >> (6 * (i + 1))) & 0x3F : (s.matidx_b >> (6 * (i - 4))) & 0x3F;
         // GCRECOMP_GPU_XFORM: the vertex shader transforms (and lights, lit or not) the draw: it needs the lighting state, and raw vertices.
         bool xform = false;
         uint32_t xns = 0;
@@ -1271,14 +1294,39 @@ private:
         }
         if (xform) sink_lighting(light_, light_gen_);
         const bool xpm = xform && l.pmidx;
-        const bool xpal = xpm && pal_dirty_;
-        if (xpal) pal_dirty_ = false;
-        const uint32_t xhdr = xform ? 9 + 4 * ntexgens : 0;
-        const uint32_t xvec4 = xhdr + (xpal ? uint32_t(kXformPaletteVec4) : 0u);
-        const uint32_t stride = xform ? 12 + (lit ? 3u : 0u) + 2 * xns + (xpm ? 1u : 0u)
+        bool xpal = false;
+        uint32_t xsent = 0;
+        if (xform) {
+            // The constants of the draw: sent when they differ from those of the draw before (a new header gets the next serial), the palette when the XF
+            // matrix memory changed since the last one (a new palette gets the next serial and is named in the header).
+            if (xpm && pal_dirty_) {
+                xpal = true;
+                pal_dirty_ = false;
+                ++g_pserial;
+                ++g_stats.gpu_xform_palettes;
+            }
+            // The header is a function of the register state (s.gen counts every BP / XF write) and of the palette: while those are those of the
+            // last draw's, so is the header, and it is not built.
+            const bool unchanged = xlast_valid_ && xgen_ == s.gen && xgen_pm_ == xpm && (!xpm || xgen_pserial_ == g_pserial);
+            if (!unchanged) {
+                const uint32_t hdr = xform_constants(s, base_pos_mtx, base_tex_mtx, xpm ? xform_palette_index(g_pserial) : -1, xhdr_);
+                xgen_ = s.gen, xgen_pm_ = xpm, xgen_pserial_ = g_pserial;
+                if (!xlast_valid_ || xlast_n_ != hdr || std::memcmp(xlast_, xhdr_, size_t(hdr) * 16) != 0) {
+                    std::memcpy(xlast_, xhdr_, size_t(hdr) * 16);
+                    xlast_n_ = hdr;
+                    xlast_valid_ = true;
+                    ++g_hserial;
+                    ++g_stats.gpu_xform_headers;
+                    xsent = hdr;
+                }
+            }
+        }
+        const uint32_t xvec4 = xsent + (xpal ? uint32_t(kXformPaletteVec4) : 0u);
+        const uint32_t stride = xform ? 6 + (lit ? 3u : 0u) + 2 * xns + (xpm ? 1u : 0u)
                                       : (compact ? uint32_t(kVertexHeadFloats) + 3 * ntexgens : uint32_t(kVertexFloats)) + (gpu_lit ? 6u : 0u);
         const int layout_idx = xform ? 18 + (xpm ? 18 : 0) + (lit ? 9 : 0) + int(xns) : int(compact ? ntexgens : 8u) + (gpu_lit ? 9 : 0);
         float* const vertices = sink_vertex_storage(prim, count, stride, layout_idx, xvec4);
+        const float xidx = xform_header_index(g_hserial);
 
         // Projection (XF 0x1020..0x1026).
         const float p0 = s.xf_float(0x1020), p1 = s.xf_float(0x1021), p2 = s.xf_float(0x1022),
@@ -1374,11 +1422,6 @@ private:
                 std::fprintf(stderr, "\n");
             }
         }
-        // Matrix indices of the draw; a vertex may override them with the indices stored in it.
-        const uint32_t base_pos_mtx = s.matidx_a & 0x3F;
-        uint32_t base_tex_mtx[8];
-        for (int i = 0; i < 8; ++i)
-            base_tex_mtx[i] = i < 4 ? (s.matidx_a >> (6 * (i + 1))) & 0x3F : (s.matidx_b >> (6 * (i - 4))) & 0x3F;
         // The normal only matters when one of the four channel controls (XF 0x100E..0x1011) has lighting enabled.
         // Indexed attribute arrays: the host address of each array once per draw (guest RAM is contiguous), not a
         // translation per vertex and attribute.
@@ -1415,7 +1458,8 @@ private:
         if (xform) {
             // The constants the shader transforms with (see DrawCall::xdata): the position matrix, the normal matrix, the projection and the
             // depth mapping, the generators and their matrices; the same values the CPU path reads, as floats.
-            xform_constants(s, base_pos_mtx, base_tex_mtx, xpal, g_xdata);
+            if (xsent) std::memcpy(g_xdata, xhdr_, size_t(xsent) * 16);
+            if (xpal) xform_palette(s, g_xdata + 4 * xsent);
         }
         uint32_t tex_mtx_own[8];
 #ifdef GCRECOMP_PARSER_SSE2
@@ -1525,9 +1569,21 @@ private:
 
             if (xform) {
                 // Raw attributes: the shader does the rest (the slot at 3 is the index of the draw's constants, which the renderer writes).
-                out[0] = pos[0], out[1] = pos[1], out[2] = pos[2], out[3] = 0.0f;
-                std::memcpy(out + 4, color, 8 * sizeof(float));
-                float* o = out + 12;
+                out[0] = pos[0], out[1] = pos[1], out[2] = pos[2], out[3] = xidx;
+                {
+                    uint8_t* const cb = reinterpret_cast<uint8_t*>(out + 4);  // every colour is an 8-bit integer / 255 (read_color, unpack_rgba8)
+#ifdef GCRECOMP_PARSER_SSE2
+                    const __m128 k255 = _mm_set1_ps(255.0f), half = _mm_set1_ps(0.5f);
+                    const __m128i a = _mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(_mm_loadu_ps(color[0]), k255), half));
+                    const __m128i b = _mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(_mm_loadu_ps(color[1]), k255), half));
+                    const __m128i w = _mm_packs_epi32(a, b);
+                    _mm_storel_epi64(reinterpret_cast<__m128i*>(cb), _mm_packus_epi16(w, w));
+#else
+                    for (int c = 0; c < 2; ++c)
+                        for (int i = 0; i < 4; ++i) cb[c * 4 + i] = uint8_t(color[c][i] * 255.0f + 0.5f);
+#endif
+                }
+                float* o = out + 6;
                 if (lit) {
                     o[0] = nrm[0], o[1] = nrm[1], o[2] = nrm[2];
                     o += 3;
@@ -1683,8 +1739,11 @@ private:
         call.new_palette = xpal;
         call.ns = xns;
         call.xvec4 = xvec4;
+        call.xsent = xsent;
+        call.hserial = g_hserial;
+        call.pserial = g_pserial;
         call.xdata = g_xdata;
-        if (g_hash_vertices) hash_draw(prim, count, call.vertices, stride, gpu_lit || xform);
+        if (g_hash_vertices) hash_draw(prim, count, call.vertices, stride, gpu_lit || xform, xform);
         sink_draw(call);
     }
 };

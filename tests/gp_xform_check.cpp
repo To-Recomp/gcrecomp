@@ -102,24 +102,33 @@ static void draw_cpu(const Tri& t) {
     renderer::draw(call, s);
 }
 
+static uint32_t g_hserial = 0, g_pserial = 0;
+
 static void draw_gpu(const Tri& t, bool palette, bool new_palette) {
-    float v[3 * 13] = {};
-    const uint32_t stride = palette ? 13 : 12;
+    float v[3 * 7] = {};
+    const uint32_t stride = palette ? 7 : 6;
+    if (palette && new_palette) ++g_pserial;
+    ++g_hserial;  // every draw here has constants of its own
     for (int i = 0; i < 3; ++i) {
         std::memcpy(&v[i * stride], t.pos[i], sizeof t.pos[i]);
-        for (int k = 0; k < 8; ++k) v[i * stride + 4 + k] = 1.0f;
-        if (palette) v[i * stride + 12] = float(t.mtx[i]);
+        v[i * stride + 3] = xform_header_index(g_hserial);
+        std::memset(&v[i * stride + 4], 255, 8);  // both colours white
+        if (palette) v[i * stride + 6] = float(t.mtx[i]);
     }
     float d[kXformMaxVec4 * 4];
     uint32_t base_tex[8] = {};
-    const uint32_t n = xform_constants(s, 0, base_tex, palette && new_palette, d);
+    const uint32_t n = xform_constants(s, 0, base_tex, palette ? xform_palette_index(g_pserial) : -1, d);
+    if (palette && new_palette) xform_palette(s, d + 4 * n);
     ++s.gen;
     DrawCall call{kTriangles, 3, v};
     call.stride = stride;
     call.xform = true;
     call.has_pm = palette;
     call.new_palette = palette && new_palette;
-    call.xvec4 = n;
+    call.xsent = n;
+    call.xvec4 = n + (call.new_palette ? uint32_t(kXformPaletteVec4) : 0u);
+    call.hserial = g_hserial;
+    call.pserial = g_pserial;
     call.xdata = d;
     renderer::draw(call, s);
 }

@@ -247,6 +247,10 @@ bool replay(const char* path, int loops, bool hash, bool verify) {
             std::printf("        GPU transform: %.0f draws/frame transformed by the shader, %.0f on the CPU path (per-vertex matrix index %.0f, per-vertex texture matrix index %.0f, primitive %.0f, other %.0f)\n",
                         double(stats().gpu_xform_draws) / fr, double(stats().gpu_xform_fallback_draws) / fr, double(stats().gpu_xform_fb_matrix_index) / fr,
                         double(stats().gpu_xform_fb_tex_matrix_index) / fr, double(stats().gpu_xform_fb_primitive) / fr, double(stats().gpu_xform_fb_other) / fr);
+        if (stats().gpu_xform_draws)
+            std::printf("        GPU transform constants: %.0f headers/frame, %.0f palettes/frame (%.1f%% of the draws sent a header)\n", double(stats().gpu_xform_headers) / fr,
+                        double(stats().gpu_xform_palettes) / fr, 100.0 * double(stats().gpu_xform_headers) / double(stats().gpu_xform_draws));
+        if (stats().snapshots) std::printf("        %.0f register snapshots/frame (%.2f per draw, %.1f KB/frame)\n", double(stats().snapshots) / fr, double(stats().snapshots) / std::max<double>(1, stats().draws), double(stats().snapshots) * sizeof(uint32_t) * 570 / 1024 / fr);
         if (hash || verify) std::printf("        vertex hash %016llx\n", (unsigned long long)vertex_hash());
         if (verify) {
             if (loop == 0) {
