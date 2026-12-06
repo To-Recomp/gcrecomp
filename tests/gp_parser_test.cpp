@@ -1093,7 +1093,8 @@ static void test_xform_header_follows_matrices() {
 static void test_record_request() {
     setup();
     const std::string path = (std::filesystem::temp_directory_path() / "gcrecomp-f9-test.gprec").string();
-    std::filesystem::remove(path);
+    std::error_code rm_ec;
+    std::filesystem::remove(path, rm_ec);
     CHECK(record::request(path.c_str(), 2));
     CHECK(!record::request(path.c_str(), 2));  // one at a time
     auto frame = [&] {
@@ -1107,11 +1108,13 @@ static void test_record_request() {
     std::error_code ec;
     const auto size = std::filesystem::file_size(path, ec);
     CHECK(!ec && size > g_mem.ram_size);
-    std::ifstream f(path, std::ios::binary);
-    char magic[8] = {};
-    f.read(magic, 8);
-    CHECK(std::memcmp(magic, "GPREC001", 8) == 0);
-    std::filesystem::remove(path);
+    {
+        std::ifstream f(path, std::ios::binary);
+        char magic[8] = {};
+        f.read(magic, 8);
+        CHECK(std::memcmp(magic, "GPREC001", 8) == 0);
+    }  // (closed before the file is removed: Windows refuses to remove an open one, and remove() throws)
+    std::filesystem::remove(path, ec);
 }
 
 int main() {
