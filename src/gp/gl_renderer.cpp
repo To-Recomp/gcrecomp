@@ -30,6 +30,7 @@
 #include "gl_loader.h"
 #include "gp_decode.h"
 #include "gp_internal.h"
+#include "gpu_mode.h"
 #include "gp_pipeline.h"
 #include "gp_queue.h"
 #include "texture_variants.h"
@@ -1722,14 +1723,14 @@ bool init(int window_w, int window_h, const char* screenshot_dir, int max_screen
     glClearDepth(1.0);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
-    const char* gpu_env = std::getenv("GCRECOMP_GPU_LIGHT");
-    const char* xform_env = std::getenv("GCRECOMP_GPU_XFORM");
-    g_gpu_xform_wanted = xform_env && std::atoi(xform_env) != 0;
-    g_gpu_light_wanted = (gpu_env && std::atoi(gpu_env) != 0) || g_gpu_xform_wanted;  // transforming implies lighting here
+    const GpuMode mode = gpu_mode_from_env(std::getenv("GCRECOMP_GPU_XFORM"), std::getenv("GCRECOMP_GPU_LIGHT"));
+    g_gpu_xform_wanted = mode.xform;
+    g_gpu_light_wanted = mode.light;
     GLuint vs = compile(GL_VERTEX_SHADER, g_gpu_light_wanted ? kVertexShaderLit : kVertexShader);
-    if (!vs && g_gpu_xform_wanted) {
+    if (!vs && g_gpu_light_wanted) {
         // No GL_ARB_gpu_shader5 (`precise`, fma): the same shader with ordinary arithmetic; the compiler may then fuse the multiplications and
-        // additions of the transform (depth values a step or two off, see docs/BENCHMARK.md).
+        // additions of the transform (depth values a step or two off, see docs/BENCHMARK.md). The lighting is as exact as before; the transform is
+        // left to the CPU unless GCRECOMP_GPU_XFORM=1 was asked for.
         std::string src = kVertexShaderLit;
         auto drop = [&src](const char* what, const char* with) {
             for (size_t at; (at = src.find(what)) != std::string::npos;) src.replace(at, std::strlen(what), with);
@@ -1738,8 +1739,15 @@ bool init(int window_w, int window_h, const char* screenshot_dir, int max_screen
         drop("precise ", "");
         drop("fma(-q, b, a)", "0.0");
         drop("fma(r, 1.0 / b, q)", "q");
-        std::fprintf(stderr, "[GL] the transform shader without GL_ARB_gpu_shader5\n");
         vs = compile(GL_VERTEX_SHADER, src.c_str());
+        if (vs) {
+            if (g_gpu_xform_wanted && !mode.xform_explicit) {
+                g_gpu_xform_wanted = false;
+                std::fprintf(stderr, "[GL] no GL_ARB_gpu_shader5: vertices are transformed by the CPU (the shader's depth would be a step or two off); GCRECOMP_GPU_XFORM=1 keeps the shader's transform\n");
+            } else if (g_gpu_xform_wanted) {
+                std::fprintf(stderr, "[GL] the transform shader without GL_ARB_gpu_shader5 (GCRECOMP_GPU_XFORM=1): depth may be a step or two off the CPU path's\n");
+            }
+        }
     }
     if (!vs && g_gpu_light_wanted) {
         std::fprintf(stderr, "[GL] the lighting vertex shader did not build: GCRECOMP_GPU_LIGHT and GCRECOMP_GPU_XFORM off\n");
@@ -1968,7 +1976,7 @@ bool init(int window_w, int window_h, const char* screenshot_dir, int max_screen
             glBindTexture(GL_TEXTURE_BUFFER, g_ptex);
             glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32F, g_pbuf);
             glActiveTexture(GL_TEXTURE0);
-            std::fprintf(stderr, "[GL] vertices transformed by the vertex shader (GCRECOMP_GPU_XFORM=1, experimental)\n");
+            std::fprintf(stderr, "[GL] vertices transformed by the vertex shader (default; GCRECOMP_GPU_XFORM=0 turns it off)\n");
         } else {
             std::fprintf(stderr, "[GL] GCRECOMP_GPU_XFORM off: %s\n", why);
             g_gpu_xform_wanted = false;
@@ -2036,7 +2044,7 @@ bool init(int window_w, int window_h, const char* screenshot_dir, int max_screen
         gcrecomp::gp::g_compact_vertices = !env || std::atoi(env) != 0;
         gcrecomp::gp::g_gpu_light = g_gpu_light_wanted;
         gcrecomp::gp::g_gpu_xform = g_gpu_xform_wanted;
-        if (g_gpu_light_wanted) std::fprintf(stderr, "[GL] lit vertices: lit by the vertex shader (GCRECOMP_GPU_LIGHT=1, experimental)\n");
+        if (g_gpu_light_wanted) std::fprintf(stderr, "[GL] lit vertices: lit by the vertex shader (default; GCRECOMP_GPU_LIGHT=0 turns lighting and transform off: the CPU path)\n");
         std::fprintf(stderr, "[GL] vertices: %s\n", gcrecomp::gp::g_compact_vertices ? "compact (the texcoord sets the draw uses)" : "full (8 texcoord sets, GCRECOMP_GP_COMPACT=0)");
     }
 

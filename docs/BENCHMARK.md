@@ -506,7 +506,27 @@ Live, the same scripted battle and results screen, Zig build, microseconds per d
 GL thread 0.26 / 0.15 on all cores; with two cores and their SMT siblings (`taskset -c 0,1,8,9`) parse 0.41 / 0.36 and GL 0.28 / 0.19.
 The frame timeline fields (`crit_*`) and `gpu_ms` are described in the section above.
 
-## Lighting on the GPU (`GCRECOMP_GPU_LIGHT=1`, experimental, off by default)
+## The GPU vertex modes: defaults and switches
+
+The vertex work the CPU did per vertex, lighting and then the transform, is done by the vertex shader **by default** (rc.13 on): `GCRECOMP_GPU_XFORM` and
+`GCRECOMP_GPU_LIGHT` both default to 1 (`gpu_mode.h`, tested by `gp_gpu_mode_test`).
+
+| `GCRECOMP_GPU_XFORM` | `GCRECOMP_GPU_LIGHT` | what runs |
+|---|---|---|
+| unset / 1 | unset / 1 | the shader transforms and lights (the default) |
+| 0 | unset / 1 | the shader lights, the CPU transforms |
+| any | 0 | the CPU path for both: the reference the goldens and `gp_replay --hash` pin |
+
+`GCRECOMP_GPU_XFORM=0 GCRECOMP_GPU_LIGHT=0` is the reference CPU path. The `[GL]` lines at start say which mode is active and how to switch it off. What the
+renderer cannot do takes the CPU path by itself, with a `[GL]` line: no persistent mapped buffers, no early-fragment-test program, no `glTexBuffer` /
+`glMemoryBarrier`, `GP_DRAW_MERGE=0` (the transform; lighting goes on), a shader compiler that rejects the shader (both off). Draws that stay on the CPU path:
+lines and points, per-vertex texture-matrix indices, traced frames, `GCRECOMP_GP_COMPACT=0` (counted in the `gpuxform_*` / `gpulight_*` bench fields).
+Without a renderer (no display, a headless run without graphics) the flags do nothing. **Without `GL_ARB_gpu_shader5`** (`precise`, `fma`: the depth division
+then is the driver's, a step or two off the CPU's) the lighting stays on and the transform is left to the CPU, unless `GCRECOMP_GPU_XFORM=1` is given
+explicitly. The result is not bit-identical on every GPU (divisions and a compiler that fuses multiply-adds can move a colour by a step); on radeonsi (Mesa)
+pictures and depth are bit-identical to the CPU path. Tools that compare with the CPU path say their flags explicitly (`tools/gpu-compare.sh`, `tools/frames-compare.sh`).
+
+## Lighting on the GPU (`GCRECOMP_GPU_LIGHT`)
 
 The lighting of lit vertices (`light_vertex4`) was a fifth of the parse thread's cycles. With the flag the vertex shader does it: the parse thread
 decodes the vertex colours, transforms position and normal to view space, and writes them (18 floats + 3 per texcoord set instead of the lit colours);
@@ -522,7 +542,7 @@ signed or clamped diffuse, the two clamps, material and ambient sources). The ve
   without FMA contraction), `min`/`max` on NaN (the CPU selects reproduce `std::min`/`std::max`; a GPU `max` may return the other operand), and the
   vertex shader's linear interpolation of the colour is the same as before. There is no 8-bit quantisation of the lit colour on either path (the CPU
   path keeps the colours as floats up to the fragment shader). On the radeonsi test machine no difference was measured.
-* Checking: `tools/gpu-compare.sh build/gp_replay scene.gprec [every] [outdir]` (`GPU_COMPARE_FLAGS=GCRECOMP_GPU_LIGHT=1`, the default) renders a recording
+* Checking: `tools/gpu-compare.sh build/gp_replay scene.gprec [every] [outdir]` (`GPU_COMPARE_FLAGS="GCRECOMP_GPU_XFORM=0 GCRECOMP_GPU_LIGHT=1"`, the default; the reference is `GPU_COMPARE_REF`, default the CPU path) renders a recording
   with the CPU lighting (the reference) and with the flag (threads 0, 1, 2) and `tools/frames-diff.py` compares the frames: maximum channel difference, mean absolute difference, share of pixels that differ and
   that differ by more than 2 steps, the worst frames (difference pictures into outdir, never committed). Acceptance: no channel more than 4 steps off, at
   most 0.1% of the pixels more than 2 steps off, mean difference at most 0.02. `tests/gp_lighting_golden_test.cpp` compares the shader's arithmetic on the
@@ -534,7 +554,7 @@ signed or clamped diffuse, the two clamps, material and ambient sources). The ve
   frame 1.29 -> 1.30 ms. Live, microseconds per draw, flag off / on: parse 0.268 / 0.234 (all cores), 0.356 / 0.311 (two cores with SMT siblings);
   GL thread 0.150 / 0.157 and 0.187 / 0.191; process CPU 71% / 68% and 91% / 84% in the battle; 60 fps both ways.
 
-## Transform on the GPU (`GCRECOMP_GPU_XFORM=1`, experimental, off by default)
+## Transform on the GPU (`GCRECOMP_GPU_XFORM`)
 
 With the flag the parse thread only *decodes* a vertex (position, normal, the two colours, the texcoord sets the texgens read, the vertex's own matrix
 index) and the vertex shader does the rest: model-view, projection, the depth mapping, the normal matrix, the lighting (the flag includes
@@ -567,7 +587,7 @@ unchanged (same vertex hash, same frames, same goldens).
   bit-identical on radeonsi (below). The normalisation of the normal and the lights' divisions (`light_factor`) still use the GPU's division: not bit-exact
   on another GPU (an ulp in a colour; as for the GPU lighting). The texgen arithmetic has no division. A GPU that computes `a * b + c` differently from
   two roundings, or `fma` not exactly, can differ by a step in depth: use `tools/gpu-compare.sh` on it.
-* **Checking**: `GPU_COMPARE_FLAGS=GCRECOMP_GPU_XFORM=1 tools/gpu-compare.sh build/gp_replay scene.gprec [every] [outdir]` renders a recording with the
+* **Checking**: `GPU_COMPARE_FLAGS="GCRECOMP_GPU_XFORM=1 GCRECOMP_GPU_LIGHT=1" tools/gpu-compare.sh build/gp_replay scene.gprec [every] [outdir]` renders a recording with the
   defaults (the reference) and with the flag in threads 0, 1 and 2 (`GPU_COMPARE_REF` / `GPU_COMPARE_THREADS` / `GPU_COMPARE_DIFF` change what is compared)
   with `GP_SHOT_DEPTH=1`, which writes the EFB's depth buffer (24 bits a pixel, before the copy clears it) next to every frame; `tools/frames-diff.py` compares
   the pictures (maximum channel difference, mean, pixels differing, pixels differing by more than 2, worst frames) and the depth buffers (maximum difference

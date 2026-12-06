@@ -6,6 +6,8 @@
 # GCRECOMP_REF_BIN=OTHER/gp_replay makes the synchronous run come from another build (a change of the renderer or the parser against
 # the commit before it: the pictures must be the same).
 # Needs a GL context: SDL_VIDEO_DRIVER=offscreen is set when no display is. Exit 1 when a frame or a checksum differs.
+# The pictures of the CPU path unless GCRECOMP_GPU_XFORM / GCRECOMP_GPU_LIGHT are set (the GPU modes are the runtime's default).
+export GCRECOMP_GPU_XFORM=${GCRECOMP_GPU_XFORM:-0} GCRECOMP_GPU_LIGHT=${GCRECOMP_GPU_LIGHT:-0}
 set -u
 bin=$1; rec=$2; every=${3:-2}; mode=${GCRECOMP_GP_THREADS:-2}; ref=${GCRECOMP_REF_BIN:-$1}
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT

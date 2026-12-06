@@ -23,6 +23,8 @@ Switches and tools for finding out why a frame looks wrong. Nothing here needs a
 | `GP_SKIP_DRAW=1` | The draws are parsed and decoded but not given to GL: isolates the cost of the renderer and the GPU (a game that adapts its frame rate to the host runs faster; see docs/BENCHMARK.md, the first temple boss). The picture stays empty. |
 | `GP_APPLY_ALWAYS=1` | The renderer translates the BP/XF register state to GL for every draw instead of only after a register changed (`State::gen`): for comparing pictures with and without the skip. |
 | `GP_COPY_FILTER=on` | Applies the vertical copy filter (BP 0x53 / 0x54, docs/EFB_COPY.md) to copies and presented frames: the deflicker taps a game sets then blur them as on a console. Off by default (implemented, not yet compared with hardware or Dolphin). |
+| `GCRECOMP_GPU_XFORM=0` / `GCRECOMP_GPU_LIGHT=0` | The vertex shader transforms and lights by default (rc.13): `GCRECOMP_GPU_XFORM=0` leaves the transform to the CPU, `GCRECOMP_GPU_LIGHT=0` switches both off (`GCRECOMP_GPU_XFORM=0 GCRECOMP_GPU_LIGHT=0` is the reference CPU path). Which draws fall back, the numeric caveat and the shader5-less case: docs/BENCHMARK.md, "The GPU vertex modes". |
+| `GCRECOMP_GP_XFORM_SLOTS=N`, `GCRECOMP_GP_STRESS=seed` | Tests of the GPU transform: few constants slots (the rings wrap) and random pauses in the parse and GL threads (`tools/stress-replay.sh`). |
 | `GCRECOMP_DIAG_DIR=dir` | Where diagnostic bundles (below) are written; without it the screenshot directory of the host program (`TOS_SCREENSHOT_DIR`), without that the current directory. |
 
 ## Recording frames to replay elsewhere (F9)

@@ -264,6 +264,7 @@ int main() {
     set_env("GP_COPY_FILTER", "on");  // off by default
     set_env("GP_DRAW_MERGE", "0");    // each draw is read back at once: no batching
     set_env("GCRECOMP_GPU_LIGHT", "1");
+    set_env("GCRECOMP_GPU_XFORM", "0");  // (batching is off here anyway) the lighting alone is what this checks
     const std::filesystem::path shots = std::filesystem::temp_directory_path() / "gp_render_check_frames";
     std::filesystem::remove_all(shots);
     std::filesystem::create_directories(shots);

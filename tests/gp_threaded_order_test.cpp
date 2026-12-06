@@ -129,6 +129,7 @@ static void run(int stages) {
 
 int main() {
     if (!g_mem.init()) return 1;
+    g_gpu_light = false, g_gpu_xform = false;  // the CPU path is what this test pins (the GPU modes are the renderer's default, set by its init, which a fake renderer does not run)
     for (int stages = 0; stages <= 2; ++stages) run(stages);
     if (g_failures == 0) std::printf("gp_threaded_order_test: ok\n");
     return g_failures ? 1 : 0;
