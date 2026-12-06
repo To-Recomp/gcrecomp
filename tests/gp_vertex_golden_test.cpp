@@ -318,6 +318,7 @@ static bool run(int stages, bool chunked, size_t ring_bytes, uint64_t* hash_out)
 }
 
 int main() {
+    g_gpu_light = false, g_gpu_xform = false;  // the CPU path is what this test pins (the GPU modes are the renderer's default, set by its init, which a fake renderer does not run)
     if (!g_mem.init()) {
         std::fprintf(stderr, "no guest memory\n");
         return 1;

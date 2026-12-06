@@ -1118,6 +1118,7 @@ static void test_record_request() {
 }
 
 int main() {
+    g_gpu_light = false, g_gpu_xform = false;  // the CPU path is what this test pins (the GPU modes are the renderer's default, set by its init, which a fake renderer does not run)
     CHECK(g_mem.init());
     test_record_request();
     test_xform_header_follows_matrices();

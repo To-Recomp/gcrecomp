@@ -12,6 +12,8 @@ the rest, in two stages:
 * **gp-gl (the GL thread)** owns the GL context and the window's swap: state translation, texture validation and decoding,
   batching, every GL call, the EFB copies, the presentation of the frame, the overlay.
 
+The vertex work the parse thread did (lighting, then the transform) is the vertex shader's by default now (`GCRECOMP_GPU_XFORM=0` / `GCRECOMP_GPU_LIGHT=0` switch it off; docs/BENCHMARK.md, "The GPU vertex modes"): the parse thread only decodes, which moves its time to the GL thread.
+
 `GCRECOMP_GP_THREADS` chooses: `2` (default) both stages, `1` one render thread for both (the first version of this work: the
 parse and the GL calls on the same thread), `0` everything inside the store on the guest thread, as before (A/B comparisons,
 bisecting, exact `GP_RECORD` snapshots). `GCRECOMP_GP_RING_MB=N` sizes the first ring (default 8 MB, about three heavy frames of
