@@ -541,18 +541,19 @@ index) and the vertex shader does the rest: model-view, projection, the depth ma
 `GCRECOMP_GPU_LIGHT=1`: lighting needs the transformed position, so lit and unlit draws are all lit by the shader) and the texgens. The default path is
 unchanged (same vertex hash, same frames, same goldens).
 
-* **The vertex** of a transformed draw is 12 floats (decoded position, the index of the draw's constants in the position's w, two colours) + 3 for a normal
-  + 2 per texcoord set read + 1 for a matrix index (`DrawCall::xform`, `layout()`: 54 vertex arrays in all). That is about the size of the CPU path's
-  vertex (compact, 15 + 3 per texgen floats): a one-texgen lit draw 17 floats against 18 (CPU) or 21 (GPU light only).
-* **The constants** of a draw (`xform_constants()`, `DrawCall::xdata`): the position matrix and normal matrix of the draw's base index, the projection (p0..p5,
-  perspective or orthographic), the far/range of the viewport depth mapping, and per texgen its row, projectivity and the three rows of its matrix; 9 + 4 per
-  texgen vec4s. They travel in the draw's queue record, the GL thread copies them into a persistent mapped ring read as a buffer texture
-  (`samplerBuffer`, unit 15, GLSL 3.30 `texelFetch`) and writes each vertex's index into slot 3 of the vertices in the batch (in cached memory, before
-  the one copy to the GL buffer). A matrix change is therefore no GL state: nothing is flushed for it.
+* **The vertex** of a transformed draw is 6 floats (decoded position, the slot of the draw's constants in the position's w, the two colours as 8-bit integers:
+  every colour format widens to 8 bits, the shader divides them by 255 exactly) + 3 for a normal + 2 per texcoord set read + 1 for a matrix index
+  (`DrawCall::xform`, `layout()`: 54 vertex arrays in all). A one-texgen lit draw is 11 floats (44 bytes) against 18 (CPU) or 21 (GPU lighting only).
+* **The constants** of a draw (`xform_constants()`): the position matrix and normal matrix of the draw's base index (zero when the vertices have matrix indices),
+  the projection (p0..p5, perspective or orthographic), the far/range of the viewport depth mapping, the palette's place, and per texgen its row, projectivity and
+  the three rows of its matrix; 9 + 4 per texgen vec4s, a *header*. The parser sends a header only when it differs from the last draw's (about 3-4% of the
+  draws: `gpuxform_headers`), builds it only when the register state changed (s.gen), and names its serial: the header is written once by the GL thread
+  into slot `serial % 16384` of a persistent mapped ring read as a buffer texture (`samplerBuffer`, unit 15, GLSL 3.30 `texelFetch`), and the vertices carry
+  that slot (`xform_header_index()`), so nothing is copied per draw or patched into the vertices (an earlier version copied 208 bytes a draw twice and wrote a
+  slot into every vertex: 2.4 ms of a laptop's GL thread). Fences per segment protect a slot from being overwritten while the GPU reads it (`SlotRing`).
 * **The matrix palette**: 73-80% of the draws of the late-game scenes have a per-vertex matrix index (skinned characters). The parser tracks writes to the
   XF matrix memory (words 0..263 and the normal matrices 0x400..) and sends the 92 vec4s of palette with the first draw that needs it after a write
-  (`DrawCall::new_palette`); the GL thread keeps the last palette and copies it into a batch once for the draws of the batch that read it. The vertex
-  carries its 6-bit index.
+  (`DrawCall::new_palette`, `gpuxform_palettes`, about 150 a frame); it goes into slot `pserial % 2048` of its own ring (unit 14) and the header names it.
 * **Draws that stay on the CPU path** (`gpuxform_fallback_draws`, with the reasons `gpuxform_fb_tex_matrix_index`, `_primitive`, `_other`; the replay prints
   them too): per-vertex texture matrix indices, lines and points (drawn at once, not batched), a traced draw, full vertices (`GCRECOMP_GP_COMPACT=0`). The
   flag is off when the GL context cannot do it (the `[GL]` line says why): no persistent mapped buffers, no early-fragment-test program (an early-Z group
@@ -586,6 +587,25 @@ unchanged (same vertex hash, same frames, same goldens).
   0.373 / 0.332 / 0.250 on two cores with their SMT siblings; GL thread 0.161 / 0.162 / 0.183 and 0.176 / 0.187 / 0.216; process CPU 69 / 66 / 60% and
   85 / 80 / 75%; GL draw calls a frame 305 / 316 / 272; 60 fps in all six runs. The GL thread's share grows (copying the constants, patching the vertices' index,
   a few more batches); the parse thread's share falls by a third.
+
+### Balancing the threads (the GL thread after the transform)
+
+On the owner's i3-1115G4 (iris) the transform moved the parse thread from 10.1 to 7.5 ms a frame and the GL thread from 7.05 to 8.9 ms (add to batch 1.07 ->
+2.41, flush 3.17 -> 4.36): the copies of the constants per draw above, and vertices of 68 bytes written to the vertex ring. What changed (replay, battle; live,
+heavy seconds of the scripted battle, flag on, before / after):
+
+* constants by slot, nothing patched or copied per draw (above): GL flush 31 -> 3 cycles a draw, `memcpy` 269 -> 166 (with the colours below);
+* 8-bit colours (24 bytes less per vertex written by the parse thread, copied by the GL thread, read by the GPU), written with SSE2 (`_mm_packus_epi16`);
+* the triangle list of a draw is written into the index array in place (no `push_back` per index): generic, the default path has it too (the vertex hash and
+  the frames are those of the commit before);
+* replay, one thread, cycles a draw (battle / results): 1800 / 1790 -> 1657 / 1649, instructions 3551 / 3658 -> 3345 / 3386; with a parse and a GL thread
+  (perf samples of the two threads, 20 loops): GL 3447 / 3206 -> 2749 / 2888, parse 2947 / 2521 -> 2553 / 2331;
+* live, microseconds a draw, all cores: parse 0.192 -> 0.175, GL thread 0.209 -> 0.147 (add 0.049 -> 0.031, apply 0.114 -> 0.080, flush 0.067 -> 0.028), process
+  CPU 67 -> 61%; two cores with SMT siblings: parse 0.240 -> 0.224, GL thread 0.216 -> 0.170, CPU 76 -> 73%; 60 fps in all runs.
+
+What is left on the GL thread is the texture lookup per draw (`texture_for_map`: a hash lookup and the write stamps of the texture's pages) and the vertex copy
+to the ring; the vertex's bytes dominate the latter (a vertex carrying 16-bit positions and texture coordinates, exact for the formats that are integers, would be
+about 20-30 bytes, but needs a layout per source format: not done).
 
 ## Watching a game you are playing: `tools/perf-watch.py`
 
