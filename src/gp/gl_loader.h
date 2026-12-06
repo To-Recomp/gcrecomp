@@ -117,6 +117,7 @@ typedef std::uint64_t GLuint64;
 #define GL_TEXTURE_2D 0x0DE1
 #define GL_TEXTURE_BUFFER 0x8C2A
 #define GL_TEXTURE15 0x84CF
+#define GL_TEXTURE14 0x84CE
 #define GL_MAX_TEXTURE_BUFFER_SIZE 0x8C2B
 #define GL_RGBA32F 0x8814
 #define GL_TEXTURE_BASE_LEVEL 0x813C
@@ -220,6 +221,7 @@ typedef std::uint64_t GLuint64;
     X(void, glUniform4iv, (GLint location, GLsizei count, const GLint *value)) \
     X(void, glUniform4uiv, (GLint location, GLsizei count, const GLuint *value)) \
     X(void, glUseProgram, (GLuint program)) \
+    X(void, glVertexAttribIPointer, (GLuint index, GLint size, GLenum type, GLsizei stride, const void *pointer)) \
     X(void, glVertexAttribPointer, (GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const void *pointer)) \
     X(void, glViewport, (GLint x, GLint y, GLsizei width, GLsizei height)) \
 
