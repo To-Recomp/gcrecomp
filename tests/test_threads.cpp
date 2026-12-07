@@ -799,7 +799,44 @@ void test_suspend_keeps_woken_thread_off() {
 
 }  // namespace
 
+// ---- DVD callbacks ---------------------------------------------------------------------------------------------
+
+int g_dvd_callbacks = 0;
+void dvd_callback(PPCContext* c, Memory*) {
+    ++g_dvd_callbacks;
+    call(c, sched::os_wakeup_thread, kQ2);  // a file loader's callback marks its slot loaded and wakes the thread that waits for it
+}
+
+// An asynchronous disc read's callback runs at the drive's own time (GCRECOMP_DVD_LATENCY_MS, set to 2 by main), not at the next retrace: a game
+// that sleeps until the callback must not lose a whole field for each read. The retrace is moved 400 ms away so that only the drive can wake it.
+void test_dvd_callback_before_retrace() {
+    setup_retrace();
+    vi::retrace_timer().set_period(std::chrono::milliseconds(400));
+    sched::retrace_period_changed();
+    PPCContext* c = &g_main_ctx;
+    g_dvd_callbacks = 0;
+    const uint32_t cb = reg_func(dvd_callback);
+    constexpr uint32_t kBlock = 0x80020600;
+    RecompiledFunc change_disk = lookup_os_func("DVDChangeDiskAsync");
+    CHECK(change_disk != nullptr);
+    auto t0 = std::chrono::steady_clock::now();
+    call(c, change_disk, kBlock, 0, cb);
+    CHECK(g_dvd_callbacks == 0);          // never inside the call that queued it
+    call(c, sched::os_sleep_thread, kQ2);  // every thread blocked: only the drive's interrupt can wake us this soon
+    auto elapsed = std::chrono::steady_clock::now() - t0;
+    CHECK(g_dvd_callbacks == 1);
+    CHECK(g_retraces == 0);                // ... and it came before any retrace
+    CHECK(elapsed < std::chrono::milliseconds(300));
+    vi::retrace_timer().set_period(vi::kFieldPeriodNtsc);
+    sched::retrace_period_changed();
+}
+
 int main() {
+#if defined(_WIN32)
+    _putenv_s("GCRECOMP_DVD_LATENCY_MS", "2");
+#else
+    setenv("GCRECOMP_DVD_LATENCY_MS", "2", 1);
+#endif
     struct Test {
         const char* name;
         void (*fn)();
@@ -825,6 +862,7 @@ int main() {
         {"retrace_interrupt_wakes_waiter", test_retrace_interrupt_wakes_waiter},
         {"retrace_masked_or_unregistered", test_retrace_masked_or_unregistered},
         {"retrace_interrupts_spinning_thread", test_retrace_interrupts_spinning_thread},
+        {"dvd_callback_before_retrace", test_dvd_callback_before_retrace},
         {"interrupt_state_is_per_thread", test_interrupt_state_is_per_thread},
         {"detached_exit", test_detached_exit},
         {"suspend_keeps_woken_thread_off", test_suspend_keeps_woken_thread_off},
