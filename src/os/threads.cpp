@@ -51,6 +51,7 @@ struct GThread {
     PPCContext* ctx = nullptr;   // context of the guest code that calls into the scheduler
     uint64_t seq = 0;            // FIFO order among threads of equal priority
     bool waiting = false;        // on a thread queue
+    uint32_t sleep_queue = 0, sleep_lr = 0, sleep_up = 0;   // GCRECOMP_BENCH: where it sleeps (queue, call site, the call site above it)
     bool exited = false;         // moribund
     bool killed = false;         // the host thread must unwind
     bool is_main = false;
@@ -330,7 +331,17 @@ void idle_wait(Lock& lk, GThread* self) {
         until = Clock::time_point(std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds(d)));
     }
     const auto idle_start = Clock::now();
+    // GCRECOMP_BENCH: where every sleeping thread sleeps, to be charged this interval once it is over.
+    bench::frames::IdleSite sites[8];
+    int site_count = 0;
+    if (bench::g_timing && bench::frames::idle_sites_hook) {
+        for (const auto& [addr, t] : s.threads)
+            if (t->waiting && site_count < 8) sites[site_count++] = {t->sleep_queue, t->sleep_lr, t->sleep_up};
+    }
     self->cv.wait_until(lk, until, [&] { return self->killed; });
+    if (site_count)
+        bench::frames::idle_sites_hook(sites, site_count,
+                                       uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - idle_start).count()));
     g_idle_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - idle_start).count(),
                         std::memory_order_relaxed);
     if (bench::g_timing && bench::frames::idle_hook) {
@@ -377,6 +388,14 @@ void reschedule(Lock& lk) {
 void sleep_on(Lock& lk, uint32_t queue) {
     State& s = S();
     s.cur->waiting = true;
+    if (bench::g_timing && bench::frames::idle_sites_hook && s.cur->ctx) {
+        // The return address of the call into the scheduler, and the one above it (PowerPC EABI: the back chain at 0(r1), the saved LR at 4 of that frame).
+        GThread* c = s.cur;
+        c->sleep_queue = queue;
+        c->sleep_lr = c->ctx->lr;
+        const uint32_t frame = s.mem->read32(c->ctx->r[1]);
+        c->sleep_up = frame ? s.mem->read32(frame + 4) : 0;
+    }
     tq_enqueue(s.mem, queue, s.cur->addr);
     reschedule(lk);
 }
