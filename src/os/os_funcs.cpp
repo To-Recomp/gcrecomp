@@ -1066,6 +1066,8 @@ void init_low_memory(Memory* mem, const GameConfig& config) {
     mem->write32(hw::OS_ARENA_LO, config.arena_lo);
     mem->write32(hw::OS_ARENA_HI, arena_hi);
 
+    // GCRECOMP_VI_HZ=60: a PAL game's retrace at the 60 Hz field rate (vi::set_pal_at_60hz); anything else leaves the standard's rate.
+    if (const char* e = std::getenv("GCRECOMP_VI_HZ")) vi::set_pal_at_60hz(std::strcmp(e, "60") == 0);
     // Video standard: the IPL of a console sets it from its region and VIInit/VIConfigure read it. Left at 0 (NTSC) a PAL game
     // that asks VIConfigure for a PAL mode trips the SDK's "Tried to change mode from (0) to (1), which is forbidden" panic.
     const uint32_t tv_format = os_tv_format_for_region(config.game_id[3]);

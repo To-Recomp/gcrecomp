@@ -140,6 +140,13 @@ void write_beam(uint8_t* regs, RetraceTimer::Beam beam);
 // clock to the programmed mode's field period. `block` is the host address of 0xCC002000. Returns true if the period changed.
 bool note_register_write(const uint8_t* block, uint32_t addr, uint32_t len);
 
+// Makes a PAL program's retrace run at the 60 Hz field rate (NTSC / EuRGB60 timing) instead of 50 Hz. Only the clock that raises the
+// retrace changes: the game still programs its PAL mode (VIConfigure, 640x528), the host shows the picture it renders as before. A
+// game that counts retraces for its logic then runs 20% faster, as its NTSC release does. GCRECOMP_VI_HZ=60 turns it on at start-up
+// (init_low_memory). It takes effect the next time the game writes VI_DISP_CONFIG, which VIInit/VIConfigure do at start-up.
+void set_pal_at_60hz(bool on);
+bool pal_at_60hz();
+
 // Refreshes the position registers from the retrace clock. `block` is the host address of 0xCC002000. Called on
 // reads of those registers.
 void refresh_beam(uint8_t* block);

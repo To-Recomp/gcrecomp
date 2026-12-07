@@ -53,11 +53,19 @@ void write_beam(uint8_t* regs, RetraceTimer::Beam beam) {
     store16(regs + kRegVertCount + 2, beam.hcount);
 }
 
+namespace {
+std::atomic<bool> g_pal_at_60hz{false};
+}
+
+void set_pal_at_60hz(bool on) { g_pal_at_60hz.store(on, std::memory_order_relaxed); }
+bool pal_at_60hz() { return g_pal_at_60hz.load(std::memory_order_relaxed); }
+
 bool note_register_write(const uint8_t* block, uint32_t addr, uint32_t len) {
     if (addr + len <= kRegBase + kRegDispConfig || addr >= kRegBase + kRegDispConfig + 2) return false;
     const uint8_t* r = block + kRegDispConfig;
     const uint16_t config = uint16_t((r[0] << 8) | r[1]);
-    const auto period = field_period(config);
+    auto period = field_period(config);
+    if (period == kFieldPeriodPal && pal_at_60hz()) period = kFieldPeriodNtsc;
     RetraceTimer& t = retrace_timer();
     if (t.period() == period) return false;
     t.set_period(period);
