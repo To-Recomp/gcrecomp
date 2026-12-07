@@ -7,6 +7,7 @@
 // thread to sleep, which never wakes without interrupt delivery; these replacements return at once.
 #include <cstring>
 
+#include "gcrecomp/bench.h"
 #include "gcrecomp/runtime.h"
 
 namespace gcrecomp {
@@ -15,7 +16,14 @@ namespace {
 
 // GXDrawDone(void)
 void gx_draw_done(PPCContext*, Memory*) {
-    if (g_gp_sync) g_gp_sync();
+    if (!g_gp_sync) return;
+    if (bench::g_timing && bench::frames::draw_done_hook) {
+        const uint64_t from = bench::now_ns();
+        g_gp_sync();
+        bench::frames::draw_done_hook(from, bench::now_ns());
+        return;
+    }
+    g_gp_sync();
 }
 
 struct Entry {

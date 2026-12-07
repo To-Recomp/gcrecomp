@@ -20,6 +20,7 @@
 #include <thread>
 #include <vector>
 
+#include "frame_pacing.h"
 #include "gcrecomp/gp/gp.h"
 #include "gcrecomp/runtime.h"
 #include "gcrecomp/threads.h"
@@ -65,6 +66,90 @@ uint64_t time_of(uint64_t len) {
 
 }  // namespace
 
+// ---- Frame pacing (frame_pacing.h): rings of the events, and the sums the `[pace]` line reports.
+namespace {
+constexpr size_t kRetraces = 512, kWaits = 2048;
+std::atomic<uint64_t> g_retrace_at[kRetraces];
+std::atomic<uint64_t> g_retrace_n{0};
+std::atomic<uint64_t> g_wait_from[kWaits], g_wait_to[kWaits];
+std::atomic<uint64_t> g_wait_n{0};
+constexpr size_t kIdles = 2048;
+std::atomic<uint64_t> g_idle_from[kIdles], g_idle_to[kIdles];
+std::atomic<uint64_t> g_idle_n{0};
+uint64_t g_pace_prev_end = 0;  // the end of the previous frame's commands: touched by the GL thread only
+// Written by the GL thread; the reporter reads them (maxima are taken and cleared by the reporter).
+struct PaceSums {
+    std::atomic<uint64_t> frames{0}, interval{0}, work{0}, wait{0}, over{0}, late{0}, lag{0}, idle{0}, work_max{0}, interval_max{0};
+} g_pace;
+
+void add(std::atomic<uint64_t>& a, uint64_t v) { a.store(a.load(std::memory_order_relaxed) + v, std::memory_order_relaxed); }
+
+// Copies the last `max` entries of a ring in the order they were written (oldest first).
+template <typename F>
+size_t last_entries(uint64_t written, size_t ring, size_t max, F&& get) {
+    const size_t n = size_t(std::min<uint64_t>(written, std::min(ring, max)));
+    for (size_t i = 0; i < n; ++i) get(i, written - n + i);
+    return n;
+}
+
+void pace(uint64_t end_ns, uint64_t presented_ns) {
+    if (!end_ns) return;
+    const uint64_t prev = g_pace_prev_end;
+    g_pace_prev_end = end_ns;
+    uint64_t retraces[kRetraces];
+    pacing::Wait waits[kWaits];
+    const size_t nr = last_entries(g_retrace_n.load(std::memory_order_acquire), kRetraces, kRetraces,
+                                   [&](size_t i, uint64_t k) { retraces[i] = g_retrace_at[k % kRetraces].load(std::memory_order_relaxed); });
+    const size_t nw = last_entries(g_wait_n.load(std::memory_order_acquire), kWaits, kWaits, [&](size_t i, uint64_t k) {
+        waits[i] = {g_wait_from[k % kWaits].load(std::memory_order_relaxed), g_wait_to[k % kWaits].load(std::memory_order_relaxed)};
+    });
+    pacing::Wait idles[kIdles];
+    const size_t ni = last_entries(g_idle_n.load(std::memory_order_acquire), kIdles, kIdles, [&](size_t i, uint64_t k) {
+        idles[i] = {g_idle_from[k % kIdles].load(std::memory_order_relaxed), g_idle_to[k % kIdles].load(std::memory_order_relaxed)};
+    });
+    const pacing::Frame f = pacing::frame(prev, end_ns, presented_ns, retraces, nr, waits, nw, idles, ni);
+    if (!f.ok) return;
+    const uint64_t period = uint64_t(vi::retrace_timer().period().count());
+    add(g_pace.frames, 1);
+    add(g_pace.interval, f.interval);
+    add(g_pace.work, f.work);
+    add(g_pace.wait, f.wait);
+    add(g_pace.lag, f.lag);
+    add(g_pace.idle, f.idle);
+    if (f.work > period) add(g_pace.over, 1);                // the frame's work did not fit in one retrace period
+    if (f.interval * 2 >= period * 3) add(g_pace.late, 1);  // a frame that took at least one and a half periods: it was shown a retrace late
+    if (f.work > g_pace.work_max.load(std::memory_order_relaxed)) g_pace.work_max.store(f.work, std::memory_order_relaxed);
+    if (f.interval > g_pace.interval_max.load(std::memory_order_relaxed)) g_pace.interval_max.store(f.interval, std::memory_order_relaxed);
+}
+}  // namespace
+
+void on_retrace(uint64_t at_ns) {
+    const uint64_t i = g_retrace_n.load(std::memory_order_relaxed);
+    g_retrace_at[i % kRetraces].store(at_ns, std::memory_order_relaxed);
+    g_retrace_n.store(i + 1, std::memory_order_release);
+}
+
+void on_draw_done(uint64_t from_ns, uint64_t to_ns) {
+    const uint64_t i = g_wait_n.load(std::memory_order_relaxed);
+    g_wait_from[i % kWaits].store(from_ns, std::memory_order_relaxed);
+    g_wait_to[i % kWaits].store(to_ns, std::memory_order_relaxed);
+    g_wait_n.store(i + 1, std::memory_order_release);
+}
+
+void on_idle(uint64_t from_ns, uint64_t to_ns) {
+    const uint64_t i = g_idle_n.load(std::memory_order_relaxed);
+    g_idle_from[i % kIdles].store(from_ns, std::memory_order_relaxed);
+    g_idle_to[i % kIdles].store(to_ns, std::memory_order_relaxed);
+    g_idle_n.store(i + 1, std::memory_order_release);
+}
+
+void pace_snapshot(uint64_t* out10) {
+    const std::atomic<uint64_t>* a[8] = {&g_pace.frames, &g_pace.interval, &g_pace.work, &g_pace.wait, &g_pace.over, &g_pace.late, &g_pace.lag, &g_pace.idle};
+    for (int i = 0; i < 8; ++i) out10[i] = a[i]->load(std::memory_order_relaxed);
+    out10[8] = g_pace.work_max.exchange(0, std::memory_order_relaxed);
+    out10[9] = g_pace.interval_max.exchange(0, std::memory_order_relaxed);
+}
+
 void write_mark(uint64_t len) {
     const uint64_t i = g_marks.load(std::memory_order_relaxed);
     g_mark_len[i % kMarks].store(len, std::memory_order_relaxed);
@@ -98,6 +183,7 @@ void present(const Stamp& s, uint64_t sync_ns) {
         add(g_sums.ahead, pos(r.t_end, r.parse_first));
         add(g_sums.lat, pos(gl_end, r.t_end));
     }
+    pace(r.parse_end, gl_end);
     g_recs[g_n++ % kRecs] = r;
 }
 
@@ -148,6 +234,7 @@ struct Sample {
     gp::pipeline::Counters pipe;
     gp::queue::Counters queue;
     uint64_t fr[9] = {};  // frames::g_sums
+    uint64_t pace[10] = {};  // frames::g_pace (the two maxima are for the interval since the last sample)
     std::map<std::string, double> cpu;  // CPU seconds per thread name
 };
 
@@ -213,6 +300,7 @@ Sample take(Clock::time_point t0) {
     s.pipe = gp::pipeline::counters();
     s.queue = gp::queue::counters();
     frames::snapshot(s.fr);
+    frames::pace_snapshot(s.pace);
     s.idle_ns = sched::idle_ns();
     s.cpu = thread_cpu();
     return s;
@@ -305,6 +393,17 @@ void report(const Sample& a, const Sample& b) {
                  (b.render.gpu_frames > a.render.gpu_frames ? double(b.render.gpu_ns - a.render.gpu_ns) * 1e-6 / double(b.render.gpu_frames - a.render.gpu_frames) : 0.0),
                  (unsigned long long)(b.render.ring_waits - a.render.ring_waits), double(b.render.ring_wait_ns - a.render.ring_wait_ns) * 1e-6 / dt, (unsigned long long)(b.fr[0] - a.fr[0]), crit(1), crit(2), crit(3),
                  crit(4), crit(5), crit(6), crit(7), crit(8), utc_clock().c_str());
+    // Where the time of a frame goes (frame_pacing.h), per frame in ms: iv = from the end of the previous frame's commands to this one's, work = from the
+    // retrace that released the guest to the end of the commands, wait = of which in GXDrawDone (the renderer behind), idle = of which every guest thread was blocked (waiting for a retrace or an alarm), busy = the
+    // rest (the guest running, or blocked inside the host: syncs, memory-card reads), lag = from the end of the commands to the frame being presented; over = frames whose work exceeded one retrace period, late = frames
+    // that took 1.5 periods or more; wmax and ivmax are the longest work and interval of the second.
+    const uint64_t pn = b.pace[0] - a.pace[0];
+    if (pn) {
+        auto per = [&](int i) { return double(b.pace[i] - a.pace[i]) * 1e-6 / double(pn); };
+        std::fprintf(stderr, "[pace] t=%.1f period=%.2f frames=%llu iv=%.2f work=%.2f wait=%.2f idle=%.2f busy=%.2f lag=%.2f over=%llu late=%llu wmax=%.2f ivmax=%.2f\n", b.t,
+                     1e3 / vi_hz(), (unsigned long long)pn, per(1), per(2), per(3), per(7), per(2) - per(3) - per(7), per(6), (unsigned long long)(b.pace[4] - a.pace[4]),
+                     (unsigned long long)(b.pace[5] - a.pace[5]), double(b.pace[8]) * 1e-6, double(b.pace[9]) * 1e-6);
+    }
 }
 
 }  // namespace
@@ -316,6 +415,9 @@ void start() {
     started = true;
     enable_timing();
     gp::pipeline::set_write_hook(&frames::write_mark);
+    frames::retrace_hook = &frames::on_retrace;
+    frames::draw_done_hook = &frames::on_draw_done;
+    frames::idle_hook = &frames::on_idle;
     gp::g_timeline_text = &frames::text;
     double interval = std::atof(env);
     if (interval <= 0) interval = 1;
