@@ -1916,30 +1916,18 @@ void sync_pipeline() {
     sink_sync();
 }
 
-// GCRECOMP_DRAWDONE=full: GXDrawDone waits for the GL thread (the behaviour of the first versions; the fallback for a picture that looks wrong).
-static bool draw_done_full() {
+void draw_done_sync() {
     static const bool full = [] {
         const char* v = std::getenv("GCRECOMP_DRAWDONE");
         return v && std::strcmp(v, "full") == 0;
     }();
-    return full;
-}
-
-void draw_done_sync() {
-    if (!g_two_stage || draw_done_full()) {
+    if (!g_two_stage || full) {
         run_on_render_thread([](void*) { renderer::flush_copies(); }, nullptr);
         return;
     }
-    // On the console GXDrawDone means the GPU has read everything it was given and written every copy, and the game rewrites its textures and copy targets
-    // right after it. Here the guest waits only for the parse thread (which has read everything the guest wrote, vertex arrays and display lists included)
-    // and goes on: what the GL thread still has to read or write is guarded (gp_guard.h), a store into those pages waits for it. The record queued here
-    // ends the hold of the textures this batch of draws sampled once the GL thread has drawn them.
-    pipeline::run_sync(
-        [](void*) {
-            sink_release_textures(sguard::seal_batch());
-            g_batch_registered = false;
-        },
-        nullptr);
+    // The parse thread has read everything the guest wrote so far when it runs this, and it is the producer of the GL thread's queue: it queues the
+    // flush of the copies the GL thread has finished behind the draws (the others wait for the read guard) and the guest goes on.
+    pipeline::run_sync([](void*) { sink_flush_copies(); }, nullptr);
 }
 
 void run_on_render_thread(void (*fn)(void*), void* arg) {
