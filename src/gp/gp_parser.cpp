@@ -1859,6 +1859,20 @@ void sync_pipeline() {
     sink_sync();
 }
 
+void draw_done_sync() {
+    static const bool full = [] {
+        const char* v = std::getenv("GCRECOMP_DRAWDONE");
+        return v && std::strcmp(v, "full") == 0;
+    }();
+    if (!g_two_stage || full) {
+        run_on_render_thread([](void*) { renderer::flush_copies(); }, nullptr);
+        return;
+    }
+    // The parse thread has read everything the guest wrote so far when it runs this, and it is the producer of the GL thread's queue: it queues the
+    // flush of the copies the GL thread has finished behind the draws (the others wait for the read guard) and the guest goes on.
+    pipeline::run_sync([](void*) { sink_flush_copies(); }, nullptr);
+}
+
 void run_on_render_thread(void (*fn)(void*), void* arg) {
     // In order after the commands fed so far (the parse thread gets there first), then on the thread that owns GL.
     struct Call {
