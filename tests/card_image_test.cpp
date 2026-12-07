@@ -2,10 +2,13 @@
 //
 // Memory card image tests. The expected structure is written out by hand from the public format
 // documentation (YAGCD, "Memory Card Format"), independently of the implementation's helpers.
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <thread>
 #include <vector>
 
 #include "card_image.h"
@@ -478,6 +481,43 @@ static void test_file_backing() {
     fs::remove(p);
 }
 
+// run_between_writes (what the host's exit uses when the window is closed while the game is busy): the function runs while no flush is
+// in progress, and a flush that starts meanwhile waits for it, so that ending the process there never cuts a card write in half.
+static void test_exit_waits_for_writes() {
+    namespace fs = std::filesystem;
+    fs::path p = fs::temp_directory_path() / "gcrecomp_card_guard_test.raw";
+    fs::remove(p);
+    CardImage c;
+    CHECK(c.create_blank(p.string(), 0x80000));
+    FormatParams fp;
+    CHECK_EQ(c.format(fp), kReady);
+
+    std::atomic<bool> inside{false}, release{false}, flushed{false};
+    std::thread holder([&] {
+        run_between_writes([&] {
+            inside = true;
+            while (!release) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        });
+    });
+    while (!inside) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    std::thread writer([&] {
+        flushed = c.flush();
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    CHECK(!flushed);               // the flush is held back while the exit path runs
+    CHECK(!fs::exists(p));         // and nothing reached the file
+    release = true;
+    holder.join();
+    writer.join();
+    CHECK(flushed);
+    CHECK_EQ(fs::file_size(p), 0x80000);
+
+    bool ran = false;
+    run_between_writes([&] { ran = true; });  // nothing in progress: it just runs
+    CHECK(ran);
+    fs::remove(p);
+}
+
 int main() {
     test_format_structure();
     test_checksum_rule();
@@ -488,6 +528,7 @@ int main() {
     test_update_alternation();
     test_gci();
     test_file_backing();
+    test_exit_waits_for_writes();
     if (g_failures) {
         std::printf("%d check(s) failed\n", g_failures);
         return 1;
