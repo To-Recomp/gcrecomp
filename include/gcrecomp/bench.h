@@ -33,17 +33,6 @@ inline std::atomic<bool> g_idle_now{false};
 // GCRECOMP_BENCH_RIP=ms (Windows): sample what the guest's main thread is doing while a frame runs longer than `ms` (src/gp/bench_rip.cpp).
 void rip_note_thread();   // called on the thread that runs GXDrawDone: the one to sample
 void rip_start(double threshold_ms);
-// The scheduler (src/os/threads.cpp) tells the sampler which guest thread holds the baton: it samples that thread's host thread, not only the one
-// that runs GXDrawDone (a load runs on other guest threads). rip_self_handle() is a handle of the calling host thread (nullptr when not sampling).
-// They are inline over two hooks that bench_rip.cpp (the GP library) installs when the sampler starts: the runtime library calls them and must link
-// without the GP library.
-struct RipHooks {
-    void* (*self_handle)() = nullptr;
-    void (*current)(void*, uint32_t) = nullptr;
-};
-inline RipHooks g_rip_hooks;
-inline void* rip_self_handle() { return g_rip_hooks.self_handle ? g_rip_hooks.self_handle() : nullptr; }
-inline void rip_current(void* host_thread, uint32_t guest_thread) { if (g_rip_hooks.current) g_rip_hooks.current(host_thread, guest_thread); }
 
 inline uint64_t now_ns() {
     return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -142,24 +131,7 @@ void snapshot(uint64_t* out9);  // the sums behind the bench line: frames, guest
 std::string text();
 uint64_t last_retrace_ns();    // the latest retrace the guest took, and the end of the latest GXDrawDone, and when the reporter started (0: none yet)
 uint64_t last_draw_done_ns();
-// bench::now_ns() at start(): the `t` of the [frame] lines and of every other line that has one (the runtime library prints some too).
-inline uint64_t g_start_ns = 0;
-inline uint64_t start_ns() { return g_start_ns; }
-}  // namespace frames
-
-// Frame pacing (the `[pace]` line, src/gp/frame_pacing.h): the runtime reports the events it alone sees, while timing is on.
-//   retrace_hook(at)           a VI retrace interrupt was taken by the guest (it is released from VIWaitForRetrace)
-//   draw_done_hook(from, to)   the guest waited in GXDrawDone from `from` to `to` (ns): the renderer was behind by that much
-namespace frames {
-inline void (*retrace_hook)(uint64_t at_ns) = nullptr;
-inline void (*draw_done_hook)(uint64_t from_ns, uint64_t to_ns) = nullptr;
-inline void (*idle_hook)(uint64_t from_ns, uint64_t to_ns) = nullptr;
-//   dvd_hook(actual, old)      a queued DVD callback ran `actual` ns after its read was queued; `old` is what the wait to the next retrace would have been
-inline void (*dvd_hook)(uint64_t actual_ns, uint64_t old_ns) = nullptr;
-//   sleep_hook(queue, caller, from, to)   a guest thread slept on `queue` (OSSleepThread) from `from` to `to` ns; `caller` is the return address of the function that slept
-inline void (*sleep_hook)(uint32_t queue, uint32_t caller, uint64_t from_ns, uint64_t to_ns) = nullptr;  // every guest thread was blocked from `from` to `to`
-//   idle_sites_hook(sites, n, ns)   every guest thread was blocked for `ns`; these are the places `n` of them were asleep at (each is charged the whole interval)
-inline void (*idle_sites_hook)(const IdleSite* sites, int n, uint64_t ns) = nullptr;
+uint64_t start_ns();
 }  // namespace frames
 
 // Frame pacing (the `[pace]` line, src/gp/frame_pacing.h): the runtime reports the events it alone sees, while timing is on.
