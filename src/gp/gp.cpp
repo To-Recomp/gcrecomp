@@ -27,7 +27,7 @@ bool init(const Config& config) {
     g_graphics = renderer::init(config.window_width, config.window_height, config.screenshot_dir, config.max_screenshots);
     g_wgp_write = &wgp_write;
     g_gp_sync = [] {
-        if (g_graphics) run_on_render_thread([](void*) { renderer::flush_copies(); }, nullptr);
+        if (g_graphics) draw_done_sync();
     };
     if (g_graphics) {
         std::string data_dir = config.data_dir ? config.data_dir : "";

@@ -127,6 +127,10 @@ void stop_pipeline();
 void sync_pipeline();
 // Runs fn(arg) on the render thread after the commands fed so far (at once, on this thread, without a render thread).
 void run_on_render_thread(void (*fn)(void*), void* arg);
+// GXDrawDone. With a parse thread and a GL thread it waits for the parse thread only (the game's promise to itself is that the GPU has read what
+// it wrote, so it may rewrite the data it pointed at: that is the parse stage, which reads guest memory) and queues the copy flush behind the draws;
+// GCRECOMP_DRAWDONE=full waits for the GL thread too, as before. With one render thread, or none, it is the old synchronous flush.
+void draw_done_sync();
 
 // GCRECOMP_GP_STRESS=seed (a test): randomised pauses and spins at the draws of the parse thread and of the GL thread (different streams), to move the
 // threads against each other; the pictures and the vertex hash must not change.
