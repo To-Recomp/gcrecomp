@@ -62,7 +62,7 @@ contain pictures of the game: never commit them.
 | `GCRECOMP_TRACE_CALLS=LR[,LR..]` | Prints the target and r3-r6 of function-table calls made with those link-register values (`GCRECOMP_TRACE_CALLS_MAX`, default 20). |
 | `GCRECOMP_TRACE_ARGS=ADDR:SPEC[,SPEC..][;ADDR:..]` | When the function at ADDR is entered through the function table (callbacks, pointer calls), prints guest registers (`r3`) or memory words (`r13[-30980]`). `GCRECOMP_TRACE_ARGS_EVERY=N`, `GCRECOMP_TRACE_ARGS_MAX=N` (default 50). |
 | `GCRECOMP_DEBUG_AFTER=S` | The three facilities above stay quiet for the first S seconds of wall-clock time. |
-| `GCRECOMP_PATCHES=name[,name..]` | Turns on game patches the program was translated with (`--patches`, `docs/REL_MODULES.md`, "Game patches"); each prints `[patch] name` the first time it is used. None is on by default. |
+| `GCRECOMP_PATCHES=name[,name..]` | The game patches that are on (those the program was translated with: `--patches`, `docs/REL_MODULES.md`, "Game patches"); each prints `[patch] name` the first time it is used. When the variable is set it replaces the game's own default list (`patches_default()`; none without one): `GCRECOMP_PATCHES=` turns every patch off. |
 
 ### REL modules
 
@@ -97,7 +97,7 @@ stops instead, with a diagnosis, and exits with status 70:
 | `GCRECOMP_UNRESOLVED_LIMIT=N` | See above. |
 | `GCRECOMP_PANIC_CONTINUE=1` | `OSPanic` returns instead of stopping. |
 | `GCRECOMP_ARENA_HI=0xADDR` | Overrides the arena's high bound (below). |
-| `GCRECOMP_VI_HZ=60` | A PAL game's retrace at the 60 Hz field rate (59.94 Hz, NTSC / EuRGB60 timing) instead of 50 Hz (`vi::set_pal_at_60hz`). The game still programs its PAL mode and the host shows the same picture; only the clock that raises the retrace changes, so a game that counts retraces for its logic runs 20% faster, as its NTSC release does. Audio keeps its real-time rate. Anything but `60` leaves the standard's rate. |
+| `GCRECOMP_VI_HZ=60` | A PAL game's retrace at the 60 Hz field rate (59.94 Hz, NTSC / EuRGB60 timing) instead of 50 Hz (`vi::set_pal_at_60hz`). The game still programs its PAL mode and the host shows the same picture; only the clock that raises the retrace changes, so a game that counts retraces for its logic runs 20% faster, as its NTSC release does. Audio keeps its real-time rate. Without the variable a game decides (`vi::set_pal_at_60hz`, called before `init_low_memory`; off by default); when it is set, `60` turns it on and anything else off. |
 
 ### Heap exhaustion: the arena's high bound
 
