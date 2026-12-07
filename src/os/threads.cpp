@@ -340,9 +340,7 @@ void idle_wait(Lock& lk, GThread* self) {
         for (const auto& [addr, t] : s.threads)
             if (t->waiting && site_count < 8) sites[site_count++] = {t->sleep_queue, t->sleep_lr, t->sleep_up};
     }
-    if (bench::g_timing) bench::g_idle_now.store(true, std::memory_order_relaxed);
     self->cv.wait_until(lk, until, [&] { return self->killed; });
-    if (bench::g_timing) bench::g_idle_now.store(false, std::memory_order_relaxed);
     if (site_count)
         bench::frames::idle_sites_hook(sites, site_count,
                                        uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - idle_start).count()));
