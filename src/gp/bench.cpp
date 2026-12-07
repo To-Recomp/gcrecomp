@@ -144,6 +144,39 @@ void on_idle(uint64_t from_ns, uint64_t to_ns) {
     g_idle_n.store(i + 1, std::memory_order_release);
 }
 
+namespace {
+struct SleepTotal {
+    uint64_t count = 0, ns = 0;
+};
+std::mutex g_sleep_mu;
+std::map<uint64_t, SleepTotal> g_sleeps;  // key: queue << 32 | caller
+}  // namespace
+
+void on_sleep(uint32_t queue, uint32_t caller, uint64_t from_ns, uint64_t to_ns) {
+    std::lock_guard<std::mutex> lk(g_sleep_mu);
+    SleepTotal& t = g_sleeps[(uint64_t(queue) << 32) | caller];
+    ++t.count;
+    t.ns += to_ns > from_ns ? to_ns - from_ns : 0;
+}
+
+std::string waits_text(size_t top) {
+    std::vector<std::pair<uint64_t, SleepTotal>> v;
+    {
+        std::lock_guard<std::mutex> lk(g_sleep_mu);
+        v.assign(g_sleeps.begin(), g_sleeps.end());
+        g_sleeps.clear();
+    }
+    std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second.ns > b.second.ns; });
+    std::string out;
+    char b[96];
+    for (size_t i = 0; i < v.size() && i < top; ++i) {
+        std::snprintf(b, sizeof b, "%s%08X<%08X:%llux%.1f", i ? " " : "", unsigned(v[i].first >> 32), unsigned(v[i].first & 0xFFFFFFFFu),
+                      (unsigned long long)v[i].second.count, double(v[i].second.ns) * 1e-6);
+        out += b;
+    }
+    return out;
+}
+
 void on_dvd(uint64_t actual_ns, uint64_t old_ns) {
     g_dvd_n.fetch_add(1, std::memory_order_relaxed);
     g_dvd_actual.fetch_add(actual_ns, std::memory_order_relaxed);
@@ -408,6 +441,9 @@ void report(const Sample& a, const Sample& b) {
     // rest (the guest running, or blocked inside the host: syncs, memory-card reads), lag = from the end of the commands to the frame being presented; over = frames whose work exceeded one retrace period, late = frames
     // that took 1.5 periods or more; wmax and ivmax are the longest work and interval of the second; dvd = the DVD callbacks that ran in the second, dvd_ms their mean time from the read being queued, dvd_old_ms what
     // it would have been had they waited for the next retrace (the old behaviour).
+    // Who slept on which queue, and for how long (os_sleep_thread): `queue<caller:sleeps x total ms`, the longest first. For the VI retrace queue the caller
+    // is the place in the game that called VIWaitForRetrace.
+    if (const std::string w = frames::waits_text(8); !w.empty()) std::fprintf(stderr, "[wait] t=%.1f %s\n", b.t, w.c_str());
     const uint64_t pn = b.pace[0] - a.pace[0];
     if (pn) {
         auto per = [&](int i) { return double(b.pace[i] - a.pace[i]) * 1e-6 / double(pn); };
@@ -432,6 +468,7 @@ void start() {
     frames::draw_done_hook = &frames::on_draw_done;
     frames::idle_hook = &frames::on_idle;
     frames::dvd_hook = &frames::on_dvd;
+    frames::sleep_hook = &frames::on_sleep;
     gp::g_timeline_text = &frames::text;
     double interval = std::atof(env);
     if (interval <= 0) interval = 1;

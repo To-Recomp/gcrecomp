@@ -796,8 +796,21 @@ void os_suspend_thread(PPCContext* ctx, Memory* mem) {
 
 // OSSleepThread(queue)
 void os_sleep_thread(PPCContext* ctx, Memory* mem) {
+    // GCRECOMP_BENCH: who sleeps on which queue and for how long (the `[wait]` line). The caller is the return address the function that called
+    // OSSleepThread saved in its caller's frame (PowerPC EABI: the back chain at 0(r1), the saved LR at 4 of that frame); for the SDK's
+    // VIWaitForRetrace it is the address after the game's call to it.
+    const bool timed = bench::g_timing && bench::frames::sleep_hook;
+    const uint32_t queue = ctx->r[3];
+    uint32_t caller = 0;
+    uint64_t from = 0;
+    if (timed) {
+        from = bench::now_ns();
+        const uint32_t frame = mem->read32(ctx->r[1]);
+        caller = frame ? mem->read32(frame + 4) : 0;
+    }
     Op op(ctx, mem);
-    sleep_on(op.lk, ctx->r[3]);
+    sleep_on(op.lk, queue);
+    if (timed) bench::frames::sleep_hook(queue, caller, from, bench::now_ns());
 }
 
 // OSWakeupThread(queue): every sleeper of the queue becomes ready.
