@@ -41,6 +41,7 @@
 #include "gp_guard.h"
 #include "overlay_glue.h"
 #include "window_thread.h"
+#include "card_image.h"
 #include "gcrecomp/settings.h"
 
 namespace gcrecomp::gx {
@@ -1673,6 +1674,15 @@ void write_screenshot() {
 }  // namespace
 
 static bool init_window_and_gl(int window_w, int window_h, const char* screenshot_dir, int max_screenshots) {
+    // A close request the game has not answered after three seconds (see WindowThread::on_close_unanswered) ends the process from the
+    // window thread, between two memory card writes: the card image is rewritten in place and must not be cut in half.
+    g_win.on_close_unanswered(std::chrono::seconds(3), [] {
+        std::fprintf(stderr, "[gp] the close request was not handled by the game within 3 s: leaving\n");
+        card::run_between_writes([] {
+            std::fflush(nullptr);
+            std::_Exit(0);
+        });
+    });
     // The window thread initialises SDL's video subsystem, creates the window and keeps pulling its events from now on.
     g_window = g_win.start("tos-recomp", window_w, window_h, SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE, [] {
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
