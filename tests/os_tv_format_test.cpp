@@ -61,16 +61,16 @@ int main() {
 
     // The retrace clock follows the standard (PAL 50 Hz, NTSC 59.94 Hz), and GCRECOMP_VI_HZ=60 puts a PAL game on the NTSC field rate.
     constexpr long long kPal = 20000000, kNtsc = 16683333;
-    unset_env("GCRECOMP_VI_HZ");
+    unsetenv("GCRECOMP_VI_HZ");
     tv_format_after_init("GQSF");
     CHECK_EQ(vi::retrace_timer().period().count(), kPal);
-    set_env("GCRECOMP_VI_HZ", "60");
+    setenv("GCRECOMP_VI_HZ", "60", 1);
     tv_format_after_init("GQSF");
     CHECK_EQ(vi::retrace_timer().period().count(), kNtsc);
     CHECK(vi::pal_at_60hz());
     tv_format_after_init("GQSE");   // an NTSC game is not touched
     CHECK_EQ(vi::retrace_timer().period().count(), kNtsc);
-    set_env("GCRECOMP_VI_HZ", "50");   // anything but 60 leaves the standard's rate
+    setenv("GCRECOMP_VI_HZ", "50", 1);   // anything but 60 leaves the standard's rate
     tv_format_after_init("GQSF");
     CHECK_EQ(vi::retrace_timer().period().count(), kPal);
     CHECK(!vi::pal_at_60hz());
