@@ -110,6 +110,8 @@ void on_retrace(uint64_t at_ns);                         // retrace_hook
 void on_draw_done(uint64_t from_ns, uint64_t to_ns);       // draw_done_hook
 void on_idle(uint64_t from_ns, uint64_t to_ns);            // idle_hook
 void on_dvd(uint64_t actual_ns, uint64_t old_ns);          // dvd_hook
+void on_sleep(uint32_t queue, uint32_t caller, uint64_t from_ns, uint64_t to_ns);  // sleep_hook
+std::string waits_text(size_t top);  // the sleeps of the last interval, longest first, `queue<caller:count x ms`, and forget them
 void pace_snapshot(uint64_t* out13);  // frames, interval, work, wait, over, late, lag, idle (ns / counts, cumulative), the DVD callbacks (count, actual latency, latency to the next retrace: ns), then the work and interval maxima since the last call (ns)
 void snapshot(uint64_t* out9);  // the sums behind the bench line: frames, guest, wait, parse, gl, overlap, ahead, swap, lat (ns)
 // The last frames, one line each (relative times in ms), for a diagnostic bundle.
@@ -124,7 +126,9 @@ inline void (*retrace_hook)(uint64_t at_ns) = nullptr;
 inline void (*draw_done_hook)(uint64_t from_ns, uint64_t to_ns) = nullptr;
 inline void (*idle_hook)(uint64_t from_ns, uint64_t to_ns) = nullptr;
 //   dvd_hook(actual, old)      a queued DVD callback ran `actual` ns after its read was queued; `old` is what the wait to the next retrace would have been
-inline void (*dvd_hook)(uint64_t actual_ns, uint64_t old_ns) = nullptr;  // every guest thread was blocked from `from` to `to`
+inline void (*dvd_hook)(uint64_t actual_ns, uint64_t old_ns) = nullptr;
+//   sleep_hook(queue, caller, from, to)   a guest thread slept on `queue` (OSSleepThread) from `from` to `to` ns; `caller` is the return address of the function that slept
+inline void (*sleep_hook)(uint32_t queue, uint32_t caller, uint64_t from_ns, uint64_t to_ns) = nullptr;  // every guest thread was blocked from `from` to `to`
 }  // namespace frames
 
 // Starts the reporter if GCRECOMP_BENCH is set. Called by gp::init. Safe to call twice.
