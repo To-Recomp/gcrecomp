@@ -158,10 +158,15 @@ bool Memory::written_since(uint32_t addr, uint32_t len, uint32_t clock) const {
 }
 
 void Memory::tick_slow(uint32_t addr) const {
-    // Heartbeat: prove the recompiled CPU is making forward progress.
-    // Fires every 16M memory ops (~once per second for typical code).
+    // Heartbeat (GCRECOMP_HEARTBEAT=1): prove the recompiled CPU is making forward progress. Fires every 16M memory ops (~once per second for typical code).
+    // Off by default: the line and its fflush are a write to the log file made by whichever guest thread is running, and on Windows that write blocks for
+    // milliseconds now and then (the sampler of GCRECOMP_BENCH_RIP found the guest's main thread in WriteFile in most of the frames that ran long).
     const uint64_t op_count = bench::g_mem_ops;
-    if ((op_count & 0xFFFFFF) == 0) {
+    static const bool heartbeat = [] {
+        const char* v = std::getenv("GCRECOMP_HEARTBEAT");
+        return v && *v && *v != '0';
+    }();
+    if (heartbeat && (op_count & 0xFFFFFF) == 0) {
         printf("[HB] %llu mem ops, last addr 0x%08X\n",
                (unsigned long long)op_count, addr);
         fflush(stdout);

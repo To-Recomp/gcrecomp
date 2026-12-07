@@ -164,6 +164,7 @@ if(GCRECOMP_BUILD_RUNTIME)
         add_library(gcrecomp_gp STATIC
             src/gp/gp.cpp
             src/gp/bench.cpp
+            src/gp/bench_rip.cpp
             src/gp/gp_parser.cpp src/gp/gp_pipeline.cpp src/gp/gp_queue.cpp
             src/gp/lighting.cpp
             src/gp/gl_renderer.cpp

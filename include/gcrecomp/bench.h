@@ -14,6 +14,7 @@
 #if defined(_MSC_VER)
 #include <intrin.h>
 #endif
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <string>
@@ -25,6 +26,13 @@ extern uint64_t g_mem_ops;
 
 // True once timing was enabled (enable_timing()): the renderer then times its calls (RenderStats::*_ns).
 inline bool g_timing = false;
+
+// True while every guest thread is blocked (the scheduler's idle wait), when timing is on: the RIP sampler (bench_rip.cpp) skips those moments.
+inline std::atomic<bool> g_idle_now{false};
+
+// GCRECOMP_BENCH_RIP=ms (Windows): sample what the guest's main thread is doing while a frame runs longer than `ms` (src/gp/bench_rip.cpp).
+void rip_note_thread();   // called on the thread that runs GXDrawDone: the one to sample
+void rip_start(double threshold_ms);
 
 inline uint64_t now_ns() {
     return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -121,6 +129,9 @@ void pace_snapshot(uint64_t* out13);  // frames, interval, work, wait, over, lat
 void snapshot(uint64_t* out9);  // the sums behind the bench line: frames, guest, wait, parse, gl, overlap, ahead, swap, lat (ns)
 // The last frames, one line each (relative times in ms), for a diagnostic bundle.
 std::string text();
+uint64_t last_retrace_ns();    // the latest retrace the guest took, and the end of the latest GXDrawDone, and when the reporter started (0: none yet)
+uint64_t last_draw_done_ns();
+uint64_t start_ns();
 }  // namespace frames
 
 // Frame pacing (the `[pace]` line, src/gp/frame_pacing.h): the runtime reports the events it alone sees, while timing is on.
