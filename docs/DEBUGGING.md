@@ -113,6 +113,7 @@ stops instead, with a diagnosis, and exits with status 70:
 | `GCRECOMP_UNRESOLVED_LIMIT=N` | See above. |
 | `GCRECOMP_PANIC_CONTINUE=1` | `OSPanic` returns instead of stopping. |
 | `GCRECOMP_ARENA_HI=0xADDR` | Overrides the arena's high bound (below). |
+| `GCRECOMP_DRAWDONE=full` | `GXDrawDone` waits for the GL thread to finish the frame's draws, as it did before `draw_done_sync` (docs/GP_THREADING.md): the A/B check when a picture looks wrong after a frame end. Default: it waits for the parse thread only. |
 | `GCRECOMP_VI_HZ=60` | A PAL game's retrace at the 60 Hz field rate (59.94 Hz, NTSC / EuRGB60 timing) instead of 50 Hz (`vi::set_pal_at_60hz`). The game still programs its PAL mode and the host shows the same picture; only the clock that raises the retrace changes, so a game that counts retraces for its logic runs 20% faster, as its NTSC release does. Audio keeps its real-time rate. Without the variable a game decides (`vi::set_pal_at_60hz`, called before `init_low_memory`; off by default); when it is set, `60` turns it on and anything else off. |
 
 ### Heap exhaustion: the arena's high bound
