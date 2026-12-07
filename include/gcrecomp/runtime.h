@@ -610,10 +610,18 @@ RecompiledFunc rel_lookup(uint32_t gc_addr);
 // uses it for relocations against a module other than itself and the DOL.
 uint32_t rel_import_base(uint32_t module_id, uint32_t section);
 
-// Whether the game patch `name` is enabled: GCRECOMP_PATCHES=name[,name...] (generated code asks once per patched place;
-// the first time a patch is enabled, `[patch] name` goes to stderr). Patches change the game's behaviour, so none is on
-// unless asked for.
+// Whether the game patch `name` is enabled (generated code asks once per patched place; the first time a patch is enabled,
+// `[patch] name` goes to stderr). The list comes from GCRECOMP_PATCHES=name[,name...] when the variable is set (empty: no patch),
+// else from the game's patches_default(). Patches change the game's behaviour: with neither, none is on.
 bool patch_enabled(const char* name);
+
+// The list used when GCRECOMP_PATCHES is not set (a game that ships a patch as its normal behaviour sets it before it starts:
+// `patches_default("name1,name2")`). Call it before the first patch_enabled().
+void patches_default(const char* list);
+
+// The list in force (GCRECOMP_PATCHES, else the default), and whether `name` is a whole entry of a comma-separated `list`.
+std::string patches_list();
+bool patch_listed(const char* list, const char* name);
 
 // Forget every active module overlapping [addr, addr+size): ICInvalidateRange, the guest rewrote that memory.
 void rel_invalidate_range(uint32_t addr, uint32_t size);
