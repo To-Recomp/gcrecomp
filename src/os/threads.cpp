@@ -23,6 +23,7 @@
 #include <pthread.h>
 #endif
 
+#include "gcrecomp/bench.h"
 #include "gcrecomp/hw/gc_hw.h"
 #include "gcrecomp/hw/os_defs.h"
 #include "gcrecomp/interrupts.h"
@@ -277,6 +278,7 @@ void fire_retrace(Lock& lk) {
     if (!s.retrace_armed || s.irq_depth) return;
     vi::RetraceTimer& timer = vi::retrace_timer();
     if (!timer.take(Clock::now())) return;
+    if (bench::g_timing && bench::frames::retrace_hook) bench::frames::retrace_hook(bench::now_ns());
     Memory* mem = s.mem;
     uint8_t* vi_regs = mem->hw_regs + (vi::kRegBase - Memory::HW_REG_BASE);
     uint8_t* pi_cause = mem->hw_regs + (vi::kPiRegCause - Memory::HW_REG_BASE);
@@ -319,6 +321,10 @@ void idle_wait(Lock& lk, GThread* self) {
     self->cv.wait_until(lk, until, [&] { return self->killed; });
     g_idle_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - idle_start).count(),
                         std::memory_order_relaxed);
+    if (bench::g_timing && bench::frames::idle_hook) {
+        const uint64_t to = bench::now_ns();
+        bench::frames::idle_hook(to - uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - idle_start).count()), to);
+    }
     if (self->killed) throw Killed{};
 }
 

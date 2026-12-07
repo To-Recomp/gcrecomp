@@ -106,9 +106,22 @@ void write_mark(uint64_t stream_len);
 // The GL thread, when it has submitted a frame and is about to blit and swap it; `sync_ns` is the guest's total wait so far.
 void present(const Stamp& s, uint64_t sync_ns);
 void swapped();  // after the swap
+void on_retrace(uint64_t at_ns);                         // retrace_hook
+void on_draw_done(uint64_t from_ns, uint64_t to_ns);       // draw_done_hook
+void on_idle(uint64_t from_ns, uint64_t to_ns);            // idle_hook
+void pace_snapshot(uint64_t* out10);  // frames, interval, work, wait, over, late, lag, idle (ns / counts, cumulative), then the work and interval maxima since the last call (ns)
 void snapshot(uint64_t* out9);  // the sums behind the bench line: frames, guest, wait, parse, gl, overlap, ahead, swap, lat (ns)
 // The last frames, one line each (relative times in ms), for a diagnostic bundle.
 std::string text();
+}  // namespace frames
+
+// Frame pacing (the `[pace]` line, src/gp/frame_pacing.h): the runtime reports the events it alone sees, while timing is on.
+//   retrace_hook(at)           a VI retrace interrupt was taken by the guest (it is released from VIWaitForRetrace)
+//   draw_done_hook(from, to)   the guest waited in GXDrawDone from `from` to `to` (ns): the renderer was behind by that much
+namespace frames {
+inline void (*retrace_hook)(uint64_t at_ns) = nullptr;
+inline void (*draw_done_hook)(uint64_t from_ns, uint64_t to_ns) = nullptr;
+inline void (*idle_hook)(uint64_t from_ns, uint64_t to_ns) = nullptr;  // every guest thread was blocked from `from` to `to`
 }  // namespace frames
 
 // Starts the reporter if GCRECOMP_BENCH is set. Called by gp::init. Safe to call twice.
