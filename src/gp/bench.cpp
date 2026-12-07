@@ -174,8 +174,21 @@ void on_draw_done(uint64_t from_ns, uint64_t to_ns) {
     g_wait_ops[i % kWaits].store(g_mem_ops, std::memory_order_relaxed);
     g_wait_sync[i % kWaits].store(gcrecomp::gp::pipeline::counters().sync_ns, std::memory_order_relaxed);
     g_wait_n.store(i + 1, std::memory_order_release);
+    rip_note_thread();
 }
 
+
+uint64_t last_retrace_ns() {
+    const uint64_t n = g_retrace_n.load(std::memory_order_acquire);
+    return n ? g_retrace_at[(n - 1) % kRetraces].load(std::memory_order_relaxed) : 0;
+}
+
+uint64_t last_draw_done_ns() {
+    const uint64_t n = g_wait_n.load(std::memory_order_acquire);
+    return n ? g_wait_to[(n - 1) % kWaits].load(std::memory_order_relaxed) : 0;
+}
+
+uint64_t start_ns() { return g_start_ns; }
 void on_idle(uint64_t from_ns, uint64_t to_ns) {
     const uint64_t i = g_idle_n.load(std::memory_order_relaxed);
     g_idle_from[i % kIdles].store(from_ns, std::memory_order_relaxed);
@@ -544,6 +557,7 @@ void start() {
     frames::dvd_hook = &frames::on_dvd;
     frames::sleep_hook = &frames::on_sleep;
     frames::idle_sites_hook = &frames::on_idle_sites;
+    if (const char* rip = std::getenv("GCRECOMP_BENCH_RIP"); rip && *rip) rip_start(std::atof(rip));
     gp::g_timeline_text = &frames::text;
     double interval = std::atof(env);
     if (interval <= 0) interval = 1;
