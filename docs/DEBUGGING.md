@@ -78,7 +78,7 @@ contain pictures of the game: never commit them.
 | `GCRECOMP_TRACE_CALLS=LR[,LR..]` | Prints the target and r3-r6 of function-table calls made with those link-register values (`GCRECOMP_TRACE_CALLS_MAX`, default 20). |
 | `GCRECOMP_TRACE_ARGS=ADDR:SPEC[,SPEC..][;ADDR:..]` | When the function at ADDR is entered through the function table (callbacks, pointer calls), prints guest registers (`r3`) or memory words (`r13[-30980]`). `GCRECOMP_TRACE_ARGS_EVERY=N`, `GCRECOMP_TRACE_ARGS_MAX=N` (default 50). |
 | `GCRECOMP_DEBUG_AFTER=S` | The three facilities above stay quiet for the first S seconds of wall-clock time. |
-| `GCRECOMP_PATCHES=name[,name..]` | The game patches that are on (those the program was translated with: `--patches`, `docs/REL_MODULES.md`, "Game patches"); each prints `[patch] name` the first time it is used. When the variable is set it replaces the game's own default list (`patches_default()`; none without one): `GCRECOMP_PATCHES=` turns every patch off. |
+| `GCRECOMP_PATCHES=name[,name..]` | Turns on game patches the program was translated with (`--patches`, `docs/REL_MODULES.md`, "Game patches"); each prints `[patch] name` the first time it is used. None is on by default. |
 
 ### REL modules
 
