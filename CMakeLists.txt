@@ -179,6 +179,7 @@ if(GCRECOMP_BUILD_RUNTIME)
             src/settings/toml_edit.cpp
         )
         target_include_directories(gcrecomp_gp PUBLIC include)
+        target_include_directories(gcrecomp_gp PRIVATE src/os)  # card_image.h: the exit of a close request nobody answers waits for the card writes
         # Replays a GP stream recording (GP_RECORD) without the game: tools/gp_replay.cpp.
         add_executable(gp_replay tools/gp_replay.cpp)
         target_include_directories(gp_replay PRIVATE include)
