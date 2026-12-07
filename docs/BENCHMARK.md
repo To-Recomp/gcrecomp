@@ -464,6 +464,18 @@ and of the results screen on the development machine (Ryzen 7 9800X3D, RX 7800 X
   began the frame before the guest ended it), `crit_swap_ms`, `crit_lat_ms` (last command written to frame submitted). F10 bundles
   list the last 128 frames' timestamps as `[TIMELINE]` lines in diag.txt. A frame is guest-bound when crit_parse_ms + crit_gl_ms is
   small, and pipeline-bound when it is large (the guest then waits: crit_wait_ms).
+* The `crit_*` fields above only count the frames whose end the guest's 4 KB write marks can place: a frame's last commands are followed by the
+  guest's wait for the retrace, so the next mark (and its time) only comes with the next frame, and on a busy run `crit_frames` is 1 a second
+  and `crit_guest_ms` is the capped 1000. Do not read them; use the `[pace]` line.
+* **The `[pace]` line** (one per `[bench]` line, `src/gp/frame_pacing.h`, tested by `tests/frame_pacing_test.cpp`) says where the time of a frame goes. A game
+  ends a frame with GXCopyDisp, GXDrawDone, VISetNextFrameBuffer, VIFlush and VIWaitForRetrace, so a frame that is not ready by the next retrace is shown
+  at the one after: a frame that overruns its period by a little costs a whole period (25 images/s on a 50 Hz game). Per frame, in ms: `iv` the time from the
+  end of the previous frame's commands to this one's, `work` from the retrace that released the guest (the first one after the previous frame ended) to the end
+  of the commands, of which `wait` in GXDrawDone (the renderer was behind), `idle` with every guest thread blocked (the game waiting for a retrace or an
+  alarm) and `busy` the rest (the guest running, or blocked inside the host: syncs, memory-card reads); `lag` from the end of the commands to the frame being
+  presented, `over` the frames whose work exceeded one period, `late` the frames that took 1.5 periods or more, `wmax`/`ivmax` the longest of the second.
+  Windows, i7-6700K and GTX 980, French (PAL, 50 Hz) disc, five minutes with a battle and the world map: in the seconds where half the frames overran, `work` was
+  33.8 ms with `wait` 0.0, no thread above 45 % of a core and the GPU at 23 %: the renderer is not behind, and the host is not saturated.
 * The EFB is rendered at its native 640x480 and scaled to the window by the present blit: the window size does not change the fill cost
   of the draws. The TEV is one fragment shader that loops over the stages in uniforms (a blended layer costs the same on a weak GPU
   whatever the stages); `gpu_ms` says whether a slow second is the GPU.
