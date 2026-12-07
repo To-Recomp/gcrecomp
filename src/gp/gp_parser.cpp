@@ -619,6 +619,7 @@ void gl_thread_handle(const queue::Header* h) {
 // Bytes of the stream handed to the parser by the render thread: the position in the writer's stream (gp_pipeline.h).
 uint64_t g_pipe_fed = 0;
 uint64_t g_parse_first_ns = 0;  // the first feed after the last frame's end (GCRECOMP_BENCH)
+bool g_texture_copy_since_done = false;  // an EFB copy to a texture was parsed since the last GXDrawDone (touched by the parse thread only)
 
 #if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
 #include <emmintrin.h>
@@ -1120,6 +1121,7 @@ private:
         const State& s = g_state;
         CopyRequest r;
         r.to_xfb = (value >> 14) & 1;
+        if (!r.to_xfb) g_texture_copy_since_done = true;
         if (r.to_xfb && bench::g_timing) {
             r.parse_end_ns = bench::now_ns();
             r.parse_first_ns = g_parse_first_ns ? g_parse_first_ns : r.parse_end_ns;
@@ -1869,8 +1871,19 @@ void draw_done_sync() {
         return;
     }
     // The parse thread has read everything the guest wrote so far when it runs this, and it is the producer of the GL thread's queue: it queues the
-    // flush of the copies the GL thread has finished behind the draws (the others wait for the read guard) and the guest goes on.
-    pipeline::run_sync([](void*) { sink_flush_copies(); }, nullptr);
+    // flush of the copies the GL thread has finished behind the draws (the others wait for the read guard) and the guest goes on. After a copy to a
+    // texture it waits for the GL thread as the full mode does: the guest may reuse that memory as soon as it runs on, and a flush that came later
+    // would write the old picture over what it put there.
+    pipeline::run_sync(
+        [](void*) {
+            if (g_texture_copy_since_done) {
+                g_texture_copy_since_done = false;
+                queue::run_sync([](void*) { renderer::flush_copies(); }, nullptr);
+            } else {
+                sink_flush_copies();
+            }
+        },
+        nullptr);
 }
 
 void run_on_render_thread(void (*fn)(void*), void* arg) {
