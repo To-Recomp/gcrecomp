@@ -112,6 +112,11 @@ void on_idle(uint64_t from_ns, uint64_t to_ns);            // idle_hook
 void on_dvd(uint64_t actual_ns, uint64_t old_ns);          // dvd_hook
 void on_sleep(uint32_t queue, uint32_t caller, uint64_t from_ns, uint64_t to_ns);  // sleep_hook
 std::string waits_text(size_t top);  // the sleeps of the last interval, longest first, `queue<caller:count x ms`, and forget them
+struct IdleSite {
+    uint32_t queue, lr, up;   // a guest thread asleep on `queue`: the return address of its call into the scheduler (lr) and the one above it (up)
+};
+void on_idle_sites(const IdleSite* sites, int n, uint64_t ns);   // idle_sites_hook
+std::string idle_text(size_t top);  // where the guest threads were asleep while every one was: `queue<lr<up:intervals x ms`, the longest first, and forget them
 void pace_snapshot(uint64_t* out13);  // frames, interval, work, wait, over, late, lag, idle (ns / counts, cumulative), the DVD callbacks (count, actual latency, latency to the next retrace: ns), then the work and interval maxima since the last call (ns)
 void snapshot(uint64_t* out9);  // the sums behind the bench line: frames, guest, wait, parse, gl, overlap, ahead, swap, lat (ns)
 // The last frames, one line each (relative times in ms), for a diagnostic bundle.
@@ -129,6 +134,8 @@ inline void (*idle_hook)(uint64_t from_ns, uint64_t to_ns) = nullptr;
 inline void (*dvd_hook)(uint64_t actual_ns, uint64_t old_ns) = nullptr;
 //   sleep_hook(queue, caller, from, to)   a guest thread slept on `queue` (OSSleepThread) from `from` to `to` ns; `caller` is the return address of the function that slept
 inline void (*sleep_hook)(uint32_t queue, uint32_t caller, uint64_t from_ns, uint64_t to_ns) = nullptr;  // every guest thread was blocked from `from` to `to`
+//   idle_sites_hook(sites, n, ns)   every guest thread was blocked for `ns`; these are the places `n` of them were asleep at (each is charged the whole interval)
+inline void (*idle_sites_hook)(const IdleSite* sites, int n, uint64_t ns) = nullptr;
 }  // namespace frames
 
 // Starts the reporter if GCRECOMP_BENCH is set. Called by gp::init. Safe to call twice.
