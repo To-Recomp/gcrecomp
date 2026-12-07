@@ -76,6 +76,7 @@ std::atomic<uint64_t> g_wait_n{0};
 constexpr size_t kIdles = 2048;
 std::atomic<uint64_t> g_idle_from[kIdles], g_idle_to[kIdles];
 std::atomic<uint64_t> g_idle_n{0};
+std::atomic<uint64_t> g_dvd_n{0}, g_dvd_actual{0}, g_dvd_old{0};
 uint64_t g_pace_prev_end = 0;  // the end of the previous frame's commands: touched by the GL thread only
 // Written by the GL thread; the reporter reads them (maxima are taken and cleared by the reporter).
 struct PaceSums {
@@ -143,11 +144,20 @@ void on_idle(uint64_t from_ns, uint64_t to_ns) {
     g_idle_n.store(i + 1, std::memory_order_release);
 }
 
-void pace_snapshot(uint64_t* out10) {
+void on_dvd(uint64_t actual_ns, uint64_t old_ns) {
+    g_dvd_n.fetch_add(1, std::memory_order_relaxed);
+    g_dvd_actual.fetch_add(actual_ns, std::memory_order_relaxed);
+    g_dvd_old.fetch_add(old_ns, std::memory_order_relaxed);
+}
+
+void pace_snapshot(uint64_t* out13) {
     const std::atomic<uint64_t>* a[8] = {&g_pace.frames, &g_pace.interval, &g_pace.work, &g_pace.wait, &g_pace.over, &g_pace.late, &g_pace.lag, &g_pace.idle};
-    for (int i = 0; i < 8; ++i) out10[i] = a[i]->load(std::memory_order_relaxed);
-    out10[8] = g_pace.work_max.exchange(0, std::memory_order_relaxed);
-    out10[9] = g_pace.interval_max.exchange(0, std::memory_order_relaxed);
+    for (int i = 0; i < 8; ++i) out13[i] = a[i]->load(std::memory_order_relaxed);
+    out13[8] = g_pace.work_max.exchange(0, std::memory_order_relaxed);
+    out13[9] = g_pace.interval_max.exchange(0, std::memory_order_relaxed);
+    out13[10] = g_dvd_n.load(std::memory_order_relaxed);
+    out13[11] = g_dvd_actual.load(std::memory_order_relaxed);
+    out13[12] = g_dvd_old.load(std::memory_order_relaxed);
 }
 
 void write_mark(uint64_t len) {
@@ -234,7 +244,7 @@ struct Sample {
     gp::pipeline::Counters pipe;
     gp::queue::Counters queue;
     uint64_t fr[9] = {};  // frames::g_sums
-    uint64_t pace[10] = {};  // frames::g_pace (the two maxima are for the interval since the last sample)
+    uint64_t pace[13] = {};  // frames::g_pace (the two maxima are for the interval since the last sample)
     std::map<std::string, double> cpu;  // CPU seconds per thread name
 };
 
@@ -396,13 +406,16 @@ void report(const Sample& a, const Sample& b) {
     // Where the time of a frame goes (frame_pacing.h), per frame in ms: iv = from the end of the previous frame's commands to this one's, work = from the
     // retrace that released the guest to the end of the commands, wait = of which in GXDrawDone (the renderer behind), idle = of which every guest thread was blocked (waiting for a retrace or an alarm), busy = the
     // rest (the guest running, or blocked inside the host: syncs, memory-card reads), lag = from the end of the commands to the frame being presented; over = frames whose work exceeded one retrace period, late = frames
-    // that took 1.5 periods or more; wmax and ivmax are the longest work and interval of the second.
+    // that took 1.5 periods or more; wmax and ivmax are the longest work and interval of the second; dvd = the DVD callbacks that ran in the second, dvd_ms their mean time from the read being queued, dvd_old_ms what
+    // it would have been had they waited for the next retrace (the old behaviour).
     const uint64_t pn = b.pace[0] - a.pace[0];
     if (pn) {
         auto per = [&](int i) { return double(b.pace[i] - a.pace[i]) * 1e-6 / double(pn); };
-        std::fprintf(stderr, "[pace] t=%.1f period=%.2f frames=%llu iv=%.2f work=%.2f wait=%.2f idle=%.2f busy=%.2f lag=%.2f over=%llu late=%llu wmax=%.2f ivmax=%.2f\n", b.t,
+        std::fprintf(stderr, "[pace] t=%.1f period=%.2f frames=%llu iv=%.2f work=%.2f wait=%.2f idle=%.2f busy=%.2f lag=%.2f over=%llu late=%llu wmax=%.2f ivmax=%.2f dvd=%llu dvd_ms=%.2f dvd_old_ms=%.2f\n", b.t,
                      1e3 / vi_hz(), (unsigned long long)pn, per(1), per(2), per(3), per(7), per(2) - per(3) - per(7), per(6), (unsigned long long)(b.pace[4] - a.pace[4]),
-                     (unsigned long long)(b.pace[5] - a.pace[5]), double(b.pace[8]) * 1e-6, double(b.pace[9]) * 1e-6);
+                     (unsigned long long)(b.pace[5] - a.pace[5]), double(b.pace[8]) * 1e-6, double(b.pace[9]) * 1e-6,
+                     (unsigned long long)(b.pace[10] - a.pace[10]), b.pace[10] > a.pace[10] ? double(b.pace[11] - a.pace[11]) * 1e-6 / double(b.pace[10] - a.pace[10]) : 0.0,
+                     b.pace[10] > a.pace[10] ? double(b.pace[12] - a.pace[12]) * 1e-6 / double(b.pace[10] - a.pace[10]) : 0.0);
     }
 }
 
@@ -418,6 +431,7 @@ void start() {
     frames::retrace_hook = &frames::on_retrace;
     frames::draw_done_hook = &frames::on_draw_done;
     frames::idle_hook = &frames::on_idle;
+    frames::dvd_hook = &frames::on_dvd;
     gp::g_timeline_text = &frames::text;
     double interval = std::atof(env);
     if (interval <= 0) interval = 1;

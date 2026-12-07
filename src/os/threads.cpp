@@ -75,6 +75,7 @@ struct State {
     int scheduler_disabled = 0;
     int irq_depth = 0;  // > 0 while an interrupt handler (alarm, VI retrace) runs
     bool retrace_armed = false;  // the guest registered a handler for the VI interrupt
+    int64_t dvd_due = INT64_MAX;  // when the queued DVD callbacks should run (dvd_notify), INT64_MAX: none
     std::vector<AlarmRec> alarms;
     int live_hosts = 0;
     std::condition_variable hosts_cv;
@@ -208,6 +209,7 @@ void update_deadline() {
     int64_t d = kNoDeadline;
     for (auto& a : s.alarms) d = std::min(d, to_ns(deadline_for(a.fire)));
     if (s.retrace_armed && vi::retrace_timer().started()) d = std::min(d, to_ns(vi::retrace_timer().next()));
+    d = std::min(d, s.dvd_due);
     g_deadline.store(d, std::memory_order_relaxed);
 }
 
@@ -303,6 +305,16 @@ void fire_retrace(Lock& lk) {
     update_deadline();
 }
 
+// The queued DVD callbacks, when their time has come: run as an interrupt (the drive's), on the running guest thread, with the retrace's rules.
+void fire_dvd(Lock& lk) {
+    State& s = S();
+    if (s.dvd_due == INT64_MAX || s.irq_depth || now_ns() < s.dvd_due) return;
+    s.dvd_due = INT64_MAX;
+    Memory* mem = s.mem;
+    run_interrupt(lk, 0, 0, 0, [] {}, [mem](PPCContext* c) { dvd_run_pending_callbacks(c, mem); });
+    update_deadline();
+}
+
 // Every thread is blocked: wait for the next alarm or retrace (the idle thread of the real OS).
 void idle_wait(Lock& lk, GThread* self) {
     State& s = S();
@@ -340,6 +352,7 @@ void reschedule(Lock& lk) {
         if (self->killed) throw Killed{};
         if (!runnable(*self) || t_int_enabled) {
             fire_retrace(lk);
+            fire_dvd(lk);
             fire_alarms(lk);
             if (self->killed) throw Killed{};
         }
@@ -585,6 +598,13 @@ void retrace_arm() {
     Lock lk(S().m);
     S().retrace_armed = true;
     vi::retrace_timer().start(Clock::now());
+    update_deadline();
+}
+
+void dvd_notify(int64_t delay_ns) {
+    Lock lk(S().m);
+    const int64_t due = now_ns() + delay_ns;
+    if (due < S().dvd_due) S().dvd_due = due;
     update_deadline();
 }
 

@@ -44,6 +44,10 @@ bool interrupts_enabled();
 // Starts delivering the VI retrace interrupt: called when the guest registers its handler for OS interrupt 24
 // (__OSSetInterruptHandler). The field clock starts here, unless a read of the beam position started it.
 void retrace_arm();
+// A queued asynchronous disc read (dvd_funcs.cpp) is due `delay_ns` from now: the scheduler runs the queued DVD callbacks as an interrupt at
+// that time instead of waiting for the next VI retrace, which is up to a whole field away. Also wakes the scheduler when every guest thread is
+// blocked (a game that waits for the callback would otherwise sit idle until the retrace).
+void dvd_notify(int64_t delay_ns);
 // The retrace clock changed its field period (the guest programmed another video mode): recompute the next deadline.
 void retrace_period_changed();
 
