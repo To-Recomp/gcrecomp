@@ -3,6 +3,9 @@
 // REL module analysis (tools/recompiler/rel_recomp.cpp) on the synthetic module of rel_synth.h: what the recompiler
 // finds (functions and where they come from, relocation counts, branches that leave the module) and what it refuses.
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <string>
 
 #include "gcrecomp/rel.h"
@@ -139,6 +142,62 @@ int main() {
         RelReport r;
         std::string e;
         CHECK(!analyse(bad.file, r, e));
+    }
+
+    // ---- game patches: a conditional branch also taken while a run-time patch is on ----
+    {
+        RELFile rel;
+        CHECK(rel.load_from_buffer(m.file.data(), m.file.size(), "synthetic"));
+        const std::vector<uint8_t>& code = rel.sections[1].data;
+        auto word_at = [&](uint32_t o) {
+            return ((uint32_t)code[o] << 24) | ((uint32_t)code[o + 1] << 16) | ((uint32_t)code[o + 2] << 8) | code[o + 3];
+        };
+        uint32_t bgt_offset = 0;   // the `bgt` of the jump-table function: bt, condition bit 1 (cr0 gt)
+        for (uint32_t o = 0; o + 4 <= code.size() && !bgt_offset; o += 4)
+            if ((word_at(o) >> 26) == 16 && ((word_at(o) >> 21) & 31) == 12 && ((word_at(o) >> 16) & 31) == 1) bgt_offset = o;
+        CHECK(bgt_offset != 0);
+
+        auto generate = [&](std::vector<RelBranchPatch> patches, std::string& text, std::string& err) {
+            const std::filesystem::path dir = std::filesystem::temp_directory_path() / "rel_recomp_test_patches";
+            std::filesystem::remove_all(dir);
+            std::filesystem::create_directories(dir);
+            RELFile r;
+            if (!r.load_from_buffer(m.file.data(), m.file.size(), "synthetic")) return false;
+            RelRecompileOptions options;
+            options.name = "synth";
+            options.output_dir = dir.string();
+            options.branch_patches = std::move(patches);
+            RelReport report;
+            const bool ok = recompile_rel_module(r, options, report, err);
+            text.clear();
+            for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+                std::ifstream in(entry.path());
+                std::stringstream ss;
+                ss << in.rdbuf();
+                text += ss.str();
+            }
+            std::filesystem::remove_all(dir);
+            return ok;
+        };
+        std::string text, err;
+
+        CHECK(generate({}, text, err));
+        CHECK(text.find("patch_enabled") == std::string::npos);   // no patch: the branch is the plain one
+        CHECK(text.find("if (ctx->get_cr_bit(1)) ") != std::string::npos);
+
+        CHECK(generate({RelBranchPatch{"demo", 1, bgt_offset, word_at(bgt_offset)}}, text, err));
+        CHECK(text.find("gcrecomp::patch_enabled(\"demo\")") != std::string::npos);
+        CHECK(text.find("patch_ || ctx->get_cr_bit(1)") != std::string::npos);   // taken when the patch is on, else the condition
+        CHECK(text.find("taken when the patch 'demo' is on") != std::string::npos);
+
+        // refused: another release's instruction, an instruction that is not such a branch, a place outside the code
+        CHECK(!generate({RelBranchPatch{"demo", 1, bgt_offset, word_at(bgt_offset) ^ 0x10000}}, text, err));
+        CHECK(err.find("another release or module") != std::string::npos);
+        CHECK(!generate({RelBranchPatch{"demo", 1, 0, word_at(0)}}, text, err));
+        CHECK(err.find("not a conditional branch") != std::string::npos);
+        CHECK(!generate({RelBranchPatch{"demo", 1, (uint32_t)code.size(), 0}}, text, err));
+        CHECK(err.find("not code of this module") != std::string::npos);
+        CHECK(!generate({RelBranchPatch{"demo", 3, 0, 0}}, text, err));   // a data section
     }
 
     if (g_failures == 0) std::printf("rel_recomp_test: all checks passed\n");

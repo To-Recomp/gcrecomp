@@ -276,8 +276,26 @@ bool recompile_rel_module(RELFile& rel, const RelRecompileOptions& opt, RelRepor
     rep.version = rel.header.version;
     rep.num_sections = (uint32_t)rel.sections.size();
 
+    // Game patches (RelBranchPatch): checked against the instruction they replace as the file holds it (before relocation).
+    for (const RelBranchPatch& patch : opt.branch_patches) {
+        if (patch.section >= rel.sections.size() || !rel.sections[patch.section].executable || (patch.offset & 3) != 0 ||
+            (uint64_t)patch.offset + 4 > rel.sections[patch.section].data.size())
+            return fail(error, "patch '%s': section %u +0x%X is not code of this module", patch.name.c_str(), patch.section, patch.offset);
+        const std::vector<uint8_t>& code = rel.sections[patch.section].data;
+        const uint32_t word = ((uint32_t)code[patch.offset] << 24) | ((uint32_t)code[patch.offset + 1] << 16) |
+                              ((uint32_t)code[patch.offset + 2] << 8) | code[patch.offset + 3];
+        const uint32_t bo = (word >> 21) & 31;
+        if (word != patch.expected)
+            return fail(error, "patch '%s': section %u +0x%X holds 0x%08X, not 0x%08X (another release or module?)", patch.name.c_str(),
+                        patch.section, patch.offset, word, patch.expected);
+        if ((word >> 26) != 16 || (word & 3) != 0 || (bo & 0x04) == 0 || (bo & 0x10) != 0)
+            return fail(error, "patch '%s': 0x%08X is not a conditional branch on one condition bit", patch.name.c_str(), word);
+    }
+
     Image img;
     if (!build_image(rel, opt.name, img, rep, error)) return false;
+    for (const RelBranchPatch& patch : opt.branch_patches)
+        img.info.forced_branch[img.info.section_vbase[patch.section] + patch.offset] = patch.name;
     const DOLFile& dol = img.image;
     const RelEmitInfo& info = img.info;
 

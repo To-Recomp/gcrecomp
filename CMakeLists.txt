@@ -50,6 +50,7 @@ if(GCRECOMP_BUILD_RUNTIME)
         src/runtime/rel_modules.cpp
         src/runtime/diagnostics.cpp
         src/runtime/interrupts.cpp
+        src/runtime/patches.cpp
         src/os/os_funcs.cpp
         src/os/yaz0.cpp
         src/os/rarc.cpp
