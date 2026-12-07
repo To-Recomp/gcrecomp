@@ -1184,7 +1184,16 @@ namespace gcrecomp {
             } else if (skip_ctr && !skip_cr) {
                 // Pure CR test (most common: BO=4 bf, BO=12 bt)
                 bool cr_sense = (bo & 0x08) != 0;
-                if (cr_sense)
+                const std::string* forced = nullptr;
+                if (rel) {
+                    const auto it = rel->forced_branch.find(insn.address);
+                    if (it != rel->forced_branch.end()) forced = &it->second;
+                }
+                if (forced) {
+                    // A game patch (RelBranchPatch): the branch is also taken while the named run-time patch is enabled.
+                    emit("{ static const bool patch_ = gcrecomp::patch_enabled(\"%s\"); if (patch_ || %sctx->get_cr_bit(%u)) %s } // %s cr%u, taken when the patch '%s' is on",
+                         forced->c_str(), cr_sense ? "" : "!", bi, go.c_str(), cr_sense ? "bt" : "bf", bi, forced->c_str());
+                } else if (cr_sense)
                     emit("if (ctx->get_cr_bit(%u)) %s // bt cr%u", bi, go.c_str(), bi);
                 else
                     emit("if (!ctx->get_cr_bit(%u)) %s // bf cr%u", bi, go.c_str(), bi);

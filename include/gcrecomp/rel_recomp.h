@@ -26,6 +26,17 @@ namespace gcrecomp {
 constexpr uint32_t kRelVirtualBase = 0x90000000u;
 constexpr uint32_t kRelMaxLayout = 0x00800000u;  // larger modules are refused: branches to the DOL are parked 16 MB away
 
+// A game patch on one conditional branch of a module: the branch at `offset` of section `section`, whose instruction word
+// must be `expected` (a patch made for another release or module is refused, not applied elsewhere), is also taken whenever
+// the run-time patch `name` is enabled (gcrecomp::patch_enabled, GCRECOMP_PATCHES=name[,name...]). The recompiled code
+// keeps both behaviours; nothing changes while the patch is off.
+struct RelBranchPatch {
+    std::string name;
+    uint32_t    section = 0;
+    uint32_t    offset = 0;
+    uint32_t    expected = 0;
+};
+
 struct RelRecompileOptions {
     std::string   name;                 // C identifier of the module (namespace rel_<name>)
     std::string   output_dir;           // empty: analyse only, write nothing
@@ -34,6 +45,7 @@ struct RelRecompileOptions {
     bool          trace = false;        // TRACE_ENTER at every function entry
     PointerPolicy pointer_policy = PointerPolicy::Safe;
     std::string   pointer_report;       // optional pointer-discovery report path
+    std::vector<RelBranchPatch> branch_patches;
 };
 
 struct RelReport {

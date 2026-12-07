@@ -244,3 +244,22 @@ C++, roughly 35 s at `-O1 -j4`).
   message naming the offset; there is no `--extra-funcs` equivalent for modules yet.
 * Code is analysed under the assumption that it is not self-modifying; a module that patches its own text would run
   the recompiled original.
+
+## Game patches
+
+The code is translated ahead of time, so changing a game's behaviour cannot be done by writing to guest memory. The recompiler
+has one kind of patch, for a module: **a conditional branch that is also taken while a run-time switch is on**.
+
+`--patches FILE`, one patch per line: `name module section offset expected` (`#` comments; `module` is the file name given to
+`--rel`, `section` decimal, `offset` and `expected` hex). The word in the `.rel` file at that place must be `expected` (a patch
+made for another release or module is refused, never applied elsewhere) and a conditional branch on one condition-register
+bit (`bt` or `bf`: `bne`, `beq`, `blt`, ...). The generated code for it is
+
+```cpp
+{ static const bool patch_ = gcrecomp::patch_enabled("name"); if (patch_ || !ctx->get_cr_bit(2)) goto label_...; }
+```
+
+and `GCRECOMP_PATCHES=name[,name...]` at run time turns patches on (`[patch] name` is printed the first time one is used). With
+the variable unset the program behaves exactly as without the patch, so a patch can be shipped and tested on one machine
+before it becomes the default. A patch that names a module not given to `--rel` is an error. `RelBranchPatch` in
+`include/gcrecomp/rel_recomp.h` is the structure; `tests/rel_recomp_test.cpp` covers the emitted code and the refusals.

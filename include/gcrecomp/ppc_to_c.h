@@ -38,6 +38,9 @@ struct RelEmitInfo {
     std::string           base_array;      // C name of the run-time section base array, e.g. "rel_foo::base"
     std::map<uint32_t, RelImm>      imm;           // by address of the instruction
     std::map<uint32_t, std::string> external_branch;  // by address of the branch: C expression of its target
+    // by address of a conditional branch (a plain test of one condition-register bit): the name of a run-time patch
+    // (gcrecomp::patch_enabled) that makes the branch taken whatever the condition; see RelBranchPatch
+    std::map<uint32_t, std::string> forced_branch;
 
     // virtual address -> (section, offset); false when outside every section
     bool locate(uint32_t vaddr, uint32_t& section, uint32_t& offset) const;

@@ -566,6 +566,11 @@ RecompiledFunc rel_lookup(uint32_t gc_addr);
 // uses it for relocations against a module other than itself and the DOL.
 uint32_t rel_import_base(uint32_t module_id, uint32_t section);
 
+// Whether the game patch `name` is enabled: GCRECOMP_PATCHES=name[,name...] (generated code asks once per patched place;
+// the first time a patch is enabled, `[patch] name` goes to stderr). Patches change the game's behaviour, so none is on
+// unless asked for.
+bool patch_enabled(const char* name);
+
 // Forget every active module overlapping [addr, addr+size): ICInvalidateRange, the guest rewrote that memory.
 void rel_invalidate_range(uint32_t addr, uint32_t size);
 
