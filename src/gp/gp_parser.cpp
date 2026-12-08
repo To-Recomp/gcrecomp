@@ -1121,7 +1121,10 @@ private:
         const State& s = g_state;
         CopyRequest r;
         r.to_xfb = (value >> 14) & 1;
-        if (!r.to_xfb) g_texture_copy_since_done = true;
+        if (!r.to_xfb) {
+            g_texture_copy_since_done = true;
+            r.clock = g_mem.advance_clock();   // stores to the destination after this are newer than the copy, whenever the GL thread gets to it
+        }
         if (r.to_xfb && bench::g_timing) {
             r.parse_end_ns = bench::now_ns();
             r.parse_first_ns = g_parse_first_ns ? g_parse_first_ns : r.parse_end_ns;
@@ -1862,13 +1865,13 @@ void sync_pipeline() {
 }
 
 void draw_done_sync() {
-    // GCRECOMP_DRAWDONE: "full" waits for the GL thread every time (the old behaviour); "relaxed" never does; the default waits only after an EFB copy to a texture.
-    enum class Mode { Copies, Full, Relaxed };
+    // GCRECOMP_DRAWDONE: "full" waits for the GL thread every time (the old behaviour); "copies" waits after an EFB copy to a texture; the default never does.
+    enum class Mode { Relaxed, Full, Copies };
     static const Mode mode = [] {
         const char* v = std::getenv("GCRECOMP_DRAWDONE");
         if (v && std::strcmp(v, "full") == 0) return Mode::Full;
-        if (v && std::strcmp(v, "relaxed") == 0) return Mode::Relaxed;
-        return Mode::Copies;
+        if (v && std::strcmp(v, "copies") == 0) return Mode::Copies;
+        return Mode::Relaxed;
     }();
     const bool full = mode == Mode::Full;
     if (!g_two_stage || full) {

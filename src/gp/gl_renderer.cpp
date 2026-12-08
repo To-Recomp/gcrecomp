@@ -2714,7 +2714,7 @@ static bool copy_is_packed(const EfbCopyParams& p) {
 
 // Keeps the copy as a GL texture and starts its read-back; false when there is no slot or buffer to do it (the caller reads back
 // at once).
-static bool copy_to_gpu(const EfbCopyParams& p, uint32_t addr, uint32_t extent) {
+static bool copy_to_gpu(const EfbCopyParams& p, uint32_t addr, uint32_t extent, uint32_t clock) {
     if (g_copy_tracker.pending_count() >= 6) flush_all_copies();
     GpuCopy fresh;
     fresh.addr = addr;
@@ -2724,7 +2724,7 @@ static bool copy_to_gpu(const EfbCopyParams& p, uint32_t addr, uint32_t extent) 
     fresh.w = uint32_t(ow);
     fresh.h = uint32_t(oh);
     fresh.fmt = p.format;
-    fresh.clock = g_mem.advance_clock();
+    fresh.clock = clock;
     const int slot = g_copy_tracker.begin(fresh);
     if (slot < 0) return false;
     GpuCopyGl& gl = g_copy_gl[slot];
@@ -2782,7 +2782,7 @@ static bool copy_to_gpu(const EfbCopyParams& p, uint32_t addr, uint32_t extent) 
     return true;
 }
 
-static void copy_efb_to_memory(const State& s, uint32_t copy_cmd) {
+static void copy_efb_to_memory(const State& s, uint32_t copy_cmd, uint32_t clock) {
     EfbCopyParams p = make_efb_copy_params(copy_cmd, s.bp[0x49], s.bp[0x4A], s.bp[0x4D], s.bp[0x4E],
                                            (s.bp[0x43] & 7) == 3);
     p.w = std::min(p.w, kEfbWidth - p.x);
@@ -2821,7 +2821,7 @@ static void copy_efb_to_memory(const State& s, uint32_t copy_cmd) {
     g_copy_tracker.invalidate_overlapping(addr, extent);
     // The RGB565 and RGBA8 colour copies (full size or half scaled) written as the texture decoder reads them, stay on the GPU.
     if (!g_copy_sync && g_copy_program && !p.depth && (p.format == uint8_t(EfbCopyFormat::RGB565) || p.format == uint8_t(EfbCopyFormat::RGBA8)) &&
-        !(p.y_scale && p.y_scale_reg != 0) && filter.identity() && copy_is_packed(p) && copy_to_gpu(p, addr, extent))
+        !(p.y_scale && p.y_scale_reg != 0) && filter.identity() && copy_is_packed(p) && copy_to_gpu(p, addr, extent, clock))
         return;
     const int rows = p.h + above + below;
     glBindFramebuffer(GL_READ_FRAMEBUFFER, g_fbo);
@@ -2927,7 +2927,7 @@ void copy_efb(const CopyRequest& r, const State& s) {
         if (bench::g_timing) bench::frames::swapped();
         SDL_GetWindowSizeInPixels(g_window, &g_window_w, &g_window_h);
     }
-    if (!r.to_xfb) copy_efb_to_memory(s, s.bp[0x52]);
+    if (!r.to_xfb) copy_efb_to_memory(s, s.bp[0x52], r.clock);
     if (r.clear) {
         const uint32_t ar = s.bp[0x4F], gb = s.bp[0x50], z = s.bp[0x51];
         glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
