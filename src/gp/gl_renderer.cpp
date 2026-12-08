@@ -2716,7 +2716,7 @@ static bool copy_is_packed(const EfbCopyParams& p) {
 
 // Keeps the copy as a GL texture and starts its read-back; false when there is no slot or buffer to do it (the caller reads back
 // at once).
-static bool copy_to_gpu(const EfbCopyParams& p, uint32_t addr, uint32_t extent) {
+static bool copy_to_gpu(const EfbCopyParams& p, uint32_t addr, uint32_t extent, uint32_t clock) {
     if (g_copy_tracker.pending_count() >= 6) flush_all_copies();
     GpuCopy fresh;
     fresh.addr = addr;
@@ -2726,7 +2726,7 @@ static bool copy_to_gpu(const EfbCopyParams& p, uint32_t addr, uint32_t extent) 
     fresh.w = uint32_t(ow);
     fresh.h = uint32_t(oh);
     fresh.fmt = p.format;
-    fresh.clock = g_mem.advance_clock();
+    fresh.clock = clock;
     const int slot = g_copy_tracker.begin(fresh);
     if (slot < 0) return false;
     GpuCopyGl& gl = g_copy_gl[slot];
@@ -2784,36 +2784,7 @@ static bool copy_to_gpu(const EfbCopyParams& p, uint32_t addr, uint32_t extent) 
     return true;
 }
 
-// A pending copy (its guest bytes not written yet) that the new copy replaces whole, same destination and same geometry, is dropped without reading it back:
-// nobody read it (a CPU read would have written it, the read guard), and its bytes are about to be overwritten. A menu or a transition that copies the
-// screen into the same buffer every frame made the GL thread wait for the GPU to finish every one of them.
-static void drop_superseded_copies(const EfbCopyParams& p, uint32_t addr, uint32_t extent) {
-    static const bool off = std::getenv("GP_EFB_COPY_NODROP") != nullptr;
-    if (off) return;
-    bool any = false;
-    for (size_t i = 0; i < g_pending.size();) {
-        const PendingReadback& pr = g_pending[i];
-        const EfbCopyParams& o = pr.p;
-        const GpuCopy& c = g_copy_tracker.at(pr.slot);
-        const bool same = pr.addr == addr && c.extent == extent && o.format == p.format && o.w == p.w && o.h == p.h && o.stride == p.stride &&
-                          o.half_scale == p.half_scale && o.y_scale == p.y_scale && o.y_scale_reg == p.y_scale_reg && o.depth == p.depth && o.intensity == p.intensity;
-        if (!same) {
-            ++i;
-            continue;
-        }
-        glDeleteSync(pr.fence);
-        g_pbo_free.push_back(pr.pbo);
-        gcrecomp::gp::sguard::release_copy(pr.addr, c.extent);
-        g_copy_tracker.discard(pr.slot);
-        g_pending.erase(g_pending.begin() + std::ptrdiff_t(i));
-        ++g_render_stats.efb_dropped;
-        any = true;
-    }
-    if (any) update_read_guard();
-}
-
-// True when the copy stays on the GPU (flush_pending_at writes it later and releases its destination); false when its bytes are in guest memory (or it wrote nothing).
-static bool copy_efb_to_memory(const State& s, uint32_t copy_cmd) {
+static void copy_efb_to_memory(const State& s, uint32_t copy_cmd, uint32_t clock) {
     EfbCopyParams p = make_efb_copy_params(copy_cmd, s.bp[0x49], s.bp[0x4A], s.bp[0x4D], s.bp[0x4E],
                                            (s.bp[0x43] & 7) == 3);
     p.w = std::min(p.w, kEfbWidth - p.x);
@@ -2853,8 +2824,8 @@ static bool copy_efb_to_memory(const State& s, uint32_t copy_cmd) {
     g_copy_tracker.invalidate_overlapping(addr, extent);
     // The RGB565 and RGBA8 colour copies (full size or half scaled) written as the texture decoder reads them, stay on the GPU.
     if (!g_copy_sync && g_copy_program && !p.depth && (p.format == uint8_t(EfbCopyFormat::RGB565) || p.format == uint8_t(EfbCopyFormat::RGBA8)) &&
-        !(p.y_scale && p.y_scale_reg != 0) && filter.identity() && copy_is_packed(p) && copy_to_gpu(p, addr, extent))
-        return true;
+        !(p.y_scale && p.y_scale_reg != 0) && filter.identity() && copy_is_packed(p) && copy_to_gpu(p, addr, extent, clock))
+        return;
     const int rows = p.h + above + below;
     glBindFramebuffer(GL_READ_FRAMEBUFFER, g_fbo);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
@@ -2960,10 +2931,7 @@ void copy_efb(const CopyRequest& r, const State& s) {
         if (bench::g_timing) bench::frames::swapped();
         SDL_GetWindowSizeInPixels(g_window, &g_window_w, &g_window_h);
     }
-    if (!r.to_xfb && !copy_efb_to_memory(s, s.bp[0x52])) {
-        uint32_t dest, bytes;  // written now: the store guard's hold on the destination ends
-        if (copy_destination(s, s.bp[0x52], &dest, &bytes)) gcrecomp::gp::sguard::release_copy(dest, bytes);
-    }
+    if (!r.to_xfb) copy_efb_to_memory(s, s.bp[0x52], r.clock);
     if (r.clear) {
         const uint32_t ar = s.bp[0x4F], gb = s.bp[0x50], z = s.bp[0x51];
         glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
