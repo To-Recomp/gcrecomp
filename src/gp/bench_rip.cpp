@@ -76,7 +76,7 @@ void sampler(double threshold_ms) {
         const uint64_t sec = (now - frames::start_ns()) / 1000000000ull;
         if (sec != second) { second = sec; printed = 0; }
         if (printed++ >= 100) continue;
-        char line[1024];
+        char line[2048];
         // An instruction pointer outside the executable (a system DLL, the graphics driver): the module and the offset in it.
         char where[96] = "";
         if (ctx.Rip < base || ctx.Rip >= base + size) {
@@ -100,11 +100,24 @@ void sampler(double threshold_ms) {
                 ++kept;
             }
         }
-        // fr=: the call chain, innermost first: the executable's frames as offsets, "-" for a frame in another module (a system DLL, the driver).
+        // fr=: the call chain, innermost first: the executable's frames as offsets, the others (a system DLL, the driver) as module+offset.
         n += std::snprintf(line + n, sizeof line - n, " fr=");
-        for (int i = 0; i < npc && n < int(sizeof line) - 24; ++i) {
-            if (pcs[i] >= base && pcs[i] < base + size) n += std::snprintf(line + n, sizeof line - n, "%s%llx", i ? "," : "", (unsigned long long)(pcs[i] - base));
-            else n += std::snprintf(line + n, sizeof line - n, "%s-", i ? "," : "");
+        for (int i = 0; i < npc && n < int(sizeof line) - 64; ++i) {
+            const char* sep = i ? "," : "";
+            if (pcs[i] >= base && pcs[i] < base + size) {
+                n += std::snprintf(line + n, sizeof line - n, "%s%llx", sep, (unsigned long long)(pcs[i] - base));
+                continue;
+            }
+            HMODULE mod = nullptr;
+            char path[MAX_PATH] = "";
+            if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCSTR>(pcs[i]), &mod) &&
+                GetModuleFileNameA(mod, path, sizeof path)) {
+                const char* name = path;
+                for (const char* p = path; *p; ++p) if (*p == '\\' || *p == '/') name = p + 1;
+                n += std::snprintf(line + n, sizeof line - n, "%s%s+%llx", sep, name, (unsigned long long)(pcs[i] - reinterpret_cast<uintptr_t>(mod)));
+            } else {
+                n += std::snprintf(line + n, sizeof line - n, "%s?", sep);
+            }
         }
         std::fprintf(stderr, "%s\n", line);
     }

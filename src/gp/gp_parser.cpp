@@ -1862,10 +1862,15 @@ void sync_pipeline() {
 }
 
 void draw_done_sync() {
-    static const bool full = [] {
+    // GCRECOMP_DRAWDONE: "full" waits for the GL thread every time (the old behaviour); "relaxed" never does; the default waits only after an EFB copy to a texture.
+    enum class Mode { Copies, Full, Relaxed };
+    static const Mode mode = [] {
         const char* v = std::getenv("GCRECOMP_DRAWDONE");
-        return v && std::strcmp(v, "full") == 0;
+        if (v && std::strcmp(v, "full") == 0) return Mode::Full;
+        if (v && std::strcmp(v, "relaxed") == 0) return Mode::Relaxed;
+        return Mode::Copies;
     }();
+    const bool full = mode == Mode::Full;
     if (!g_two_stage || full) {
         run_on_render_thread([](void*) { renderer::flush_copies(); }, nullptr);
         return;
@@ -1876,12 +1881,10 @@ void draw_done_sync() {
     // would write the old picture over what it put there.
     pipeline::run_sync(
         [](void*) {
-            if (g_texture_copy_since_done) {
-                g_texture_copy_since_done = false;
-                queue::run_sync([](void*) { renderer::flush_copies(); }, nullptr);
-            } else {
-                sink_flush_copies();
-            }
+            const bool wait = g_texture_copy_since_done && mode == Mode::Copies;
+            g_texture_copy_since_done = false;
+            if (wait) queue::run_sync([](void*) { renderer::flush_copies(); }, nullptr);
+            else sink_flush_copies();
         },
         nullptr);
 }
