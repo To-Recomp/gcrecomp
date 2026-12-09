@@ -2724,7 +2724,7 @@ static bool copy_to_gpu(const EfbCopyParams& p, uint32_t addr, uint32_t extent, 
     fresh.w = uint32_t(ow);
     fresh.h = uint32_t(oh);
     fresh.fmt = p.format;
-    fresh.clock = clock;
+    fresh.clock = clock ? clock : g_mem.advance_clock();
     const int slot = g_copy_tracker.begin(fresh);
     if (slot < 0) return false;
     GpuCopyGl& gl = g_copy_gl[slot];
