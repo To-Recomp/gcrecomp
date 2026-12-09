@@ -1123,7 +1123,8 @@ private:
         r.to_xfb = (value >> 14) & 1;
         if (!r.to_xfb) {
             g_texture_copy_since_done = true;
-            r.clock = g_mem.advance_clock();   // stores to the destination after this are newer than the copy, whenever the GL thread gets to it
+            static const bool parse_clock = std::getenv("GCRECOMP_COPY_CLOCK") != nullptr;   // off by default: skipped pages tore the image in the relaxed modes
+            if (parse_clock) r.clock = g_mem.advance_clock();   // stores to the destination after this are newer than the copy, whenever the GL thread gets to it
         }
         if (r.to_xfb && bench::g_timing) {
             r.parse_end_ns = bench::now_ns();
@@ -1865,13 +1866,15 @@ void sync_pipeline() {
 }
 
 void draw_done_sync() {
-    // GCRECOMP_DRAWDONE: "full" waits for the GL thread every time (the old behaviour); "copies" waits after an EFB copy to a texture; the default never does.
+    // GCRECOMP_DRAWDONE: the default ("full") waits for the GL thread: on the console GXDrawDone means the GPU has read everything it was given, and a game
+    // rewrites textures (the font's glyph atlas: item names in battle lost letters) and EFB copy targets right after it. "copies" waits only after an EFB
+    // copy to a texture and "relaxed" never does: faster, but they draw the bytes the guest wrote after the call (docs/GP_THREADING.md).
     enum class Mode { Relaxed, Full, Copies };
     static const Mode mode = [] {
         const char* v = std::getenv("GCRECOMP_DRAWDONE");
-        if (v && std::strcmp(v, "full") == 0) return Mode::Full;
+        if (v && std::strcmp(v, "relaxed") == 0) return Mode::Relaxed;
         if (v && std::strcmp(v, "copies") == 0) return Mode::Copies;
-        return Mode::Relaxed;
+        return Mode::Full;
     }();
     const bool full = mode == Mode::Full;
     if (!g_two_stage || full) {
