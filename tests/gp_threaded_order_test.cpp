@@ -35,6 +35,8 @@ namespace gcrecomp::gp::renderer {
 bool init(int, int, const char*, int) { return true; }
 void shutdown() {}
 void flush_copies() { g_flushes.fetch_add(1); }
+void flush_copies_overlapping(uint32_t, uint32_t) {}
+bool copy_destination(const State&, uint32_t, uint32_t*, uint32_t*) { return false; }
 void set_lighting(const LightingSetup&) {}
 float* vertex_storage(Primitive, uint32_t count, uint32_t stride, int) {
     static std::vector<float> storage;

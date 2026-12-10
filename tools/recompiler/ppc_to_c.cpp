@@ -1330,7 +1330,7 @@ namespace gcrecomp {
             break;
 
         case PPCInsnType::DCBZ:
-            emit("{ uint32_t ea = %s + ctx->r[%u]; std::memset(mem->translate(ea & ~31u), 0, 32); } // dcbz",
+            emit("{ uint32_t ea = %s + ctx->r[%u]; mem->guard_range(ea & ~31u, 32); std::memset(mem->translate(ea & ~31u), 0, 32); } // dcbz",
                  insn.ra ? (std::string("ctx->r[") + std::to_string(insn.ra) + "]").c_str() : "0", insn.rb);
             break;
 

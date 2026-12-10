@@ -25,6 +25,7 @@
 #include "gcrecomp/gp/gp.h"
 #include "gcrecomp/runtime.h"
 #include "gcrecomp/threads.h"
+#include "gp_guard.h"
 
 #if defined(__linux__)
 #include <dirent.h>
@@ -568,6 +569,10 @@ void start() {
             std::this_thread::sleep_for(std::chrono::duration<double>(interval));
             Sample cur = take(t0);
             report(prev, cur);
+            static uint64_t guard_hits = 0;   // stores that waited for the GL thread (gp_guard.h), per interval
+            const uint64_t hits = gp::sguard::hits();
+            std::fprintf(stderr, "[sguard] t=%.1f stalls=%llu\n", cur.t, (unsigned long long)(hits - guard_hits));
+            guard_hits = hits;
             prev = std::move(cur);
         }
     }).detach();

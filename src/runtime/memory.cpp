@@ -205,6 +205,10 @@ void Memory::guard_read_slow(uint32_t off, uint32_t len) const {
     if (hit) read_guard_hook(off, len);  // updates the ranges
 }
 
+void Memory::guard_store_slow(uint32_t off, uint32_t len) {
+    if (store_guard_hook && off < ram_size) store_guard_hook(off, len);
+}
+
 uint8_t* Memory::translate_impl(uint32_t addr, bool count) {
     if (count) tick(addr);
     if (guard_count.load(std::memory_order_relaxed)) {
@@ -430,6 +434,7 @@ void (*g_gp_sync)() = nullptr;
 static constexpr uint32_t kWgpAddr = 0xCC008000;
 
 void Memory::write8_slow(uint32_t addr, uint8_t val) {
+    guard_range(addr, 1);
     watch_check(addr, 1, val);
     if (addr == kWgpAddr && g_wgp_write) {
         g_wgp_write(1, val);
@@ -439,6 +444,7 @@ void Memory::write8_slow(uint32_t addr, uint8_t val) {
 }
 
 void Memory::write16_slow(uint32_t addr, uint16_t val) {
+    guard_range(addr, 2);
     watch_check(addr, 2, val);
     if (addr == kWgpAddr && g_wgp_write) {
         g_wgp_write(2, val);
@@ -460,6 +466,7 @@ void Memory::write16_slow(uint32_t addr, uint16_t val) {
 }
 
 void Memory::write32_slow(uint32_t addr, uint32_t val) {
+    guard_range(addr, 4);
     watch_check(addr, 4, val);
     if (addr == kWgpAddr && g_wgp_write) {
         g_wgp_write(4, val);
@@ -484,6 +491,7 @@ void Memory::write32_slow(uint32_t addr, uint32_t val) {
 }
 
 void Memory::write64_slow(uint32_t addr, uint64_t val) {
+    guard_range(addr, 8);
     if (addr == kWgpAddr && g_wgp_write) {
         g_wgp_write(8, val);
         return;
