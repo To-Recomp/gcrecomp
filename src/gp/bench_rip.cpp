@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 //
-// GCRECOMP_BENCH_RIP=ms (Windows, x86-64): what is the guest's main thread doing while a frame runs long. A sampler thread wakes every millisecond; when a
-// frame is in progress (a retrace has released the guest and its GXDrawDone has not been reached), the guest is not idle, and the frame has run for `ms`
-// (default 10) since the retrace, it suspends the thread that calls GXDrawDone for a moment, reads its instruction pointer, its call chain (x64 unwind data) and a scan
+// GCRECOMP_BENCH_RIP=ms (Windows, x86-64): what is the guest doing while the next retrace is overdue. A sampler thread wakes every millisecond; when `ms`
+// (default 10) have passed since the last retrace and the guest is not idle (some guest thread is not asleep), it suspends the host thread of the guest thread that
+// holds the scheduler's baton (the scheduler reports it, bench.h rip_current), reads its instruction pointer, its call chain (x64 unwind data) and a scan
 // of the top of its stack, and prints
 //
-//     [rip] t=64.512 since=12.3 rip=1a2b3c [mod=ntdll.dll+1664e4] st=4d5e6f,... fr=1a2b3c,-,4d5e6f
+//     [rip] t=64.512 since=12.3 gt=80301a70 rip=1a2b3c [mod=ntdll.dll+1664e4] st=4d5e6f,... fr=1a2b3c,-,4d5e6f
 //     (offsets from the executable's base; "-" is a frame in another module; [module] base=... size=... is printed once)
 //
 // which scripts/rip-symbols.py turns into function names with the game's PDB. A normal frame ends before `ms`, so only the long ones are sampled; at most 100
@@ -17,6 +17,7 @@
 #define NOMINMAX
 #include <windows.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
@@ -25,6 +26,8 @@ namespace gcrecomp::bench {
 namespace {
 
 HANDLE g_main = nullptr;
+std::atomic<HANDLE> g_baton{nullptr};   // the host thread of the guest thread that holds the baton (rip_current)
+std::atomic<uint32_t> g_baton_guest{0};
 bool g_enabled = false;
 
 void sampler(double threshold_ms) {
@@ -38,9 +41,13 @@ void sampler(double threshold_ms) {
     int printed = 0;
     for (;;) {
         Sleep(1);
-        if (!g_main || g_idle_now.load(std::memory_order_relaxed)) continue;
-        const uint64_t now = now_ns(), released = frames::last_retrace_ns(), done = frames::last_draw_done_ns();
-        if (!released || done >= released || now < released || now - released < threshold) continue;
+        HANDLE target = g_baton.load(std::memory_order_relaxed);
+        const uint32_t guest = g_baton_guest.load(std::memory_order_relaxed);
+        if (!target) target = g_main;
+        if (!target || g_idle_now.load(std::memory_order_relaxed)) continue;
+        // Time since the last retrace, whether or not this frame's GXDrawDone has been reached: a load keeps the guest away from the next retrace for a long while.
+        const uint64_t now = now_ns(), released = frames::last_retrace_ns();
+        if (!released || now < released || now - released < threshold) continue;
         CONTEXT ctx{};
         ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
         uint64_t words[384];
@@ -48,8 +55,8 @@ void sampler(double threshold_ms) {
         bool ok = false;
         uint64_t pcs[28];
         int npc = 0;
-        if (SuspendThread(g_main) != DWORD(-1)) {   // nothing that allocates or locks until the thread runs again
-            if (GetThreadContext(g_main, &ctx)) {
+        if (SuspendThread(target) != DWORD(-1)) {   // nothing that allocates or locks until the thread runs again
+            if (GetThreadContext(target, &ctx)) {
                 ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(ctx.Rsp), words, sizeof words, &got);
                 // The real call chain from the x64 unwind data (the scan above is only a fallback): the return addresses, innermost first.
                 CONTEXT uc = ctx;
@@ -70,7 +77,7 @@ void sampler(double threshold_ms) {
                 }
                 ok = true;
             }
-            ResumeThread(g_main);
+            ResumeThread(target);
         }
         if (!ok) continue;
         const uint64_t sec = (now - frames::start_ns()) / 1000000000ull;
@@ -91,7 +98,7 @@ void sampler(double threshold_ms) {
                 std::snprintf(where, sizeof where, " mod=?");
             }
         }
-        int n = std::snprintf(line, sizeof line, "[rip] t=%.3f since=%.1f rip=%llx%s st=", double(now - frames::start_ns()) * 1e-9, double(now - released) * 1e-6,
+        int n = std::snprintf(line, sizeof line, "[rip] t=%.3f since=%.1f gt=%x rip=%llx%s st=", double(now - frames::start_ns()) * 1e-9, double(now - released) * 1e-6, guest,
                               (unsigned long long)(ctx.Rip - base), where);
         int kept = 0;
         for (SIZE_T i = 0; i < got / 8 && kept < 14 && n < int(sizeof line) - 24; ++i) {
@@ -130,6 +137,19 @@ void rip_note_thread() {
     DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_main, 0, FALSE, DUPLICATE_SAME_ACCESS);
 }
 
+void* rip_self_handle() {
+    if (!g_enabled) return nullptr;
+    HANDLE h = nullptr;
+    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    return h;
+}
+
+void rip_current(void* host_thread, uint32_t guest_thread) {
+    if (!g_enabled) return;
+    g_baton.store(static_cast<HANDLE>(host_thread), std::memory_order_relaxed);
+    g_baton_guest.store(guest_thread, std::memory_order_relaxed);
+}
+
 void rip_start(double threshold_ms) {
     if (g_enabled) return;
     g_enabled = true;
@@ -143,6 +163,8 @@ void rip_start(double threshold_ms) {
 namespace gcrecomp::bench {
 void rip_note_thread() {}
 void rip_start(double) {}
+void* rip_self_handle() { return nullptr; }
+void rip_current(void*, uint32_t) {}
 }  // namespace gcrecomp::bench
 
 #endif

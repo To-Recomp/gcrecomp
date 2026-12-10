@@ -55,6 +55,7 @@ struct GThread {
     bool exited = false;         // moribund
     bool killed = false;         // the host thread must unwind
     bool is_main = false;
+    void* host = nullptr;        // GCRECOMP_BENCH_RIP: a handle of the host thread, for the sampler
     // Start-up data (threads created by OSCreateThread).
     uint32_t func = 0, arg = 0, sp = 0, r2 = 0, r13 = 0;
 };
@@ -197,6 +198,7 @@ void make_ready(GThread& t) {
 void switch_to(GThread* next) {
     State& s = S();
     s.cur = next;
+    if (bench::g_timing) bench::rip_current(next->host, next->addr);
     s.mem->write32(hw::OS_CURRENT_THREAD, next->addr);
     sync_all();
     next->cv.notify_one();
@@ -454,6 +456,10 @@ void init_main(Memory* mem) {
     t->is_main = true;
     t->seq = s.next_seq++;
     s.cur = s.main = t.get();
+    if (bench::g_timing) {
+        t->host = bench::rip_self_handle();
+        bench::rip_current(t->host, t->addr);
+    }
     s.threads[t->addr] = t;
     t_guest = t.get();
 }
@@ -514,6 +520,10 @@ void thread_main(std::shared_ptr<GThread> t) {
             if (t->killed) throw Killed{};
             mem = s.mem;
             t_guest = t.get();
+            if (bench::g_timing) {
+                t->host = bench::rip_self_handle();
+                bench::rip_current(t->host, t->addr);
+            }
             c.r[1] = t->sp;
             c.r[2] = t->r2;
             c.r[13] = t->r13;

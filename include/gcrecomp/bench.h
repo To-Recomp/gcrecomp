@@ -33,6 +33,10 @@ inline std::atomic<bool> g_idle_now{false};
 // GCRECOMP_BENCH_RIP=ms (Windows): sample what the guest's main thread is doing while a frame runs longer than `ms` (src/gp/bench_rip.cpp).
 void rip_note_thread();   // called on the thread that runs GXDrawDone: the one to sample
 void rip_start(double threshold_ms);
+// The scheduler (src/os/threads.cpp) tells the sampler which guest thread holds the baton: it samples that thread's host thread, not only the one
+// that runs GXDrawDone (a load runs on other guest threads). rip_self_handle() is a handle of the calling host thread (nullptr when not sampling).
+void* rip_self_handle();
+void rip_current(void* host_thread, uint32_t guest_thread);
 
 inline uint64_t now_ns() {
     return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
