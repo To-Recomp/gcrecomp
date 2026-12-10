@@ -523,6 +523,7 @@ static void os_memset(PPCContext* ctx, Memory* mem) {
     uint32_t dst = ctx->r[3];
     uint8_t val = (uint8_t)ctx->r[4];
     uint32_t n = ctx->r[5];
+    mem->guard_range(dst, n);
     uint8_t* ptr = mem->translate(dst);
     if (ptr) memset(ptr, val, n);
     mem->mark_written(dst, n);
@@ -533,6 +534,7 @@ static void os_memcpy(PPCContext* ctx, Memory* mem) {
     uint32_t dst = ctx->r[3];
     uint32_t src = ctx->r[4];
     uint32_t n = ctx->r[5];
+    mem->guard_range(dst, n);
     uint8_t* d = mem->translate(dst);
     const uint8_t* s = mem->read_ptr(src);
     if (d && s) memcpy(d, s, n);
@@ -544,6 +546,7 @@ static void os_memmove(PPCContext* ctx, Memory* mem) {
     uint32_t dst = ctx->r[3];
     uint32_t src = ctx->r[4];
     uint32_t n = ctx->r[5];
+    mem->guard_range(dst, n);
     uint8_t* d = mem->translate(dst);
     const uint8_t* s = mem->read_ptr(src);
     if (d && s) memmove(d, s, n);
@@ -877,6 +880,7 @@ static void dvd_read_prio(PPCContext* ctx, Memory* mem) {
         FILE* fp = it->second;
         fseek(fp, offset, SEEK_SET);
 
+        mem->guard_range(buf_addr, length > 0 ? (uint32_t)length : 0);
         uint8_t* dst = mem->translate(buf_addr);
         if (dst) {
             size_t read = fread(dst, 1, length, fp);

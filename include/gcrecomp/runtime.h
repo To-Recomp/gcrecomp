@@ -370,6 +370,7 @@ struct Memory {
         const uint32_t off = addr - MAIN_RAM_BASE;
         if (GCRECOMP_LIKELY(off < ram_size && watch_count == 0)) {
             tick(addr);
+            guard_store(off, 1);
             stamp_page(off >> PAGE_SHIFT);
             ram[off] = val;
             return;
@@ -380,6 +381,7 @@ struct Memory {
         const uint32_t off = addr - MAIN_RAM_BASE;
         if (GCRECOMP_LIKELY(off < ram_size && watch_count == 0)) {
             tick(addr);
+            guard_store(off, 2);
             stamp_page(off >> PAGE_SHIFT);
             if (GCRECOMP_UNLIKELY((off & 0xFFF) == 0xFFF)) stamp_page((off + 1) >> PAGE_SHIFT);
             const uint16_t v = big16(val);
@@ -392,6 +394,7 @@ struct Memory {
         const uint32_t off = addr - MAIN_RAM_BASE;
         if (GCRECOMP_LIKELY(off < ram_size && watch_count == 0)) {
             tick(addr);
+            guard_store(off, 4);
             stamp_page(off >> PAGE_SHIFT);
             if (GCRECOMP_UNLIKELY((off & 0xFFF) > 0xFFC)) stamp_page((off + 3) >> PAGE_SHIFT);
             const uint32_t v = big32(val);
@@ -478,6 +481,47 @@ struct Memory {
                                   (last != pg && ((guard_pages[last >> 6].load(std::memory_order_relaxed) >> (last & 63)) & 1))))
                 guard_read_slow(off, len);
         }
+    }
+
+    // Store guard: the 32-byte blocks the GPU side has yet to read (the textures the commands the parse thread has taken but the GL thread has not
+    // drawn will sample) or to write (the destination of an EFB copy not yet written). The guest does not wait for the GL thread at
+    // GXDrawDone; a store into such a block calls store_guard_hook(offset, length) first, which lets the GL thread catch up
+    // (src/gp/gp_guard.h). One test of sguard_count per store when nothing is guarded. Host code that writes guest RAM through a
+    // pointer (memcpy, a disc read) calls guard_range() before it does.
+    static constexpr uint32_t SGUARD_SHIFT = 5;
+    std::atomic<uint32_t> sguard_count{0};                 // blocks guarded
+    std::atomic<uint64_t>* sguard_bits = nullptr;          // one bit per block of RAM; allocated by the GP module (sguard_init)
+    uint32_t sguard_blocks = 0;
+    void (*store_guard_hook)(uint32_t off, uint32_t len) = nullptr;
+    // The bitmap is allocated on first use and kept (a thread may be testing it as the guard stops); off clears it.
+    void sguard_init(bool on) {
+        if (on && !sguard_bits) {
+            sguard_blocks = uint32_t(ram_size >> SGUARD_SHIFT);
+            sguard_bits = new std::atomic<uint64_t>[(sguard_blocks >> 6) + 1]();
+        } else if (!on && sguard_bits) {
+            sguard_count.store(0, std::memory_order_relaxed);
+            for (uint32_t w = 0; w <= (sguard_blocks >> 6); ++w) sguard_bits[w].store(0, std::memory_order_relaxed);
+        }
+    }
+    void sguard_set(uint32_t block, bool on) {
+        if (block >= sguard_blocks) return;
+        const uint64_t bit = uint64_t(1) << (block & 63);
+        if (on) sguard_bits[block >> 6].fetch_or(bit, std::memory_order_relaxed);
+        else sguard_bits[block >> 6].fetch_and(~bit, std::memory_order_relaxed);
+    }
+    void guard_store_slow(uint32_t off, uint32_t len);
+    GCRECOMP_FORCE_INLINE void guard_store(uint32_t off, uint32_t len) {
+        if (GCRECOMP_UNLIKELY(sguard_count.load(std::memory_order_relaxed) != 0)) {
+            const uint32_t b = off >> SGUARD_SHIFT, last = (off + len - 1) >> SGUARD_SHIFT;
+            if (GCRECOMP_UNLIKELY(last >= sguard_blocks || ((sguard_bits[b >> 6].load(std::memory_order_relaxed) >> (b & 63)) & 1) ||
+                                  (last != b && ((sguard_bits[last >> 6].load(std::memory_order_relaxed) >> (last & 63)) & 1))))
+                guard_store_slow(off, len);
+        }
+    }
+    // For host code about to write [addr, addr+len) of guest RAM (any mirror).
+    void guard_range(uint32_t addr, uint32_t len) {
+        const uint32_t off = addr & 0x3FFFFFFF;
+        if (len && off < ram_size) guard_store(off, len);
     }
 
     // Write watch (GCRECOMP_WATCH=0xADDR:LEN[,0xADDR:LEN...], read by init()): every store that overlaps one of the

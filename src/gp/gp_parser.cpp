@@ -27,6 +27,7 @@
 #include "diag.h"
 #include "efb_copy.h"
 #include "gp_decode.h"
+#include "gp_guard.h"
 #include "gp_record.h"
 #include "lighting.h"
 
@@ -435,9 +436,38 @@ void sink_tlut(uint32_t offset, const uint8_t* data, uint32_t bytes) {
     }
 }
 
+// The store guard (gp_guard.h): the textures the draws that follow will sample, registered for the batch that GXDrawDone seals. The maps are the ones
+// the applied TEV stages use (gl_renderer.cpp, apply_register_state): when more are named it only guards a little more.
+bool g_batch_registered = false;  // this batch holds the textures of the current register state (false after GXDrawDone and after a state change)
+void register_textures(const State& s) {
+    uint32_t used = 0;
+    const int nstages = int(((s.bp[0x00] >> 10) & 0xF) + 1);
+    for (int i = 0; i < nstages; ++i) {
+        const uint32_t tref = s.bp[0x28 + i / 2];
+        const uint32_t bits = (i & 1) ? (tref >> 12) : tref;
+        if ((bits >> 6) & 1) used |= 1u << (bits & 7);
+    }
+    const uint32_t ind_mask = indirect_tev_stages(s.bp);
+    for (int i = 0; i < nstages; ++i)
+        if ((ind_mask >> i) & 1) used |= 1u << (decode_indirect_order(s.bp, int(decode_indirect_stage(s.bp, i).ind_stage)).map & 7);
+    for (int map = 0; map < 8; ++map) {
+        if (!((used >> map) & 1)) continue;
+        const uint32_t img0 = s.bp[map < 4 ? 0x88 + map : 0xA8 + (map - 4)];
+        const uint32_t img3 = s.bp[map < 4 ? 0x94 + map : 0xB4 + (map - 4)];
+        const uint32_t mode0 = s.bp[map < 4 ? 0x80 + map : 0xA0 + (map - 4)];
+        const uint32_t mode1 = s.bp[map < 4 ? 0x84 + map : 0xA4 + (map - 4)];
+        const uint32_t w = (img0 & 0x3FF) + 1, h = ((img0 >> 10) & 0x3FF) + 1, fmt = (img0 >> 20) & 0xF;
+        sguard::add_texture((img3 & 0xFFFFFF) << 5, uint32_t(mip_chain_bytes(w, h, fmt, mip_level_count(w, h, mode0, mode1))));
+    }
+}
+
 // The renderer's view of the register state is the one of the draw it is about to get: send it when it changed.
 void sink_snapshot() {
     const State& s = g_state;
+    if (sguard::enabled() && (!g_batch_registered || g_snap_gen != s.gen)) {
+        register_textures(s);
+        g_batch_registered = true;
+    }
     if (!g_snap_full && g_snap_gen == s.gen) return;
     if (g_snap_full) {
         sink_tlut(0, s.tlut, sizeof s.tlut);
@@ -530,6 +560,7 @@ void write_token(uint32_t value) {
 struct TokenRec {
     queue::Header h;
     uint32_t value, pad[5];
+    uint64_t value64, pad64;
 };
 
 void sink_token(uint32_t value) {
@@ -541,6 +572,14 @@ void sink_token(uint32_t value) {
     TokenRec* r = reinterpret_cast<TokenRec*>(queue::reserve(sizeof(TokenRec)));
     r->h = {queue::kToken, uint32_t(sizeof(TokenRec))};
     r->value = value;
+    queue::commit(sizeof(TokenRec));
+}
+
+// At GXDrawDone with the store guard: the draws before this record have read their textures, and the copies the GL thread has finished are written.
+void sink_release_textures(uint64_t batch) {
+    TokenRec* r = reinterpret_cast<TokenRec*>(queue::reserve(sizeof(TokenRec)));
+    r->h = {queue::kReleaseTextures, uint32_t(sizeof(TokenRec))};
+    r->value64 = batch;
     queue::commit(sizeof(TokenRec));
 }
 
@@ -611,6 +650,10 @@ void gl_thread_handle(const queue::Header* h) {
             write_token(reinterpret_cast<const TokenRec*>(h)->value);
             renderer::flush_copies();
             break;
+        case queue::kReleaseTextures:
+            sguard::release_batch(reinterpret_cast<const TokenRec*>(h)->value64);
+            renderer::flush_copies();
+            break;
         default:
             break;
     }
@@ -619,7 +662,6 @@ void gl_thread_handle(const queue::Header* h) {
 // Bytes of the stream handed to the parser by the render thread: the position in the writer's stream (gp_pipeline.h).
 uint64_t g_pipe_fed = 0;
 uint64_t g_parse_first_ns = 0;  // the first feed after the last frame's end (GCRECOMP_BENCH)
-bool g_texture_copy_since_done = false;  // an EFB copy to a texture was parsed since the last GXDrawDone (touched by the parse thread only)
 
 #if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
 #include <emmintrin.h>
@@ -1121,10 +1163,9 @@ private:
         const State& s = g_state;
         CopyRequest r;
         r.to_xfb = (value >> 14) & 1;
-        if (!r.to_xfb) {
-            g_texture_copy_since_done = true;
-            static const bool parse_clock = std::getenv("GCRECOMP_COPY_CLOCK") != nullptr;   // off by default: skipped pages tore the image in the relaxed modes
-            if (parse_clock) r.clock = g_mem.advance_clock();   // stores to the destination after this are newer than the copy, whenever the GL thread gets to it
+        if (!r.to_xfb && g_two_stage && sguard::enabled()) {
+            uint32_t dest, bytes;  // the store guard (gp_guard.h): the guest must not store there before the GL thread has written the copy
+            if (renderer::copy_destination(s, value, &dest, &bytes)) sguard::add_copy(dest, bytes);
         }
         if (r.to_xfb && bench::g_timing) {
             r.parse_end_ns = bench::now_ns();
@@ -1812,6 +1853,8 @@ void feed(const uint8_t* data, size_t n) {
     else feed_now(data, n);
 }
 
+static bool draw_done_full();
+
 bool start_pipeline(size_t ring_bytes, int stages) {
     pipeline::Hooks hooks{};
     hooks.consume = &feed_now;
@@ -1832,6 +1875,7 @@ bool start_pipeline(size_t ring_bytes, int stages) {
             return false;
         }
         g_two_stage = true;
+        sguard::enable(!draw_done_full());
     } else {
         hooks.acquire = &renderer::acquire_context;
         hooks.release = &renderer::release_context;
@@ -1850,6 +1894,7 @@ bool start_pipeline(size_t ring_bytes, int stages) {
 
 void stop_pipeline() {
     if (!pipeline::active()) return;
+    sguard::enable(false);
     pipeline::stop();
     if (g_two_stage) {
         queue::stop();
@@ -1865,32 +1910,28 @@ void sync_pipeline() {
     sink_sync();
 }
 
-void draw_done_sync() {
-    // GCRECOMP_DRAWDONE: the default ("full") waits for the GL thread: on the console GXDrawDone means the GPU has read everything it was given, and a game
-    // rewrites textures (the font's glyph atlas: item names in battle lost letters) and EFB copy targets right after it. "copies" waits only after an EFB
-    // copy to a texture and "relaxed" never does: faster, but they draw the bytes the guest wrote after the call (docs/GP_THREADING.md).
-    enum class Mode { Relaxed, Full, Copies };
-    static const Mode mode = [] {
+// GCRECOMP_DRAWDONE=full: GXDrawDone waits for the GL thread (the behaviour of the first versions; the fallback for a picture that looks wrong).
+static bool draw_done_full() {
+    static const bool full = [] {
         const char* v = std::getenv("GCRECOMP_DRAWDONE");
-        if (v && std::strcmp(v, "relaxed") == 0) return Mode::Relaxed;
-        if (v && std::strcmp(v, "copies") == 0) return Mode::Copies;
-        return Mode::Full;
+        return v && std::strcmp(v, "full") == 0;
     }();
-    const bool full = mode == Mode::Full;
-    if (!g_two_stage || full) {
+    return full;
+}
+
+void draw_done_sync() {
+    if (!g_two_stage || draw_done_full()) {
         run_on_render_thread([](void*) { renderer::flush_copies(); }, nullptr);
         return;
     }
-    // The parse thread has read everything the guest wrote so far when it runs this, and it is the producer of the GL thread's queue: it queues the
-    // flush of the copies the GL thread has finished behind the draws (the others wait for the read guard) and the guest goes on. After a copy to a
-    // texture it waits for the GL thread as the full mode does: the guest may reuse that memory as soon as it runs on, and a flush that came later
-    // would write the old picture over what it put there.
+    // On the console GXDrawDone means the GPU has read everything it was given and written every copy, and the game rewrites its textures and copy targets
+    // right after it. Here the guest waits only for the parse thread (which has read everything the guest wrote, vertex arrays and display lists included)
+    // and goes on: what the GL thread still has to read or write is guarded (gp_guard.h), a store into those pages waits for it. The record queued here
+    // ends the hold of the textures this batch of draws sampled once the GL thread has drawn them.
     pipeline::run_sync(
         [](void*) {
-            const bool wait = g_texture_copy_since_done && mode == Mode::Copies;
-            g_texture_copy_since_done = false;
-            if (wait) queue::run_sync([](void*) { renderer::flush_copies(); }, nullptr);
-            else sink_flush_copies();
+            sink_release_textures(sguard::seal_batch());
+            g_batch_registered = false;
         },
         nullptr);
 }
