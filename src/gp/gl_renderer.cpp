@@ -2079,6 +2079,18 @@ bool init(int window_w, int window_h, const char* screenshot_dir, int max_screen
     return false;
 }
 
+void flush_copies_overlapping(uint32_t addr, uint32_t len) { flush_overlapping(addr, len); }
+
+bool copy_destination(const State& s, uint32_t cmd, uint32_t* addr, uint32_t* bytes) {
+    EfbCopyParams p = make_efb_copy_params(cmd, s.bp[0x49], s.bp[0x4A], s.bp[0x4D], s.bp[0x4E], (s.bp[0x43] & 7) == 3);
+    p.w = std::min(p.w, kEfbWidth - p.x);
+    p.h = std::min(p.h, kEfbHeight - p.y);
+    if (p.w <= 0 || p.h <= 0) return false;
+    *addr = (s.bp[0x4B] & 0xFFFFFF) << 5;
+    *bytes = uint32_t(efb_copy_extent(p));
+    return uint64_t(*addr) + *bytes <= g_mem.ram_size;
+}
+
 void flush_copies() {
     // A sync point: write the copies the GPU has finished, and any that is two frames old. The others stay pending: a read of their
     // bytes by the CPU is caught by the read guard (Memory::read_guard_hook) and writes them then.
@@ -2716,7 +2728,7 @@ static bool copy_is_packed(const EfbCopyParams& p) {
 
 // Keeps the copy as a GL texture and starts its read-back; false when there is no slot or buffer to do it (the caller reads back
 // at once).
-static bool copy_to_gpu(const EfbCopyParams& p, uint32_t addr, uint32_t extent, uint32_t clock) {
+static bool copy_to_gpu(const EfbCopyParams& p, uint32_t addr, uint32_t extent) {
     if (g_copy_tracker.pending_count() >= 6) flush_all_copies();
     GpuCopy fresh;
     fresh.addr = addr;
@@ -2726,7 +2738,7 @@ static bool copy_to_gpu(const EfbCopyParams& p, uint32_t addr, uint32_t extent, 
     fresh.w = uint32_t(ow);
     fresh.h = uint32_t(oh);
     fresh.fmt = p.format;
-    fresh.clock = clock ? clock : g_mem.advance_clock();
+    fresh.clock = g_mem.advance_clock();
     const int slot = g_copy_tracker.begin(fresh);
     if (slot < 0) return false;
     GpuCopyGl& gl = g_copy_gl[slot];
@@ -2784,7 +2796,8 @@ static bool copy_to_gpu(const EfbCopyParams& p, uint32_t addr, uint32_t extent, 
     return true;
 }
 
-static void copy_efb_to_memory(const State& s, uint32_t copy_cmd, uint32_t clock) {
+// True when the copy stays on the GPU (flush_pending_at writes it later and releases its destination); false when its bytes are in guest memory (or it wrote nothing).
+static bool copy_efb_to_memory(const State& s, uint32_t copy_cmd) {
     EfbCopyParams p = make_efb_copy_params(copy_cmd, s.bp[0x49], s.bp[0x4A], s.bp[0x4D], s.bp[0x4E],
                                            (s.bp[0x43] & 7) == 3);
     p.w = std::min(p.w, kEfbWidth - p.x);
@@ -2824,8 +2837,8 @@ static void copy_efb_to_memory(const State& s, uint32_t copy_cmd, uint32_t clock
     g_copy_tracker.invalidate_overlapping(addr, extent);
     // The RGB565 and RGBA8 colour copies (full size or half scaled) written as the texture decoder reads them, stay on the GPU.
     if (!g_copy_sync && g_copy_program && !p.depth && (p.format == uint8_t(EfbCopyFormat::RGB565) || p.format == uint8_t(EfbCopyFormat::RGBA8)) &&
-        !(p.y_scale && p.y_scale_reg != 0) && filter.identity() && copy_is_packed(p) && copy_to_gpu(p, addr, extent, clock))
-        return;
+        !(p.y_scale && p.y_scale_reg != 0) && filter.identity() && copy_is_packed(p) && copy_to_gpu(p, addr, extent))
+        return true;
     const int rows = p.h + above + below;
     glBindFramebuffer(GL_READ_FRAMEBUFFER, g_fbo);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
@@ -2931,7 +2944,10 @@ void copy_efb(const CopyRequest& r, const State& s) {
         if (bench::g_timing) bench::frames::swapped();
         SDL_GetWindowSizeInPixels(g_window, &g_window_w, &g_window_h);
     }
-    if (!r.to_xfb) copy_efb_to_memory(s, s.bp[0x52], r.clock);
+    if (!r.to_xfb && !copy_efb_to_memory(s, s.bp[0x52])) {
+        uint32_t dest, bytes;  // written now: the store guard's hold on the destination ends
+        if (copy_destination(s, s.bp[0x52], &dest, &bytes)) gcrecomp::gp::sguard::release_copy(dest, bytes);
+    }
     if (r.clear) {
         const uint32_t ar = s.bp[0x4F], gb = s.bp[0x50], z = s.bp[0x51];
         glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);

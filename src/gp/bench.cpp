@@ -571,7 +571,7 @@ void start() {
             report(prev, cur);
             static uint64_t guard_hits = 0;   // stores that waited for the GL thread (gp_guard.h), per interval
             const uint64_t hits = gp::sguard::hits();
-            std::fprintf(stderr, "[sguard] t=%.1f stalls=%llu dropped=%llu\n", cur.t, (unsigned long long)(hits - guard_hits), (unsigned long long)(cur.render.efb_dropped - prev.render.efb_dropped));
+            std::fprintf(stderr, "[sguard] t=%.1f stalls=%llu\n", cur.t, (unsigned long long)(hits - guard_hits));
             guard_hits = hits;
             prev = std::move(cur);
         }

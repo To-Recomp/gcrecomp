@@ -165,7 +165,7 @@ if(GCRECOMP_BUILD_RUNTIME)
             src/gp/gp.cpp
             src/gp/bench.cpp
             src/gp/bench_rip.cpp
-            src/gp/gp_parser.cpp src/gp/gp_pipeline.cpp src/gp/gp_queue.cpp
+            src/gp/gp_parser.cpp src/gp/gp_guard.cpp src/gp/gp_pipeline.cpp src/gp/gp_queue.cpp
             src/gp/lighting.cpp
             src/gp/gl_renderer.cpp
             src/gp/window_thread.cpp

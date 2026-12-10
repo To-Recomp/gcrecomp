@@ -4,8 +4,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <condition_variable>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
@@ -25,8 +23,6 @@ struct Pages {
 };
 
 std::mutex g_mu;  // everything below
-std::condition_variable g_cv;  // a batch of textures was released
-uint64_t g_released = 0;       // the highest batch the GL thread has released
 bool g_on = false;
 std::vector<uint32_t> g_tex, g_copy;  // per page: registrations (textures; copy destinations)
 uint32_t g_guarded = 0;               // pages with a registration of either kind
@@ -126,9 +122,7 @@ void release_batch(uint64_t id) {
         bump_all(g_tex, g_copy, g_sealed.front().second, -1);
         g_sealed.pop_front();
     }
-    g_released = std::max(g_released, id);
     publish();
-    g_cv.notify_all();
 }
 
 void release_copy(uint32_t addr, uint32_t bytes) {
@@ -142,34 +136,20 @@ void release_copy(uint32_t addr, uint32_t bytes) {
 void store_hook(uint32_t off, uint32_t len) {
     g_hits.fetch_add(1, std::memory_order_relaxed);
     static const int trace = std::getenv("GCRECOMP_SGUARD_TRACE") ? std::max(1, std::atoi(std::getenv("GCRECOMP_SGUARD_TRACE"))) : 0;   // the stores that wait: how many to print (address, size, what holds the block, the guest's LR)
-    Pages r;
-    const bool have = pages_of(off, len, &r);
-    // What holds the range: textures of batches the parse thread sealed (the GL thread has read them once their release record is handled),
-    // textures of the batch still open, or the destination of an EFB copy.
-    uint64_t need = 0;
-    bool open_hold = false, copy_hold = false;
-    {
-        std::unique_lock<std::mutex> lock(g_mu);
-        if (!g_on) return;
-        if (have) {
-            auto overlaps = [&](const Pages& p) { return p.first <= r.last && r.first <= p.last; };
-            for (const Pages& p : g_cur) open_hold = open_hold || overlaps(p);
-            for (auto& b : g_sealed)
-                for (const Pages& p : b.second)
-                    if (overlaps(p)) need = std::max(need, b.first);
-            for (uint32_t pg = r.first; pg <= r.last && pg < g_copy.size(); ++pg) copy_hold = copy_hold || g_copy[pg] != 0;
+    if (trace) {
+        static int printed = 0;
+        std::lock_guard<std::mutex> lock(g_mu);
+        const uint32_t pg = off >> Memory::SGUARD_SHIFT;
+        if (printed++ < trace) {
+            auto holders = [&](const std::vector<Pages>& v) {
+                for (const Pages& r : v)
+                    if (pg >= r.first && pg <= r.last) std::fprintf(stderr, "[sguard]   held by texture 0x%06X..0x%06X\n", r.first << Memory::SGUARD_SHIFT, (r.last + 1) << Memory::SGUARD_SHIFT);
+            };
+            holders(g_cur);
+            for (auto& b : g_sealed) holders(b.second);
         }
-        if (trace) {
-            static int printed = 0;
-            if (printed++ < trace)
-                std::fprintf(stderr, "[sguard] store 0x%06X+%u sealed_batch=%llu open=%d copy=%d lr=0x%08X\n", off, len, (unsigned long long)need, open_hold, copy_hold, g_ctx.lr);
-        }
-        if (!open_hold && !copy_hold && need) {
-            // Only textures of batches that are sealed (the frames the GL thread has yet to draw): wait until it has drawn up to that one. It does not
-            // have to finish what it was given after it (the presentation of that frame, which waits for the display's refresh).
-            g_cv.wait_for(lock, std::chrono::seconds(5), [&] { return g_released >= need || !g_on; });
-            return;
-        }
+        if (printed <= trace)
+            std::fprintf(stderr, "[sguard] store 0x%06X+%u texture=%u copy=%u lr=0x%08X\n", off, len, pg < g_tex.size() ? g_tex[pg] : 0, pg < g_copy.size() ? g_copy[pg] : 0, g_ctx.lr);
     }
     struct Range {
         uint32_t off, len;
@@ -179,13 +159,15 @@ void store_hook(uint32_t off, uint32_t len) {
     std::lock_guard<std::mutex> lock(g_mu);
     if (!g_on) return;
     // No draw is left to read a texture: drop them all. A copy whose release did not come (it should not happen) must not hold the range for good.
-    for (Pages& p : g_cur) bump(g_tex, g_copy, p, -1);
+    for (Pages& r : g_cur) bump(g_tex, g_copy, r, -1);
     for (auto& b : g_sealed) bump_all(g_tex, g_copy, b.second, -1);
     g_cur.clear();
     g_sealed.clear();
     g_seen.clear();
-    if (have) {
+    Pages r;
+    if (pages_of(off, len, &r)) {
         for (uint32_t pg = r.first; pg <= r.last && pg < g_copy.size(); ++pg) {
+            if (g_copy[pg] == 0) continue;
             const uint32_t n = g_copy[pg];
             for (uint32_t i = 0; i < n; ++i) bump(g_copy, g_tex, {pg, pg}, -1);
         }
