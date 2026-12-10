@@ -662,7 +662,6 @@ void gl_thread_handle(const queue::Header* h) {
 // Bytes of the stream handed to the parser by the render thread: the position in the writer's stream (gp_pipeline.h).
 uint64_t g_pipe_fed = 0;
 uint64_t g_parse_first_ns = 0;  // the first feed after the last frame's end (GCRECOMP_BENCH)
-bool g_texture_copy_since_done = false;  // an EFB copy to a texture was parsed since the last GXDrawDone (touched by the parse thread only)
 
 #if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
 #include <emmintrin.h>
@@ -1164,10 +1163,9 @@ private:
         const State& s = g_state;
         CopyRequest r;
         r.to_xfb = (value >> 14) & 1;
-        if (!r.to_xfb) {
-            g_texture_copy_since_done = true;
-            static const bool parse_clock = std::getenv("GCRECOMP_COPY_CLOCK") != nullptr;   // off by default: skipped pages tore the image in the relaxed modes
-            if (parse_clock) r.clock = g_mem.advance_clock();   // stores to the destination after this are newer than the copy, whenever the GL thread gets to it
+        if (!r.to_xfb && g_two_stage && sguard::enabled()) {
+            uint32_t dest, bytes;  // the store guard (gp_guard.h): the guest must not store there before the GL thread has written the copy
+            if (renderer::copy_destination(s, value, &dest, &bytes)) sguard::add_copy(dest, bytes);
         }
         if (r.to_xfb && bench::g_timing) {
             r.parse_end_ns = bench::now_ns();
@@ -1918,32 +1916,28 @@ void sync_pipeline() {
     sink_sync();
 }
 
-void draw_done_sync() {
-    // GCRECOMP_DRAWDONE: the default ("full") waits for the GL thread: on the console GXDrawDone means the GPU has read everything it was given, and a game
-    // rewrites textures (the font's glyph atlas: item names in battle lost letters) and EFB copy targets right after it. "copies" waits only after an EFB
-    // copy to a texture and "relaxed" never does: faster, but they draw the bytes the guest wrote after the call (docs/GP_THREADING.md).
-    enum class Mode { Relaxed, Full, Copies };
-    static const Mode mode = [] {
+// GCRECOMP_DRAWDONE=full: GXDrawDone waits for the GL thread (the behaviour of the first versions; the fallback for a picture that looks wrong).
+static bool draw_done_full() {
+    static const bool full = [] {
         const char* v = std::getenv("GCRECOMP_DRAWDONE");
-        if (v && std::strcmp(v, "relaxed") == 0) return Mode::Relaxed;
-        if (v && std::strcmp(v, "copies") == 0) return Mode::Copies;
-        return Mode::Full;
+        return v && std::strcmp(v, "full") == 0;
     }();
-    const bool full = mode == Mode::Full;
-    if (!g_two_stage || full) {
+    return full;
+}
+
+void draw_done_sync() {
+    if (!g_two_stage || draw_done_full()) {
         run_on_render_thread([](void*) { renderer::flush_copies(); }, nullptr);
         return;
     }
-    // The parse thread has read everything the guest wrote so far when it runs this, and it is the producer of the GL thread's queue: it queues the
-    // flush of the copies the GL thread has finished behind the draws (the others wait for the read guard) and the guest goes on. After a copy to a
-    // texture it waits for the GL thread as the full mode does: the guest may reuse that memory as soon as it runs on, and a flush that came later
-    // would write the old picture over what it put there.
+    // On the console GXDrawDone means the GPU has read everything it was given and written every copy, and the game rewrites its textures and copy targets
+    // right after it. Here the guest waits only for the parse thread (which has read everything the guest wrote, vertex arrays and display lists included)
+    // and goes on: what the GL thread still has to read or write is guarded (gp_guard.h), a store into those pages waits for it. The record queued here
+    // ends the hold of the textures this batch of draws sampled once the GL thread has drawn them.
     pipeline::run_sync(
         [](void*) {
-            const bool wait = g_texture_copy_since_done && mode == Mode::Copies;
-            g_texture_copy_since_done = false;
-            if (wait) queue::run_sync([](void*) { renderer::flush_copies(); }, nullptr);
-            else sink_flush_copies();
+            sink_release_textures(sguard::seal_batch());
+            g_batch_registered = false;
         },
         nullptr);
 }

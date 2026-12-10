@@ -107,9 +107,6 @@ struct CopyRequest {
     // The frame timeline (bench.h): the stream position of this copy, when the parse thread began the frame and met the copy.
     uint64_t stream_end = 0, parse_first_ns = 0, parse_end_ns = 0;
     bool diag = false;  // a diagnostic bundle is recording this frame (diag.h): the renderer keeps the EFB picture of the copy
-    // For a copy to a texture: the Memory write clock when the parse thread met it. A store to the destination after that is the guest's newer data, which the
-    // late write of the copy must not overwrite (the guest runs on while the GL thread is still behind): see copy_to_gpu.
-    uint32_t clock = 0;
 };
 
 // Parser state (gp_parser.cpp). `g_graphics` says whether vertices are decoded and handed to the
