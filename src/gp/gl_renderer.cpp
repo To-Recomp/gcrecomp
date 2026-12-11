@@ -2796,6 +2796,34 @@ static bool copy_to_gpu(const EfbCopyParams& p, uint32_t addr, uint32_t extent) 
     return true;
 }
 
+// A pending copy (its guest bytes not written yet) that the new copy replaces whole, same destination and same geometry, is dropped without reading it back:
+// nobody read it (a CPU read would have written it, the read guard), and its bytes are about to be overwritten. A menu or a transition that copies the
+// screen into the same buffer every frame made the GL thread wait for the GPU to finish every one of them.
+static void drop_superseded_copies(const EfbCopyParams& p, uint32_t addr, uint32_t extent) {
+    static const bool off = std::getenv("GP_EFB_COPY_NODROP") != nullptr;
+    if (off) return;
+    bool any = false;
+    for (size_t i = 0; i < g_pending.size();) {
+        const PendingReadback& pr = g_pending[i];
+        const EfbCopyParams& o = pr.p;
+        const GpuCopy& c = g_copy_tracker.at(pr.slot);
+        const bool same = pr.addr == addr && c.extent == extent && o.format == p.format && o.w == p.w && o.h == p.h && o.stride == p.stride &&
+                          o.half_scale == p.half_scale && o.y_scale == p.y_scale && o.y_scale_reg == p.y_scale_reg && o.depth == p.depth && o.intensity == p.intensity;
+        if (!same) {
+            ++i;
+            continue;
+        }
+        glDeleteSync(pr.fence);
+        g_pbo_free.push_back(pr.pbo);
+        gcrecomp::gp::sguard::release_copy(pr.addr, c.extent);
+        g_copy_tracker.discard(pr.slot);
+        g_pending.erase(g_pending.begin() + std::ptrdiff_t(i));
+        ++g_render_stats.efb_dropped;
+        any = true;
+    }
+    if (any) update_read_guard();
+}
+
 // True when the copy stays on the GPU (flush_pending_at writes it later and releases its destination); false when its bytes are in guest memory (or it wrote nothing).
 static bool copy_efb_to_memory(const State& s, uint32_t copy_cmd) {
     EfbCopyParams p = make_efb_copy_params(copy_cmd, s.bp[0x49], s.bp[0x4A], s.bp[0x4D], s.bp[0x4E],
@@ -2832,6 +2860,7 @@ static bool copy_efb_to_memory(const State& s, uint32_t copy_cmd) {
     }
     // What this copy overwrites must not be written later by an older pending copy, nor sampled from a GPU copy any more.
     const uint32_t extent = uint32_t(efb_copy_extent(p));
+    drop_superseded_copies(p, addr, extent);
     flush_overlapping(addr, extent);
     g_copy_tracker.invalidate_overlapping(addr, extent);
     // The RGB565 and RGBA8 colour copies (full size or half scaled) written as the texture decoder reads them, stay on the GPU.

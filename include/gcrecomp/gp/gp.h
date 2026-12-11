@@ -104,6 +104,7 @@ struct RenderStats {
     uint64_t draw_tev_stages = 0;      // TEV stages of all draws (the fragment shader's length, summed)
     uint64_t draws_same_state = 0;     // draws whose GL register state equals the previous draw's (candidates for merging)
     uint64_t efb_flushes = 0;          // GPU copies whose bytes were written to guest memory
+    uint64_t efb_dropped = 0;          // GPU copies replaced by a later one to the same place before anyone read them: never read back
     uint64_t ring_waits = 0;           // times the GL thread found the GPU still reading the part of the persistent vertex/index buffer it wanted
     // Wall nanoseconds spent in the renderer, measured only while GCRECOMP_BENCH is set (docs/BENCHMARK.md).
     uint64_t parse_ns = 0;             // Parser::draw: vertex decode, transform, lighting, then renderer::draw
