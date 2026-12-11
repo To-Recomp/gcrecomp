@@ -805,6 +805,9 @@ void register_os_functions();
 // "DVDOpen", "memcpy"). Returns nullptr if the name is not a known OS
 // function. Used by the DOL/symbol-map loader to bind addresses.
 RecompiledFunc lookup_os_func(const char* name);
+// A game's own native replacement for a function the symbol map names (docs/ARCHITECTURE.md): consulted before the runtime's tables, so the game
+// project can serve a routine of its own (a decompressor, say) the way the runtime serves the SDK's. Call it before the first call of the function.
+void register_game_hle(const char* name, RecompiledFunc func);
 
 // Set the root directory for game file access. DVD file operations
 // (DVDOpen, DVDReadPrio, etc.) will resolve game paths relative to this
