@@ -42,6 +42,8 @@ public:
     // Guest memory under the copy was modified by something else: the texture no longer matches.
     void invalidate(int slot) { slots_[slot].valid = false; }
     void invalidate_overlapping(uint32_t addr, uint32_t len);
+    // The copy was superseded before anyone read its guest bytes: they will not be written (the slot is free for reuse).
+    void discard(int slot) { slots_[slot].pending = false, slots_[slot].valid = false; }
 
     GpuCopy& at(int slot) { return slots_[slot]; }
     const GpuCopy& at(int slot) const { return slots_[slot]; }
