@@ -27,6 +27,10 @@ Switches and tools for finding out why a frame looks wrong. Nothing here needs a
 | `GCRECOMP_GP_XFORM_SLOTS=N`, `GCRECOMP_GP_STRESS=seed` | Tests of the GPU transform: few constants slots (the rings wrap) and random pauses in the parse and GL threads (`tools/stress-replay.sh`). |
 | `GCRECOMP_DIAG_DIR=dir` | Where diagnostic bundles (below) are written; without it the screenshot directory of the host program (`TOS_SCREENSHOT_DIR`), without that the current directory. |
 
+## Marking a slowdown (F8)
+
+With `GCRECOMP_BENCH=1`, F8 in the game window, or the pad's Back button (Select, View), writes `[mark] t=SECONDS` to the log, on the clock of the `[pace]` and `[frame]` lines. Press it when the game just felt slow; `scripts/marks.py LOG` (tos-recomp) prints, for each mark, what the game and the host were doing in the seconds around it.
+
 ## Recording frames to replay elsewhere (F9)
 
 F9 records the next 30 presented frames as `frames-YYYYMMDD-HHMMSS.gprec` in the diagnostic directory (`GCRECOMP_DIAG_DIR`, else as the F10 bundles): the
