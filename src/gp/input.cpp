@@ -697,6 +697,11 @@ void update() {
         const bool rumble = out.rumble;
         out = next[p];
         out.rumble = rumble;
+        if (p == 0 && bench::g_timing) {   // GCRECOMP_BENCH: every change of the buttons the window layer reads, with [pad] (what the game reads, pad_funcs.cpp) shows a press the game never saw
+            static uint16_t last = 0;
+            if (out.buttons != last) std::fprintf(stderr, "[padin] t=%.3f buttons=%04X stick=%d,%d\n", double(bench::now_ns() - bench::frames::start_ns()) * 1e-9, out.buttons, int(out.stick_x), int(out.stick_y));
+            last = out.buttons;
+        }
         out.connected = p == 0 || owned;
         if (!out.connected) out.rumble = false;
         if (out.rumble) {

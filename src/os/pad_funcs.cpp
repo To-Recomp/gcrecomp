@@ -7,6 +7,9 @@
 // each frame, and record rumble requests in g_pad[].rumble for it to forward to the device.
 #include <cstring>
 
+#include <cstdio>
+
+#include "gcrecomp/bench.h"
 #include "gcrecomp/runtime.h"
 
 namespace gcrecomp {
@@ -50,6 +53,14 @@ void pad_read(PPCContext* ctx, Memory* mem) {
         mem->write8(p + 9, 0);
         mem->write8(p + 10, uint8_t(connected ? kErrNone : kErrNoController));
         mem->write8(p + 11, 0);
+    }
+    if (bench::g_timing) {   // GCRECOMP_BENCH: the changes of what the game reads from port 0 ([padin] in src/gp/input.cpp is what the window layer saw)
+        static uint16_t last = 0;
+        static unsigned reads = 0;
+        ++reads;
+        if (g_pad[0].buttons != last)
+            std::fprintf(stderr, "[pad] t=%.3f buttons=%04X stick=%d,%d (read %u)\n", double(bench::now_ns() - bench::frames::start_ns()) * 1e-9, g_pad[0].buttons, int(g_pad[0].stick_x), int(g_pad[0].stick_y), reads);
+        last = g_pad[0].buttons;
     }
     ctx->r[3] = 0;  // no channel reports an error
 }
