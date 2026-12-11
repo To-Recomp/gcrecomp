@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //
 // GCRECOMP_BENCH_RIP=ms (Windows, x86-64): what is the guest doing while the next retrace is overdue. A sampler thread wakes every millisecond; when `ms`
-// (default 10) have passed since the last retrace and the guest is not idle (some guest thread is not asleep), it suspends the host thread of the guest thread that
+// (default 10) have passed since the last GXDrawDone (the end of the last frame) and the guest is not idle (some guest thread is not asleep), it suspends the host thread of the guest thread that
 // holds the scheduler's baton (the scheduler reports it, bench.h rip_current), reads its instruction pointer, its call chain (x64 unwind data) and a scan
 // of the top of its stack, and prints
 //
@@ -45,8 +45,9 @@ void sampler(double threshold_ms) {
         const uint32_t guest = g_baton_guest.load(std::memory_order_relaxed);
         if (!target) target = g_main;
         if (!target || g_idle_now.load(std::memory_order_relaxed)) continue;
-        // Time since the last retrace, whether or not this frame's GXDrawDone has been reached: a load keeps the guest away from the next retrace for a long while.
-        const uint64_t now = now_ns(), released = frames::last_retrace_ns();
+        // Time since the last GXDrawDone (the end of the last frame). Not since the last retrace: the guest takes the retrace interrupt every 256K memory
+        // operations even in the middle of a long computation, which restarts that clock (a frame of 42M operations was never sampled).
+        const uint64_t now = now_ns(), released = frames::last_draw_done_ns();
         if (!released || now < released || now - released < threshold) continue;
         CONTEXT ctx{};
         ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
