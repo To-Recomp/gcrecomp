@@ -1195,6 +1195,12 @@ private:
                 diag::note_copy_features(b, value, s.bp[0x53], s.bp[0x54], (s.bp[0x43] & 7) == 3);
             }
         }
+        if (r.to_xfb && g_two_stage && sguard::enabled()) {
+            // The draws of the frame are all queued: seal their textures now, so that the GL thread releases them when it has drawn them, before it
+            // presents the frame (the swap waits for the display), not after it (gp_guard.h).
+            sink_release_textures(sguard::seal_batch());
+            g_batch_registered = false;
+        }
         if (g_graphics) sink_copy_efb(r);
         if (r.diag && edge == diag::Trigger::Edge::Finish) {
             sink_sync();  // the GL thread has captured the pictures of the frame
