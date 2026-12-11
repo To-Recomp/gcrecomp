@@ -1342,8 +1342,17 @@ RecompiledFunc lookup_gx_func(const char* name);   // src/os/gx_funcs.cpp
 RecompiledFunc lookup_pad_func(const char* name);  // src/os/pad_funcs.cpp
 RecompiledFunc lookup_thread_func(const char* name);  // src/os/thread_funcs.cpp
 
+static std::vector<std::pair<std::string, RecompiledFunc>>& game_hle() {
+    static std::vector<std::pair<std::string, RecompiledFunc>> v;
+    return v;
+}
+
+void register_game_hle(const char* name, RecompiledFunc func) { game_hle().emplace_back(name, func); }
+
 // Lookup OS function by name (called during symbol map loading)
 RecompiledFunc lookup_os_func(const char* name) {
+    for (const auto& [n, f] : game_hle())
+        if (n == name) return f;
     for (const auto* entry = g_os_func_table; entry->name != nullptr; entry++) {
         if (strcmp(entry->name, name) == 0) {
             return entry->func;
