@@ -2,6 +2,7 @@
 #include "input.h"
 
 #include "gcrecomp/gp/bindings.h"
+#include "gcrecomp/bench.h"
 #include "gcrecomp/gp/gp.h"
 #include "diag.h"
 #include "gp_record.h"
@@ -621,6 +622,11 @@ void handle_event(const SDL_Event& e) {
         const std::string path = diag::output_dir() + "/frames-" + stamp + ".gprec";
         if (record::request(path.c_str(), 30)) std::fprintf(stderr, "[record] F9: the next 30 frames go to %s\n", path.c_str());
         else std::fprintf(stderr, "[record] F9: a recording is already under way\n");
+    } else if ((e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.scancode == SDL_SCANCODE_F8) ||
+               (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && e.gbutton.button == SDL_GAMEPAD_BUTTON_BACK)) {
+        // F8, or the pad's Back button: a marker in the benchmark log (GCRECOMP_BENCH) for "it just slowed down": `[mark] t=` on the clock of the [pace] and [frame] lines,
+        // which tos-recomp's scripts/marks.py reads next to what the game and the host were doing around it.
+        if (bench::g_timing) std::fprintf(stderr, "[mark] t=%.3f\n", double(bench::now_ns() - bench::frames::start_ns()) * 1e-9);
     } else if (e.type == SDL_EVENT_GAMEPAD_ADDED) {
         open_gamepad(e.gdevice.which);
     } else if (e.type == SDL_EVENT_GAMEPAD_REMOVED) {
