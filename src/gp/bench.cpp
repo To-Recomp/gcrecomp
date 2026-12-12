@@ -77,7 +77,6 @@ std::atomic<uint64_t> g_wait_from[kWaits], g_wait_to[kWaits];
 std::atomic<uint64_t> g_wait_n{0};
 std::atomic<uint64_t> g_retrace_ops[kRetraces], g_wait_ops[kWaits];   // the guest's memory-operation counter (g_mem_ops) at each retrace / end of a GXDrawDone call
 std::atomic<uint64_t> g_retrace_sync[kRetraces], g_wait_sync[kWaits]; // the same for the time the guest spent waiting for the render pipeline (pipeline counters().sync_ns)
-uint64_t g_start_ns = 0;                                              // bench::now_ns() at start(): the `t` of the [frame] lines
 constexpr size_t kIdles = 2048;
 std::atomic<uint64_t> g_idle_from[kIdles], g_idle_to[kIdles];
 std::atomic<uint64_t> g_idle_n{0};
@@ -189,7 +188,6 @@ uint64_t last_draw_done_ns() {
     return n ? g_wait_to[(n - 1) % kWaits].load(std::memory_order_relaxed) : 0;
 }
 
-uint64_t start_ns() { return g_start_ns; }
 void on_idle(uint64_t from_ns, uint64_t to_ns) {
     const uint64_t i = g_idle_n.load(std::memory_order_relaxed);
     g_idle_from[i % kIdles].store(from_ns, std::memory_order_relaxed);
