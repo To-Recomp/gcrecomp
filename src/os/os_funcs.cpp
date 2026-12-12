@@ -27,6 +27,7 @@
 //       SDK calls via a symbol-name lookup table follows this project's design.
 // =============================================================================
 
+#include "gcrecomp/bench.h"
 #include "gcrecomp/runtime.h"
 #include "gcrecomp/interrupts.h"
 #include "gcrecomp/hw/gc_hw.h"
@@ -523,6 +524,7 @@ static void os_memset(PPCContext* ctx, Memory* mem) {
     uint32_t dst = ctx->r[3];
     uint8_t val = (uint8_t)ctx->r[4];
     uint32_t n = ctx->r[5];
+    mem->guard_range(dst, n);
     uint8_t* ptr = mem->translate(dst);
     if (ptr) memset(ptr, val, n);
     mem->mark_written(dst, n);
@@ -533,6 +535,7 @@ static void os_memcpy(PPCContext* ctx, Memory* mem) {
     uint32_t dst = ctx->r[3];
     uint32_t src = ctx->r[4];
     uint32_t n = ctx->r[5];
+    mem->guard_range(dst, n);
     uint8_t* d = mem->translate(dst);
     const uint8_t* s = mem->read_ptr(src);
     if (d && s) memcpy(d, s, n);
@@ -544,6 +547,7 @@ static void os_memmove(PPCContext* ctx, Memory* mem) {
     uint32_t dst = ctx->r[3];
     uint32_t src = ctx->r[4];
     uint32_t n = ctx->r[5];
+    mem->guard_range(dst, n);
     uint8_t* d = mem->translate(dst);
     const uint8_t* s = mem->read_ptr(src);
     if (d && s) memmove(d, s, n);
@@ -712,6 +716,23 @@ static void load_path_map(const std::string& root) {
     }
 }
 static std::unordered_map<uint32_t, FILE*> g_open_dvd_files;  // fileinfo addr -> FILE*
+static std::unordered_map<uint32_t, std::string> g_open_dvd_names;  // fileinfo addr -> disc path (for the [io] lines)
+
+// GCRECOMP_BENCH=1: a file operation of the guest's thread that took 20 ms or more is logged as
+//   [io] t=<s> <op> <ms> ms <file> (<bytes> bytes at <offset>)
+// to tell a slow open (path resolution, the host's antivirus) from a slow read (docs/DEBUGGING.md, "Slow file operations").
+struct IoTimer {
+    const char* op;
+    const std::string& file;
+    int64_t bytes, offset;
+    uint64_t start = bench::g_timing ? bench::now_ns() : 0;
+    IoTimer(const char* o, const std::string& f, int64_t b = 0, int64_t off = 0) : op(o), file(f), bytes(b), offset(off) {}
+    ~IoTimer() {
+        if (!bench::g_timing) return;
+        const double ms = double(bench::now_ns() - start) * 1e-6;
+        if (ms >= 20) std::fprintf(stderr, "[io] t=%.3f %s %.0f ms %s (%lld bytes at %lld)\n", double(bench::now_ns() - bench::frames::start_ns()) * 1e-9, op, ms, file.c_str(), (long long)bytes, (long long)offset);
+    }
+};
 static std::mutex g_opened_mu;
 static std::vector<std::string> g_opened_files;  // paths opened since take_opened_disc_files
 
@@ -763,6 +784,8 @@ static std::string resolve_disc_path(const std::string& root, const std::string&
 
 // Opens the disc file `path` for the DVDFileInfo at `info_addr`. Returns false when it does not exist.
 static bool open_disc_file(const char* path, uint32_t info_addr, Memory* mem) {
+    const std::string io_name = path;
+    IoTimer io_timer("open", io_name);
     // Convert game path to host path. Never open root/path first: with renamed files it can be another file
     // (disc "case.bin" and "Case.bin" are told apart by paths.tsv, not by the host).
     std::string host_path = g_game_root + "/" + path;
@@ -788,6 +811,8 @@ static bool open_disc_file(const char* path, uint32_t info_addr, Memory* mem) {
     auto it = g_open_dvd_files.find(info_addr);
     if (it != g_open_dvd_files.end()) fclose(it->second);
     g_open_dvd_files[info_addr] = fp;
+    g_open_dvd_names[info_addr] = io_name;
+    io_timer.bytes = file_size;
 
     rel_note_open(path);
     printf("[DVD] Open: %s (%u bytes)\n", path, file_size);
@@ -860,6 +885,7 @@ static void dvd_close(PPCContext* ctx, Memory* mem) {
     if (it != g_open_dvd_files.end()) {
         fclose(it->second);
         g_open_dvd_files.erase(it);
+        g_open_dvd_names.erase(info_addr);
     }
     ctx->r[3] = 1;
 }
@@ -875,8 +901,12 @@ static void dvd_read_prio(PPCContext* ctx, Memory* mem) {
     auto it = g_open_dvd_files.find(info_addr);
     if (it != g_open_dvd_files.end()) {
         FILE* fp = it->second;
+        static const std::string unknown = "?";
+        const auto name = g_open_dvd_names.find(info_addr);
+        IoTimer io_timer("read", name != g_open_dvd_names.end() ? name->second : unknown, length, offset);
         fseek(fp, offset, SEEK_SET);
 
+        mem->guard_range(buf_addr, length > 0 ? (uint32_t)length : 0);
         uint8_t* dst = mem->translate(buf_addr);
         if (dst) {
             size_t read = fread(dst, 1, length, fp);
@@ -1066,6 +1096,8 @@ void init_low_memory(Memory* mem, const GameConfig& config) {
     mem->write32(hw::OS_ARENA_LO, config.arena_lo);
     mem->write32(hw::OS_ARENA_HI, arena_hi);
 
+    // GCRECOMP_VI_HZ=60: a PAL game's retrace at the 60 Hz field rate (vi::set_pal_at_60hz); anything else leaves the standard's rate.
+    if (const char* e = std::getenv("GCRECOMP_VI_HZ")) vi::set_pal_at_60hz(std::strcmp(e, "60") == 0);
     // Video standard: the IPL of a console sets it from its region and VIInit/VIConfigure read it. Left at 0 (NTSC) a PAL game
     // that asks VIConfigure for a PAL mode trips the SDK's "Tried to change mode from (0) to (1), which is forbidden" panic.
     const uint32_t tv_format = os_tv_format_for_region(config.game_id[3]);
@@ -1336,8 +1368,17 @@ RecompiledFunc lookup_gx_func(const char* name);   // src/os/gx_funcs.cpp
 RecompiledFunc lookup_pad_func(const char* name);  // src/os/pad_funcs.cpp
 RecompiledFunc lookup_thread_func(const char* name);  // src/os/thread_funcs.cpp
 
+static std::vector<std::pair<std::string, RecompiledFunc>>& game_hle() {
+    static std::vector<std::pair<std::string, RecompiledFunc>> v;
+    return v;
+}
+
+void register_game_hle(const char* name, RecompiledFunc func) { game_hle().emplace_back(name, func); }
+
 // Lookup OS function by name (called during symbol map loading)
 RecompiledFunc lookup_os_func(const char* name) {
+    for (const auto& [n, f] : game_hle())
+        if (n == name) return f;
     for (const auto* entry = g_os_func_table; entry->name != nullptr; entry++) {
         if (strcmp(entry->name, name) == 0) {
             return entry->func;

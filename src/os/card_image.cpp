@@ -6,10 +6,16 @@
 #include <algorithm>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 
 namespace gcrecomp::card {
 
 namespace {
+
+std::mutex& write_mutex() {
+    static std::mutex m;
+    return m;
+}
 
 constexpr uint32_t kHeaderBlock = 0;
 constexpr uint32_t kDirBlock0 = 1;
@@ -143,6 +149,7 @@ bool CardImage::load(const std::string& path) {
 void CardImage::touch(uint32_t n) { dirty_[n] = 1; }
 
 bool CardImage::flush() {
+    std::lock_guard<std::mutex> writing(write_mutex());
     if (path_.empty()) return true;
     if (std::find(dirty_.begin(), dirty_.end(), 1) == dirty_.end()) return true;
     if (!file_exists_) {
@@ -603,6 +610,11 @@ int CardImage::import_gci(const uint8_t* gci, size_t size) {
     commit_fat();
     commit_dir();
     return kReady;
+}
+
+void run_between_writes(const std::function<void()>& fn) {
+    std::lock_guard<std::mutex> idle(write_mutex());
+    fn();
 }
 
 }  // namespace gcrecomp::card

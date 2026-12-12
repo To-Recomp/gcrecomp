@@ -38,7 +38,10 @@
 #include "diag.h"
 #include "gcrecomp/audio/audio_sink.h"
 #include "gcrecomp/gp/bindings.h"
+#include "gp_guard.h"
 #include "overlay_glue.h"
+#include "window_thread.h"
+#include "card_image.h"
 #include "gcrecomp/settings.h"
 
 namespace gcrecomp::gx {
@@ -54,6 +57,9 @@ constexpr int kEfbWidth = 640;
 constexpr int kEfbHeight = 528;
 
 SDL_Window* g_window = nullptr;
+// The thread that owns the window and pulls its events (window_thread.h): the window must keep answering the operating system
+// whatever the game's threads are doing. pump_events() hands those events to the game's input and to the overlay.
+WindowThread g_win;
 SDL_GLContext g_context = nullptr;
 int g_window_w = 0, g_window_h = 0;
 // GPU time of the frame's draws (GCRECOMP_BENCH): one GL_TIME_ELAPSED query from the frame's first draw to its presentation, read back a
@@ -1016,6 +1022,7 @@ void flush_pending_at(size_t i) {
     }
     g_mem.mark_written(pr.addr | Memory::MAIN_RAM_BASE, extent);  // the cached textures made from this memory are stale
     g_copy_tracker.mark_written(pr.slot, g_mem.advance_clock());
+    gcrecomp::gp::sguard::release_copy(pr.addr, extent);
     if (stale) g_copy_tracker.invalidate(pr.slot);
     ++g_render_stats.efb_flushes;
 }
@@ -1666,18 +1673,25 @@ void write_screenshot() {
 
 }  // namespace
 
-bool init(int window_w, int window_h, const char* screenshot_dir, int max_screenshots) {
-    if (!SDL_Init(SDL_INIT_VIDEO)) {
-        std::fprintf(stderr, "[GL] SDL_Init failed: %s\n", SDL_GetError());
-        return false;
-    }
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
-    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
-    g_window = SDL_CreateWindow("tos-recomp", window_w, window_h, SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
+static bool init_window_and_gl(int window_w, int window_h, const char* screenshot_dir, int max_screenshots) {
+    // A close request the game has not answered after three seconds (see WindowThread::on_close_unanswered) ends the process from the
+    // window thread, between two memory card writes: the card image is rewritten in place and must not be cut in half.
+    g_win.on_close_unanswered(std::chrono::seconds(3), [] {
+        std::fprintf(stderr, "[gp] the close request was not handled by the game within 3 s: leaving\n");
+        card::run_between_writes([] {
+            std::fflush(nullptr);
+            std::_Exit(0);
+        });
+    });
+    // The window thread initialises SDL's video subsystem, creates the window and keeps pulling its events from now on.
+    g_window = g_win.start("tos-recomp", window_w, window_h, SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE, [] {
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+        SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+    });
     if (!g_window) {
-        std::fprintf(stderr, "[GL] cannot create a window: %s\n", SDL_GetError());
+        std::fprintf(stderr, "[GL] cannot create a window: %s\n", g_win.error().c_str());
         return false;
     }
     g_context = SDL_GL_CreateContext(g_window);
@@ -2055,6 +2069,28 @@ bool init(int window_w, int window_h, const char* screenshot_dir, int max_screen
     return true;
 }
 
+bool init(int window_w, int window_h, const char* screenshot_dir, int max_screenshots) {
+    if (init_window_and_gl(window_w, window_h, screenshot_dir, max_screenshots)) return true;
+    // A renderer that did not come up is never shut down (gp::init reports no graphics): give back the window thread and the context.
+    if (g_context) SDL_GL_DestroyContext(g_context);
+    g_context = nullptr;
+    g_window = nullptr;
+    g_win.stop();
+    return false;
+}
+
+void flush_copies_overlapping(uint32_t addr, uint32_t len) { flush_overlapping(addr, len); }
+
+bool copy_destination(const State& s, uint32_t cmd, uint32_t* addr, uint32_t* bytes) {
+    EfbCopyParams p = make_efb_copy_params(cmd, s.bp[0x49], s.bp[0x4A], s.bp[0x4D], s.bp[0x4E], (s.bp[0x43] & 7) == 3);
+    p.w = std::min(p.w, kEfbWidth - p.x);
+    p.h = std::min(p.h, kEfbHeight - p.y);
+    if (p.w <= 0 || p.h <= 0) return false;
+    *addr = (s.bp[0x4B] & 0xFFFFFF) << 5;
+    *bytes = uint32_t(efb_copy_extent(p));
+    return uint64_t(*addr) + *bytes <= g_mem.ram_size;
+}
+
 void flush_copies() {
     // A sync point: write the copies the GPU has finished, and any that is two frames old. The others stay pending: a read of their
     // bytes by the CPU is caught by the read guard (Memory::read_guard_hook) and writes them then.
@@ -2073,10 +2109,9 @@ void shutdown() {
     print_feature_use();
     overlay_glue::stop();
     if (g_context) SDL_GL_DestroyContext(g_context);
-    if (g_window) SDL_DestroyWindow(g_window);
     g_context = nullptr;
     g_window = nullptr;
-    SDL_Quit();
+    g_win.stop();  // destroys the window and shuts SDL down on the thread that made them
 }
 
 namespace {
@@ -2761,18 +2796,47 @@ static bool copy_to_gpu(const EfbCopyParams& p, uint32_t addr, uint32_t extent) 
     return true;
 }
 
-static void copy_efb_to_memory(const State& s, uint32_t copy_cmd) {
+// A pending copy (its guest bytes not written yet) that the new copy replaces whole, same destination and same geometry, is dropped without reading it back:
+// nobody read it (a CPU read would have written it, the read guard), and its bytes are about to be overwritten. A menu or a transition that copies the
+// screen into the same buffer every frame made the GL thread wait for the GPU to finish every one of them.
+static void drop_superseded_copies(const EfbCopyParams& p, uint32_t addr, uint32_t extent) {
+    static const bool off = std::getenv("GP_EFB_COPY_NODROP") != nullptr;
+    if (off) return;
+    bool any = false;
+    for (size_t i = 0; i < g_pending.size();) {
+        const PendingReadback& pr = g_pending[i];
+        const EfbCopyParams& o = pr.p;
+        const GpuCopy& c = g_copy_tracker.at(pr.slot);
+        const bool same = pr.addr == addr && c.extent == extent && o.format == p.format && o.w == p.w && o.h == p.h && o.stride == p.stride &&
+                          o.half_scale == p.half_scale && o.y_scale == p.y_scale && o.y_scale_reg == p.y_scale_reg && o.depth == p.depth && o.intensity == p.intensity;
+        if (!same) {
+            ++i;
+            continue;
+        }
+        glDeleteSync(pr.fence);
+        g_pbo_free.push_back(pr.pbo);
+        gcrecomp::gp::sguard::release_copy(pr.addr, c.extent);
+        g_copy_tracker.discard(pr.slot);
+        g_pending.erase(g_pending.begin() + std::ptrdiff_t(i));
+        ++g_render_stats.efb_dropped;
+        any = true;
+    }
+    if (any) update_read_guard();
+}
+
+// True when the copy stays on the GPU (flush_pending_at writes it later and releases its destination); false when its bytes are in guest memory (or it wrote nothing).
+static bool copy_efb_to_memory(const State& s, uint32_t copy_cmd) {
     EfbCopyParams p = make_efb_copy_params(copy_cmd, s.bp[0x49], s.bp[0x4A], s.bp[0x4D], s.bp[0x4E],
                                            (s.bp[0x43] & 7) == 3);
     p.w = std::min(p.w, kEfbWidth - p.x);
     p.h = std::min(p.h, kEfbHeight - p.y);
     const uint32_t addr = (s.bp[0x4B] & 0xFFFFFF) << 5;
-    if (p.w <= 0 || p.h <= 0) return;
+    if (p.w <= 0 || p.h <= 0) return false;
     ++g_render_stats.efb_copies_memory;
     g_render_stats.efb_copy_pixels += size_t(p.w) * p.h;
     if (uint64_t(addr) + efb_copy_extent(p) > g_mem.ram_size) {
         std::fprintf(stderr, "[GL] EFB copy to 0x%06X (+%zu) is outside RAM, ignored\n", addr, efb_copy_extent(p));
-        return;
+        return false;
     }
     // A filtered copy also reads the line above and below the rectangle (where the clamp bits and the EFB's edge allow), so
     // the readback covers `rows` lines and the rectangle's own are the middle ones.
@@ -2796,12 +2860,13 @@ static void copy_efb_to_memory(const State& s, uint32_t copy_cmd) {
     }
     // What this copy overwrites must not be written later by an older pending copy, nor sampled from a GPU copy any more.
     const uint32_t extent = uint32_t(efb_copy_extent(p));
+    drop_superseded_copies(p, addr, extent);
     flush_overlapping(addr, extent);
     g_copy_tracker.invalidate_overlapping(addr, extent);
     // The RGB565 and RGBA8 colour copies (full size or half scaled) written as the texture decoder reads them, stay on the GPU.
     if (!g_copy_sync && g_copy_program && !p.depth && (p.format == uint8_t(EfbCopyFormat::RGB565) || p.format == uint8_t(EfbCopyFormat::RGBA8)) &&
         !(p.y_scale && p.y_scale_reg != 0) && filter.identity() && copy_is_packed(p) && copy_to_gpu(p, addr, extent))
-        return;
+        return true;
     const int rows = p.h + above + below;
     glBindFramebuffer(GL_READ_FRAMEBUFFER, g_fbo);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
@@ -2832,6 +2897,7 @@ static void copy_efb_to_memory(const State& s, uint32_t copy_cmd) {
         apply_copy_filter(filter, image, p.w, p.h, above ? rgba.data() : nullptr, below ? image + size_t(p.h) * p.w * 4 : nullptr);
     encode_efb_copy(p, p.depth ? nullptr : image, p.depth ? depth.data() : nullptr, const_cast<uint8_t*>(g_mem.gp_ptr(addr)));
     g_mem.mark_written(addr | Memory::MAIN_RAM_BASE, uint32_t(efb_copy_extent(p)));  // the cached textures made from this memory are stale
+    return false;
 }
 
 static void apply_swap_interval();
@@ -2906,7 +2972,10 @@ void copy_efb(const CopyRequest& r, const State& s) {
         if (bench::g_timing) bench::frames::swapped();
         SDL_GetWindowSizeInPixels(g_window, &g_window_w, &g_window_h);
     }
-    if (!r.to_xfb) copy_efb_to_memory(s, s.bp[0x52]);
+    if (!r.to_xfb && !copy_efb_to_memory(s, s.bp[0x52])) {
+        uint32_t dest, bytes;  // written now: the store guard's hold on the destination ends
+        if (copy_destination(s, s.bp[0x52], &dest, &bytes)) gcrecomp::gp::sguard::release_copy(dest, bytes);
+    }
     if (r.clear) {
         const uint32_t ar = s.bp[0x4F], gb = s.bp[0x50], z = s.bp[0x51];
         glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
@@ -2972,17 +3041,16 @@ void attach_settings(settings::Store& store, const char* manifest) {
 }
 
 bool pump_events() {
-    SDL_Event e;
-    while (SDL_PollEvent(&e)) {
+    g_win.drain([](SDL_Event& e) {
         if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) g_closed = true;
         bool taken;
         {
             std::lock_guard<std::mutex> overlay_lock(g_overlay_mutex);
             taken = overlay_glue::process_event(e);
         }
-        if (taken) continue;  // the overlay is open: the game's input does not see it
+        if (taken) return;  // the overlay is open: the game's input does not see it
         input::handle_event(e);
-    }
+    });
     input::update();
     if (g_store) {
         const auto now = std::chrono::steady_clock::now();

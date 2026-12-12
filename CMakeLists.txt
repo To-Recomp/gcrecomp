@@ -50,6 +50,7 @@ if(GCRECOMP_BUILD_RUNTIME)
         src/runtime/rel_modules.cpp
         src/runtime/diagnostics.cpp
         src/runtime/interrupts.cpp
+        src/runtime/patches.cpp
         src/os/os_funcs.cpp
         src/os/yaz0.cpp
         src/os/rarc.cpp
@@ -163,9 +164,12 @@ if(GCRECOMP_BUILD_RUNTIME)
         add_library(gcrecomp_gp STATIC
             src/gp/gp.cpp
             src/gp/bench.cpp
-            src/gp/gp_parser.cpp src/gp/gp_pipeline.cpp src/gp/gp_queue.cpp
+            src/gp/bench_rip.cpp
+            src/gp/async_stdio.cpp
+            src/gp/gp_parser.cpp src/gp/gp_guard.cpp src/gp/gp_pipeline.cpp src/gp/gp_queue.cpp
             src/gp/lighting.cpp
             src/gp/gl_renderer.cpp
+            src/gp/window_thread.cpp
             src/gp/gl_loader.cpp
             src/gp/input.cpp
             src/gp/input_script.cpp
@@ -178,6 +182,7 @@ if(GCRECOMP_BUILD_RUNTIME)
             src/settings/toml_edit.cpp
         )
         target_include_directories(gcrecomp_gp PUBLIC include)
+        target_include_directories(gcrecomp_gp PRIVATE src/os)  # card_image.h: the exit of a close request nobody answers waits for the card writes
         # Replays a GP stream recording (GP_RECORD) without the game: tools/gp_replay.cpp.
         add_executable(gp_replay tools/gp_replay.cpp)
         target_include_directories(gp_replay PRIVATE include)
@@ -218,6 +223,10 @@ if(GCRECOMP_BUILD_RUNTIME)
             target_include_directories(gp_decode_test PRIVATE src/gp)
             target_link_libraries(gp_decode_test PRIVATE gcrecomp_gp)
             add_test(NAME gp_decode_test COMMAND gp_decode_test)
+            add_executable(window_thread_test tests/window_thread_test.cpp src/gp/window_thread.cpp)
+            target_include_directories(window_thread_test PRIVATE src/gp)
+            target_link_libraries(window_thread_test PRIVATE gcrecomp_sdl3)
+            add_test(NAME window_thread COMMAND window_thread_test)
             # Needs a GL context: SDL_VIDEO_DRIVER=offscreen ./gp_render_check (not run by ctest).
             add_executable(gp_render_check tests/gp_render_check.cpp)
             target_include_directories(gp_render_check PRIVATE src/gp)
@@ -235,6 +244,9 @@ endif()
 # Unit tests (no display, no disc): ctest or build/tests/efb_copy_test
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(frame_pacing_test tests/frame_pacing_test.cpp)
+    target_include_directories(frame_pacing_test PRIVATE src/gp)
+    add_test(NAME frame_pacing COMMAND frame_pacing_test)
     add_executable(efb_copy_test tests/efb_copy_test.cpp src/gp/efb_copy.cpp src/gx/gx_texture.cpp)
     target_include_directories(efb_copy_test PRIVATE include src/gp)
     add_test(NAME efb_copy COMMAND efb_copy_test)
@@ -440,12 +452,12 @@ if(GCRECOMP_BUILD_TESTS)
     endif()
     if(GCRECOMP_BUILD_RUNTIME)
         # Parser and vertex decoder against a recording renderer: no SDL, GL or disc.
-        add_executable(gp_parser_test tests/gp_parser_test.cpp src/gp/gp_record.cpp src/gp/gp_parser.cpp src/gp/gp_pipeline.cpp src/gp/gp_queue.cpp src/gp/lighting.cpp src/gp/diag.cpp src/gp/efb_copy.cpp src/gp/gp_decode.cpp src/gx/gx_texture.cpp)
+        add_executable(gp_parser_test tests/gp_parser_test.cpp src/gp/gp_record.cpp src/gp/gp_parser.cpp src/gp/gp_guard.cpp src/gp/gp_pipeline.cpp src/gp/gp_queue.cpp src/gp/lighting.cpp src/gp/diag.cpp src/gp/efb_copy.cpp src/gp/gp_decode.cpp src/gx/gx_texture.cpp)
         target_include_directories(gp_parser_test PRIVATE include src/gp)
         target_link_libraries(gp_parser_test PRIVATE gcrecomp_runtime)
         add_test(NAME gp_parser COMMAND gp_parser_test)
         # The parser's vertex output, bit for bit (random formats, XF state and draws; checksum recorded before the decode loop was specialised).
-        add_executable(gp_vertex_golden_test tests/gp_vertex_golden_test.cpp src/gp/gp_record.cpp src/gp/gp_parser.cpp src/gp/gp_pipeline.cpp src/gp/gp_queue.cpp src/gp/lighting.cpp src/gp/diag.cpp src/gp/efb_copy.cpp src/gp/gp_decode.cpp src/gx/gx_texture.cpp)
+        add_executable(gp_vertex_golden_test tests/gp_vertex_golden_test.cpp src/gp/gp_record.cpp src/gp/gp_parser.cpp src/gp/gp_guard.cpp src/gp/gp_pipeline.cpp src/gp/gp_queue.cpp src/gp/lighting.cpp src/gp/diag.cpp src/gp/efb_copy.cpp src/gp/gp_decode.cpp src/gx/gx_texture.cpp)
         target_include_directories(gp_vertex_golden_test PRIVATE include src/gp)
         target_link_libraries(gp_vertex_golden_test PRIVATE gcrecomp_runtime)
         if(NOT MSVC)
@@ -457,7 +469,7 @@ if(GCRECOMP_BUILD_TESTS)
         find_package(Threads REQUIRED)
         target_link_libraries(gp_pipeline_test PRIVATE Threads::Threads)
         add_test(NAME gp_pipeline COMMAND gp_pipeline_test)
-        add_executable(gp_threaded_order_test tests/gp_threaded_order_test.cpp src/gp/gp_record.cpp src/gp/gp_parser.cpp src/gp/gp_pipeline.cpp src/gp/gp_queue.cpp src/gp/lighting.cpp src/gp/diag.cpp src/gp/efb_copy.cpp src/gp/gp_decode.cpp src/gx/gx_texture.cpp)
+        add_executable(gp_threaded_order_test tests/gp_threaded_order_test.cpp src/gp/gp_record.cpp src/gp/gp_parser.cpp src/gp/gp_guard.cpp src/gp/gp_pipeline.cpp src/gp/gp_queue.cpp src/gp/lighting.cpp src/gp/diag.cpp src/gp/efb_copy.cpp src/gp/gp_decode.cpp src/gx/gx_texture.cpp)
         target_include_directories(gp_threaded_order_test PRIVATE include src/gp)
         target_link_libraries(gp_threaded_order_test PRIVATE gcrecomp_runtime Threads::Threads)
         add_test(NAME gp_threaded_order COMMAND gp_threaded_order_test)
@@ -476,5 +488,8 @@ if(GCRECOMP_BUILD_TESTS)
         add_executable(os_arena_test tests/os_arena_test.cpp)
         target_link_libraries(os_arena_test PRIVATE gcrecomp_runtime)
         add_test(NAME os_arena COMMAND os_arena_test)
+        add_executable(patches_test tests/patches_test.cpp)
+        target_link_libraries(patches_test PRIVATE gcrecomp_runtime)
+        add_test(NAME patches COMMAND patches_test)
     endif()
 endif()

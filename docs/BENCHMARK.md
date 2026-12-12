@@ -464,6 +464,30 @@ and of the results screen on the development machine (Ryzen 7 9800X3D, RX 7800 X
   began the frame before the guest ended it), `crit_swap_ms`, `crit_lat_ms` (last command written to frame submitted). F10 bundles
   list the last 128 frames' timestamps as `[TIMELINE]` lines in diag.txt. A frame is guest-bound when crit_parse_ms + crit_gl_ms is
   small, and pipeline-bound when it is large (the guest then waits: crit_wait_ms).
+* The `crit_*` fields above only count the frames whose end the guest's 4 KB write marks can place: a frame's last commands are followed by the
+  guest's wait for the retrace, so the next mark (and its time) only comes with the next frame, and on a busy run `crit_frames` is 1 a second
+  and `crit_guest_ms` is the capped 1000. Do not read them; use the `[pace]` line.
+* **The `[pace]` line** (one per `[bench]` line, `src/gp/frame_pacing.h`, tested by `tests/frame_pacing_test.cpp`) says where the time of a frame goes. A game
+  ends a frame with GXCopyDisp, GXDrawDone, VISetNextFrameBuffer, VIFlush and VIWaitForRetrace, so a frame that is not ready by the next retrace is shown
+  at the one after: a frame that overruns its period by a little costs a whole period (25 images/s on a 50 Hz game). Per frame, in ms: `iv` the time from the
+  end of the previous frame's commands to this one's, `work` from the retrace that released the guest (the first one after the previous frame ended) to the end
+  of the commands, of which `wait` in GXDrawDone (the renderer was behind), `idle` with every guest thread blocked (the game waiting for a retrace or an
+  alarm) and `busy` the rest (the guest running, or blocked inside the host: syncs, memory-card reads); `lag` from the end of the commands to the frame being
+  presented, `over` the frames whose work exceeded one period, `late` the frames that took 1.5 periods or more, `wmax`/`ivmax` the longest of the second.
+  Windows, i7-6700K and GTX 980, French (PAL, 50 Hz) disc, five minutes with a battle and the world map: in the seconds where half the frames overran, `work` was
+  33.8 ms with `wait` 0.0, no thread above 45 % of a core and the GPU at 23 %: the renderer is not behind, and the host is not saturated.
+* **The `[wait]`, `[idle]` and `[frame]` lines.** `[wait]`: for the second, where guest threads slept (`queue<caller:sleeps x ms`, the eight longest; for the VI retrace
+  queue the caller is the place in the game that called VIWaitForRetrace). `[idle]`: where the threads were asleep *while every one was*, which is what the `idle`
+  of `[pace]` is made of (`queue<lr<up:intervals x ms`). `[frame]`: the late frames (work over a period, at most six a second) and one ordinary frame a second:
+  `work busy wait idle iv ops sync`, `ops` the guest memory operations between the release and the end of the commands (a measure of the guest's own work),
+  `sync` the ms the guest waited for the render pipeline. A late frame whose busy time per operation is the ordinary one's is a frame that had more to do; a
+  longer one lost time to something else. `tos-recomp` reads them with `scripts/pace-waits.py` and `scripts/late-frames.py`.
+* **What the late frames of the i7 were** (Windows, i7-6700K and GTX 980, French disc at 60 Hz, `tests/input-scripts/gqsf-world-map-battle.txt` of tos-recomp): 81 % of
+  them had a normal busy time (7.8 ms) and 13.5 ms of idle: the previous frame's `GXDrawDone` returned after the retrace, so the guest entered VIWaitForRetrace too
+  late and waited for the next one. `GXDrawDone` waited for the GL thread to finish the frame's draws (2 to 3 ms a frame, more at the tail), which the game does not
+  need: it only needs the parse thread to have read what it wrote. With `GXDrawDone` waiting for the parse thread only (`draw_done_sync`; `GCRECOMP_DRAWDONE=full`
+  restores the old wait) the frames over a period went from 4.3 / 7.0 / 8.9 % (three runs) to 2.1 / 2.0 % (two runs), the pipeline sync from 150-188 ms to 1-66 ms a second,
+  and the median from 53.7-58.8 to 59.0-59.1 images/s. The pictures of the village and the world map are identical to the pixel with both.
 * The EFB is rendered at its native 640x480 and scaled to the window by the present blit: the window size does not change the fill cost
   of the draws. The TEV is one fragment shader that loops over the stages in uniforms (a blended layer costs the same on a weak GPU
   whatever the stages); `gpu_ms` says whether a slow second is the GPU.

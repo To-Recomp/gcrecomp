@@ -27,6 +27,22 @@ Switches and tools for finding out why a frame looks wrong. Nothing here needs a
 | `GCRECOMP_GP_XFORM_SLOTS=N`, `GCRECOMP_GP_STRESS=seed` | Tests of the GPU transform: few constants slots (the rings wrap) and random pauses in the parse and GL threads (`tools/stress-replay.sh`). |
 | `GCRECOMP_DIAG_DIR=dir` | Where diagnostic bundles (below) are written; without it the screenshot directory of the host program (`TOS_SCREENSHOT_DIR`), without that the current directory. |
 
+## Marking a slowdown (F8)
+
+With `GCRECOMP_BENCH=1`, F8 in the game window, or the pad's Back button (Select, View), writes `[mark] t=SECONDS` to the log, on the clock of the `[pace]` and `[frame]` lines. Press it when the game just felt slow; `scripts/marks.py LOG` (tos-recomp) prints, for each mark, what the game and the host were doing in the seconds around it.
+
+## Slow file operations (`[io]`)
+
+With `GCRECOMP_BENCH=1`, a disc file open or read of the guest's thread that takes 20 ms or more is logged: `[io] t=<s> open|read <ms> ms <file> (<bytes> bytes at <offset>)`. The open covers the path resolution (`paths.tsv`, the case-insensitive directory walk) and `fopen`; the read covers `fseek` and `fread`. Compare with a `[frame]` line of the same time to see how much of a long frame was file I/O.
+
+## Logging does not stall the game (Windows)
+
+stdout and stderr go through a pipe drained by a thread of their own (`src/gp/async_stdio.cpp`). A log line written by the game's thread straight to the launcher's redirected file could take 150-290 ms on the Windows i7 (every `[padin]`, `[mark]`, `[DVD] Open` line was a hitch). On the scripted route it took the late frames from 3.3 % to 0.1-0.2 %. `GCRECOMP_SYNC_STDIO=1` writes directly again. Lines written in the last milliseconds before a crash may be lost.
+
+## What the game reads from the pad (`[padin]`, `[pad]`)
+
+With `GCRECOMP_BENCH=1`, every change of the buttons is logged twice, on the clock of the `[pace]` lines: `[padin] t= buttons= stick=` when the window layer read them from the keyboard or the gamepad, and `[pad] t= buttons= stick= (read N)` when the game's `PADRead` got them. A press that shows in `[padin]` and never in `[pad]` was shorter than the game's polling (it polls once per frame or less); a press in both that the game ignored is the game's own logic (a window of frames). `scripts/pad-presses.py` pairs them up.
+
 ## Recording frames to replay elsewhere (F9)
 
 F9 records the next 30 presented frames as `frames-YYYYMMDD-HHMMSS.gprec` in the diagnostic directory (`GCRECOMP_DIAG_DIR`, else as the F10 bundles): the
@@ -62,6 +78,7 @@ contain pictures of the game: never commit them.
 | `GCRECOMP_TRACE_CALLS=LR[,LR..]` | Prints the target and r3-r6 of function-table calls made with those link-register values (`GCRECOMP_TRACE_CALLS_MAX`, default 20). |
 | `GCRECOMP_TRACE_ARGS=ADDR:SPEC[,SPEC..][;ADDR:..]` | When the function at ADDR is entered through the function table (callbacks, pointer calls), prints guest registers (`r3`) or memory words (`r13[-30980]`). `GCRECOMP_TRACE_ARGS_EVERY=N`, `GCRECOMP_TRACE_ARGS_MAX=N` (default 50). |
 | `GCRECOMP_DEBUG_AFTER=S` | The three facilities above stay quiet for the first S seconds of wall-clock time. |
+| `GCRECOMP_PATCHES=name[,name..]` | The game patches that are on (those the program was translated with: `--patches`, `docs/REL_MODULES.md`, "Game patches"); each prints `[patch] name` the first time it is used. When the variable is set it replaces the game's own default list (`patches_default()`; none without one): `GCRECOMP_PATCHES=` turns every patch off. |
 
 ### REL modules
 
@@ -96,6 +113,12 @@ stops instead, with a diagnosis, and exits with status 70:
 | `GCRECOMP_UNRESOLVED_LIMIT=N` | See above. |
 | `GCRECOMP_PANIC_CONTINUE=1` | `OSPanic` returns instead of stopping. |
 | `GCRECOMP_ARENA_HI=0xADDR` | Overrides the arena's high bound (below). |
+| `GCRECOMP_HEARTBEAT=1` | A `[HB] N mem ops` line (and an `fflush(stdout)`) every 16M memory operations, about once a second: proof that the guest makes progress. Off by default: it is a write to the log file made by the running guest thread, and on Windows it blocked for milliseconds now and then (frames that ran long). |
+| `GCRECOMP_BENCH_RIP=ms` | Windows x86-64: a sampler thread suspends the guest's main thread every millisecond while a frame has run for more than `ms` since its retrace, and prints `[rip]` lines (instruction pointer, module and offset when it is in a system DLL, the call chain `fr=` from the unwind data, a stack scan `st=`); `scripts/rip-symbols.py` in tos-recomp names them with the PDB. For frames that run long with little guest work: a system call or a wait shows as ntdll with its offset (`llvm-readobj --coff-exports ntdll.dll` names it). Needs `GCRECOMP_BENCH=1`. |
+| `GCRECOMP_DRAWDONE=full` | `GXDrawDone` waits for the GL thread to finish the frame's draws, as it did before the store guard (docs/GP_THREADING.md): the A/B check when a picture looks wrong after a frame end. Default: it waits for the parse thread only, and a store of the guest into a texture the GL thread has yet to read, or into the destination of an EFB copy it has yet to write, waits for the GL thread (src/gp/gp_guard.h). The bench line `[sguard] t=.. stalls=N` counts those waits per interval. |
+| `GCRECOMP_SGUARD_TRACE=N` | Prints the first N stores that waited (address, size, the texture or copy holding the block, the guest's LR): what the guest rewrites right after drawing it. |
+| `GP_EFB_COPY_NODROP=1` | An EFB copy to memory kept on the GPU that a later copy replaces whole (same address and geometry) before anyone read it is no longer read back (`dropped=` on the `[sguard]` bench line); this restores the read-back of every copy: the A/B check, and the way to see `readback_ms` as it was. |
+| `GCRECOMP_VI_HZ=60` | A PAL game's retrace at the 60 Hz field rate (59.94 Hz, NTSC / EuRGB60 timing) instead of 50 Hz (`vi::set_pal_at_60hz`). The game still programs its PAL mode and the host shows the same picture; only the clock that raises the retrace changes, so a game that counts retraces for its logic runs 20% faster, as its NTSC release does. Audio keeps its real-time rate. Without the variable a game decides (`vi::set_pal_at_60hz`, called before `init_low_memory`; off by default); when it is set, `60` turns it on and anything else off. |
 
 ### Heap exhaustion: the arena's high bound
 

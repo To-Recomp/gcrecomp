@@ -26,6 +26,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -179,5 +180,10 @@ private:
     std::vector<uint8_t> dir_;  // working copies of the current directory and block map
     std::vector<uint8_t> fat_;
 };
+
+// Runs `fn` while no CardImage::flush() is in progress, and keeps any flush from starting until it returns. A card image is rewritten in
+// place, so a process that ends in the middle of a flush leaves a half-written save: the host's own exit (which does not wait for the
+// guest) goes through here.
+void run_between_writes(const std::function<void()>& fn);
 
 }  // namespace gcrecomp::card

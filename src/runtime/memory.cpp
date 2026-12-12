@@ -158,10 +158,15 @@ bool Memory::written_since(uint32_t addr, uint32_t len, uint32_t clock) const {
 }
 
 void Memory::tick_slow(uint32_t addr) const {
-    // Heartbeat: prove the recompiled CPU is making forward progress.
-    // Fires every 16M memory ops (~once per second for typical code).
+    // Heartbeat (GCRECOMP_HEARTBEAT=1): prove the recompiled CPU is making forward progress. Fires every 16M memory ops (~once per second for typical code).
+    // Off by default: the line and its fflush are a write to the log file made by whichever guest thread is running, and on Windows that write blocks for
+    // milliseconds now and then (the sampler of GCRECOMP_BENCH_RIP found the guest's main thread in WriteFile in most of the frames that ran long).
     const uint64_t op_count = bench::g_mem_ops;
-    if ((op_count & 0xFFFFFF) == 0) {
+    static const bool heartbeat = [] {
+        const char* v = std::getenv("GCRECOMP_HEARTBEAT");
+        return v && *v && *v != '0';
+    }();
+    if (heartbeat && (op_count & 0xFFFFFF) == 0) {
         printf("[HB] %llu mem ops, last addr 0x%08X\n",
                (unsigned long long)op_count, addr);
         fflush(stdout);
@@ -198,6 +203,10 @@ void Memory::guard_read_slow(uint32_t off, uint32_t len) const {
         lock.clear(std::memory_order_release);
     }
     if (hit) read_guard_hook(off, len);  // updates the ranges
+}
+
+void Memory::guard_store_slow(uint32_t off, uint32_t len) {
+    if (store_guard_hook && off < ram_size) store_guard_hook(off, len);
 }
 
 uint8_t* Memory::translate_impl(uint32_t addr, bool count) {
@@ -425,6 +434,7 @@ void (*g_gp_sync)() = nullptr;
 static constexpr uint32_t kWgpAddr = 0xCC008000;
 
 void Memory::write8_slow(uint32_t addr, uint8_t val) {
+    guard_range(addr, 1);
     watch_check(addr, 1, val);
     if (addr == kWgpAddr && g_wgp_write) {
         g_wgp_write(1, val);
@@ -434,6 +444,7 @@ void Memory::write8_slow(uint32_t addr, uint8_t val) {
 }
 
 void Memory::write16_slow(uint32_t addr, uint16_t val) {
+    guard_range(addr, 2);
     watch_check(addr, 2, val);
     if (addr == kWgpAddr && g_wgp_write) {
         g_wgp_write(2, val);
@@ -455,6 +466,7 @@ void Memory::write16_slow(uint32_t addr, uint16_t val) {
 }
 
 void Memory::write32_slow(uint32_t addr, uint32_t val) {
+    guard_range(addr, 4);
     watch_check(addr, 4, val);
     if (addr == kWgpAddr && g_wgp_write) {
         g_wgp_write(4, val);
@@ -479,6 +491,7 @@ void Memory::write32_slow(uint32_t addr, uint32_t val) {
 }
 
 void Memory::write64_slow(uint32_t addr, uint64_t val) {
+    guard_range(addr, 8);
     if (addr == kWgpAddr && g_wgp_write) {
         g_wgp_write(8, val);
         return;

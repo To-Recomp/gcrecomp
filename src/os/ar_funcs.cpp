@@ -48,6 +48,7 @@ bool dma(Memory* mem, uint32_t type, uint32_t main_addr, uint32_t aram_addr, uin
     }
     if (type == 0) std::memcpy(aram() + aram_addr, host, length);
     else {
+        mem->guard_range(main_addr, length);
         std::memcpy(host, aram() + aram_addr, length);
         mem->mark_written(main_addr, length);
     }

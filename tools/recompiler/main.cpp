@@ -68,6 +68,9 @@ static void print_usage(const char* prog) {
     printf("                       (default: the file stem, e.g. FR_m_Top2Btl)\n");
     printf("  --report-rel <file>  Also write the per-module report (counts of functions, relocations,\n");
     printf("                       unknown instructions ...) to <file>\n");
+    printf("  --patches <file>     Game patches for the modules (one per line: name module section offset\n");
+    printf("                       expected; a conditional branch that is also taken while the run-time\n");
+    printf("                       patch is enabled, GCRECOMP_PATCHES=name; see RelBranchPatch in rel_recomp.h)\n");
     printf("  --help               Show this help\n");
 }
 
@@ -119,6 +122,42 @@ struct RelInput {
     std::string path;
     std::string name;   // empty: derived from the file name
 };
+
+// One line of a --patches file: `name module section offset expected`, whitespace separated; `module` is the file name of the
+// .rel (as given to --rel), section is decimal, offset and expected are hex; `#` starts a comment.
+struct PatchLine {
+    std::string module;
+    RelBranchPatch patch;
+    bool used = false;
+};
+
+static bool read_patches(const std::string& path, std::vector<PatchLine>& out) {
+    std::ifstream in(path);
+    if (!in) {
+        fprintf(stderr, "Error: cannot read %s\n", path.c_str());
+        return false;
+    }
+    std::string line;
+    for (int n = 1; std::getline(in, line); n++) {
+        const size_t hash = line.find('#');
+        if (hash != std::string::npos) line.resize(hash);
+        char name[128], module[256], section[32], offset[32], expected[32], extra[8];
+        const int fields = sscanf(line.c_str(), "%127s %255s %31s %31s %31s %7s", name, module, section, offset, expected, extra);
+        if (fields <= 0) continue;
+        if (fields != 5) {
+            fprintf(stderr, "Error: %s:%d: expected `name module section offset expected`\n", path.c_str(), n);
+            return false;
+        }
+        PatchLine p;
+        p.module = module;
+        p.patch.name = name;
+        p.patch.section = (uint32_t)strtoul(section, nullptr, 10);
+        p.patch.offset = (uint32_t)strtoul(offset, nullptr, 16);
+        p.patch.expected = (uint32_t)strtoul(expected, nullptr, 16);
+        out.push_back(p);
+    }
+    return true;
+}
 
 // recomp_common.h: the macros every generated function uses. Written once; a project-supplied one is kept.
 static void write_common_header(const std::string& output_dir, bool trace) {
@@ -199,6 +238,7 @@ int main(int argc, char** argv) {
     std::string project_name = "gcrecomp";
     std::vector<RelInput> rels;
     std::string rel_report_path;
+    std::string patches_path;
     int funcs_per_file = 200;
     PointerPolicy pointer_policy = PointerPolicy::Safe;
     std::string pointer_report_path;
@@ -249,6 +289,8 @@ int main(int argc, char** argv) {
             rels.back().name = argv[++i];
         } else if (strcmp(argv[i], "--report-rel") == 0 && i + 1 < argc) {
             rel_report_path = argv[++i];
+        } else if (strcmp(argv[i], "--patches") == 0 && i + 1 < argc) {
+            patches_path = argv[++i];
         } else if (strcmp(argv[i], "--help") == 0) {
             print_usage(argv[0]);
             return 0;
@@ -511,6 +553,8 @@ int main(int argc, char** argv) {
             report_file = fopen(rel_report_path.c_str(), "w");
             if (!report_file) fprintf(stderr, "Warning: Could not write %s\n", rel_report_path.c_str());
         }
+        std::vector<PatchLine> patch_lines;
+        if (!patches_path.empty() && !read_patches(patches_path, patch_lines)) return 1;
         std::set<std::string> names;
         bool failed = false;
         for (LoadedRel& loaded_rel : loaded) {
@@ -525,6 +569,15 @@ int main(int argc, char** argv) {
             options.funcs_per_file = funcs_per_file;
             options.trace = trace;
             options.pointer_policy = pointer_policy;
+            {
+                const size_t slash = in.path.find_last_of("/\\");
+                const std::string file = slash == std::string::npos ? in.path : in.path.substr(slash + 1);
+                for (PatchLine& p : patch_lines) {
+                    if (p.module != file) continue;
+                    options.branch_patches.push_back(p.patch);
+                    p.used = true;
+                }
+            }
             if (!names.insert(options.name).second) {
                 fprintf(stderr, "Error: two modules are named '%s' (use --rel-name)\n", options.name.c_str());
                 return 1;
@@ -544,6 +597,11 @@ int main(int argc, char** argv) {
             if (!stats_only) printf("\n[*] Done! Generated rel_%s*.cpp with %u functions.\n", options.name.c_str(), report.functions);
         }
         if (report_file) fclose(report_file);
+        for (const PatchLine& p : patch_lines) {
+            if (p.used) continue;
+            fprintf(stderr, "Error: patch '%s' names the module %s, which is not among the --rel files\n", p.patch.name.c_str(), p.module.c_str());
+            failed = true;
+        }
         if (failed) return 1;
     }
 

@@ -370,6 +370,7 @@ struct Memory {
         const uint32_t off = addr - MAIN_RAM_BASE;
         if (GCRECOMP_LIKELY(off < ram_size && watch_count == 0)) {
             tick(addr);
+            guard_store(off, 1);
             stamp_page(off >> PAGE_SHIFT);
             ram[off] = val;
             return;
@@ -380,6 +381,7 @@ struct Memory {
         const uint32_t off = addr - MAIN_RAM_BASE;
         if (GCRECOMP_LIKELY(off < ram_size && watch_count == 0)) {
             tick(addr);
+            guard_store(off, 2);
             stamp_page(off >> PAGE_SHIFT);
             if (GCRECOMP_UNLIKELY((off & 0xFFF) == 0xFFF)) stamp_page((off + 1) >> PAGE_SHIFT);
             const uint16_t v = big16(val);
@@ -392,6 +394,7 @@ struct Memory {
         const uint32_t off = addr - MAIN_RAM_BASE;
         if (GCRECOMP_LIKELY(off < ram_size && watch_count == 0)) {
             tick(addr);
+            guard_store(off, 4);
             stamp_page(off >> PAGE_SHIFT);
             if (GCRECOMP_UNLIKELY((off & 0xFFF) > 0xFFC)) stamp_page((off + 3) >> PAGE_SHIFT);
             const uint32_t v = big32(val);
@@ -480,6 +483,47 @@ struct Memory {
         }
     }
 
+    // Store guard: the 32-byte blocks the GPU side has yet to read (the textures the commands the parse thread has taken but the GL thread has not
+    // drawn will sample) or to write (the destination of an EFB copy not yet written). The guest does not wait for the GL thread at
+    // GXDrawDone; a store into such a block calls store_guard_hook(offset, length) first, which lets the GL thread catch up
+    // (src/gp/gp_guard.h). One test of sguard_count per store when nothing is guarded. Host code that writes guest RAM through a
+    // pointer (memcpy, a disc read) calls guard_range() before it does.
+    static constexpr uint32_t SGUARD_SHIFT = 5;
+    std::atomic<uint32_t> sguard_count{0};                 // blocks guarded
+    std::atomic<uint64_t>* sguard_bits = nullptr;          // one bit per block of RAM; allocated by the GP module (sguard_init)
+    uint32_t sguard_blocks = 0;
+    void (*store_guard_hook)(uint32_t off, uint32_t len) = nullptr;
+    // The bitmap is allocated on first use and kept (a thread may be testing it as the guard stops); off clears it.
+    void sguard_init(bool on) {
+        if (on && !sguard_bits) {
+            sguard_blocks = uint32_t(ram_size >> SGUARD_SHIFT);
+            sguard_bits = new std::atomic<uint64_t>[(sguard_blocks >> 6) + 1]();
+        } else if (!on && sguard_bits) {
+            sguard_count.store(0, std::memory_order_relaxed);
+            for (uint32_t w = 0; w <= (sguard_blocks >> 6); ++w) sguard_bits[w].store(0, std::memory_order_relaxed);
+        }
+    }
+    void sguard_set(uint32_t block, bool on) {
+        if (block >= sguard_blocks) return;
+        const uint64_t bit = uint64_t(1) << (block & 63);
+        if (on) sguard_bits[block >> 6].fetch_or(bit, std::memory_order_relaxed);
+        else sguard_bits[block >> 6].fetch_and(~bit, std::memory_order_relaxed);
+    }
+    void guard_store_slow(uint32_t off, uint32_t len);
+    GCRECOMP_FORCE_INLINE void guard_store(uint32_t off, uint32_t len) {
+        if (GCRECOMP_UNLIKELY(sguard_count.load(std::memory_order_relaxed) != 0)) {
+            const uint32_t b = off >> SGUARD_SHIFT, last = (off + len - 1) >> SGUARD_SHIFT;
+            if (GCRECOMP_UNLIKELY(last >= sguard_blocks || ((sguard_bits[b >> 6].load(std::memory_order_relaxed) >> (b & 63)) & 1) ||
+                                  (last != b && ((sguard_bits[last >> 6].load(std::memory_order_relaxed) >> (last & 63)) & 1))))
+                guard_store_slow(off, len);
+        }
+    }
+    // For host code about to write [addr, addr+len) of guest RAM (any mirror).
+    void guard_range(uint32_t addr, uint32_t len) {
+        const uint32_t off = addr & 0x3FFFFFFF;
+        if (len && off < ram_size) guard_store(off, len);
+    }
+
     // Write watch (GCRECOMP_WATCH=0xADDR:LEN[,0xADDR:LEN...], read by init()): every store that overlaps one of the
     // ranges prints a line with the value and the host call chain (see tools/guest-watch.py). A store costs one
     // test of watch_count when nothing is watched.
@@ -565,6 +609,19 @@ RecompiledFunc rel_lookup(uint32_t gc_addr);
 // Run-time base of section `section` of the linked module with id `module_id` (0 when it is not linked). Generated code
 // uses it for relocations against a module other than itself and the DOL.
 uint32_t rel_import_base(uint32_t module_id, uint32_t section);
+
+// Whether the game patch `name` is enabled (generated code asks once per patched place; the first time a patch is enabled,
+// `[patch] name` goes to stderr). The list comes from GCRECOMP_PATCHES=name[,name...] when the variable is set (empty: no patch),
+// else from the game's patches_default(). Patches change the game's behaviour: with neither, none is on.
+bool patch_enabled(const char* name);
+
+// The list used when GCRECOMP_PATCHES is not set (a game that ships a patch as its normal behaviour sets it before it starts:
+// `patches_default("name1,name2")`). Call it before the first patch_enabled().
+void patches_default(const char* list);
+
+// The list in force (GCRECOMP_PATCHES, else the default), and whether `name` is a whole entry of a comma-separated `list`.
+std::string patches_list();
+bool patch_listed(const char* list, const char* name);
 
 // Forget every active module overlapping [addr, addr+size): ICInvalidateRange, the guest rewrote that memory.
 void rel_invalidate_range(uint32_t addr, uint32_t size);
@@ -748,6 +805,9 @@ void register_os_functions();
 // "DVDOpen", "memcpy"). Returns nullptr if the name is not a known OS
 // function. Used by the DOL/symbol-map loader to bind addresses.
 RecompiledFunc lookup_os_func(const char* name);
+// A game's own native replacement for a function the symbol map names (docs/ARCHITECTURE.md): consulted before the runtime's tables, so the game
+// project can serve a routine of its own (a decompressor, say) the way the runtime serves the SDK's. Call it before the first call of the function.
+void register_game_hle(const char* name, RecompiledFunc func);
 
 // Set the root directory for game file access. DVD file operations
 // (DVDOpen, DVDReadPrio, etc.) will resolve game paths relative to this

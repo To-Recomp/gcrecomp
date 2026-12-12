@@ -23,6 +23,7 @@
 #include <pthread.h>
 #endif
 
+#include "gcrecomp/bench.h"
 #include "gcrecomp/hw/gc_hw.h"
 #include "gcrecomp/hw/os_defs.h"
 #include "gcrecomp/interrupts.h"
@@ -50,9 +51,11 @@ struct GThread {
     PPCContext* ctx = nullptr;   // context of the guest code that calls into the scheduler
     uint64_t seq = 0;            // FIFO order among threads of equal priority
     bool waiting = false;        // on a thread queue
+    uint32_t sleep_queue = 0, sleep_lr = 0, sleep_up = 0;   // GCRECOMP_BENCH: where it sleeps (queue, call site, the call site above it)
     bool exited = false;         // moribund
     bool killed = false;         // the host thread must unwind
     bool is_main = false;
+    void* host = nullptr;        // GCRECOMP_BENCH_RIP: a handle of the host thread, for the sampler
     // Start-up data (threads created by OSCreateThread).
     uint32_t func = 0, arg = 0, sp = 0, r2 = 0, r13 = 0;
 };
@@ -74,6 +77,7 @@ struct State {
     int scheduler_disabled = 0;
     int irq_depth = 0;  // > 0 while an interrupt handler (alarm, VI retrace) runs
     bool retrace_armed = false;  // the guest registered a handler for the VI interrupt
+    int64_t dvd_due = INT64_MAX;  // when the queued DVD callbacks should run (dvd_notify), INT64_MAX: none
     std::vector<AlarmRec> alarms;
     int live_hosts = 0;
     std::condition_variable hosts_cv;
@@ -194,6 +198,7 @@ void make_ready(GThread& t) {
 void switch_to(GThread* next) {
     State& s = S();
     s.cur = next;
+    if (bench::g_timing) bench::rip_current(next->host, next->addr);
     s.mem->write32(hw::OS_CURRENT_THREAD, next->addr);
     sync_all();
     next->cv.notify_one();
@@ -207,6 +212,7 @@ void update_deadline() {
     int64_t d = kNoDeadline;
     for (auto& a : s.alarms) d = std::min(d, to_ns(deadline_for(a.fire)));
     if (s.retrace_armed && vi::retrace_timer().started()) d = std::min(d, to_ns(vi::retrace_timer().next()));
+    d = std::min(d, s.dvd_due);
     g_deadline.store(d, std::memory_order_relaxed);
 }
 
@@ -277,6 +283,7 @@ void fire_retrace(Lock& lk) {
     if (!s.retrace_armed || s.irq_depth) return;
     vi::RetraceTimer& timer = vi::retrace_timer();
     if (!timer.take(Clock::now())) return;
+    if (bench::g_timing && bench::frames::retrace_hook) bench::frames::retrace_hook(bench::now_ns());
     Memory* mem = s.mem;
     uint8_t* vi_regs = mem->hw_regs + (vi::kRegBase - Memory::HW_REG_BASE);
     uint8_t* pi_cause = mem->hw_regs + (vi::kPiRegCause - Memory::HW_REG_BASE);
@@ -301,6 +308,16 @@ void fire_retrace(Lock& lk) {
     update_deadline();
 }
 
+// The queued DVD callbacks, when their time has come: run as an interrupt (the drive's), on the running guest thread, with the retrace's rules.
+void fire_dvd(Lock& lk) {
+    State& s = S();
+    if (s.dvd_due == INT64_MAX || s.irq_depth || now_ns() < s.dvd_due) return;
+    s.dvd_due = INT64_MAX;
+    Memory* mem = s.mem;
+    run_interrupt(lk, 0, 0, 0, [] {}, [mem](PPCContext* c) { dvd_run_pending_callbacks(c, mem); });
+    update_deadline();
+}
+
 // Every thread is blocked: wait for the next alarm or retrace (the idle thread of the real OS).
 void idle_wait(Lock& lk, GThread* self) {
     State& s = S();
@@ -316,9 +333,25 @@ void idle_wait(Lock& lk, GThread* self) {
         until = Clock::time_point(std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds(d)));
     }
     const auto idle_start = Clock::now();
+    // GCRECOMP_BENCH: where every sleeping thread sleeps, to be charged this interval once it is over.
+    bench::frames::IdleSite sites[8];
+    int site_count = 0;
+    if (bench::g_timing && bench::frames::idle_sites_hook) {
+        for (const auto& [addr, t] : s.threads)
+            if (t->waiting && site_count < 8) sites[site_count++] = {t->sleep_queue, t->sleep_lr, t->sleep_up};
+    }
+    if (bench::g_timing) bench::g_idle_now.store(true, std::memory_order_relaxed);
     self->cv.wait_until(lk, until, [&] { return self->killed; });
+    if (bench::g_timing) bench::g_idle_now.store(false, std::memory_order_relaxed);
+    if (site_count)
+        bench::frames::idle_sites_hook(sites, site_count,
+                                       uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - idle_start).count()));
     g_idle_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - idle_start).count(),
                         std::memory_order_relaxed);
+    if (bench::g_timing && bench::frames::idle_hook) {
+        const uint64_t to = bench::now_ns();
+        bench::frames::idle_hook(to - uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - idle_start).count()), to);
+    }
     if (self->killed) throw Killed{};
 }
 
@@ -334,6 +367,7 @@ void reschedule(Lock& lk) {
         if (self->killed) throw Killed{};
         if (!runnable(*self) || t_int_enabled) {
             fire_retrace(lk);
+            fire_dvd(lk);
             fire_alarms(lk);
             if (self->killed) throw Killed{};
         }
@@ -358,6 +392,14 @@ void reschedule(Lock& lk) {
 void sleep_on(Lock& lk, uint32_t queue) {
     State& s = S();
     s.cur->waiting = true;
+    if (bench::g_timing && bench::frames::idle_sites_hook && s.cur->ctx) {
+        // The return address of the call into the scheduler, and the one above it (PowerPC EABI: the back chain at 0(r1), the saved LR at 4 of that frame).
+        GThread* c = s.cur;
+        c->sleep_queue = queue;
+        c->sleep_lr = c->ctx->lr;
+        const uint32_t frame = s.mem->read32(c->ctx->r[1]);
+        c->sleep_up = frame ? s.mem->read32(frame + 4) : 0;
+    }
     tq_enqueue(s.mem, queue, s.cur->addr);
     reschedule(lk);
 }
@@ -414,6 +456,10 @@ void init_main(Memory* mem) {
     t->is_main = true;
     t->seq = s.next_seq++;
     s.cur = s.main = t.get();
+    if (bench::g_timing) {
+        t->host = bench::rip_self_handle();
+        bench::rip_current(t->host, t->addr);
+    }
     s.threads[t->addr] = t;
     t_guest = t.get();
 }
@@ -474,6 +520,10 @@ void thread_main(std::shared_ptr<GThread> t) {
             if (t->killed) throw Killed{};
             mem = s.mem;
             t_guest = t.get();
+            if (bench::g_timing) {
+                t->host = bench::rip_self_handle();
+                bench::rip_current(t->host, t->addr);
+            }
             c.r[1] = t->sp;
             c.r[2] = t->r2;
             c.r[13] = t->r13;
@@ -579,6 +629,13 @@ void retrace_arm() {
     Lock lk(S().m);
     S().retrace_armed = true;
     vi::retrace_timer().start(Clock::now());
+    update_deadline();
+}
+
+void dvd_notify(int64_t delay_ns) {
+    Lock lk(S().m);
+    const int64_t due = now_ns() + delay_ns;
+    if (due < S().dvd_due) S().dvd_due = due;
     update_deadline();
 }
 
@@ -770,8 +827,21 @@ void os_suspend_thread(PPCContext* ctx, Memory* mem) {
 
 // OSSleepThread(queue)
 void os_sleep_thread(PPCContext* ctx, Memory* mem) {
+    // GCRECOMP_BENCH: who sleeps on which queue and for how long (the `[wait]` line). The caller is the return address the function that called
+    // OSSleepThread saved in its caller's frame (PowerPC EABI: the back chain at 0(r1), the saved LR at 4 of that frame); for the SDK's
+    // VIWaitForRetrace it is the address after the game's call to it.
+    const bool timed = bench::g_timing && bench::frames::sleep_hook;
+    const uint32_t queue = ctx->r[3];
+    uint32_t caller = 0;
+    uint64_t from = 0;
+    if (timed) {
+        from = bench::now_ns();
+        const uint32_t frame = mem->read32(ctx->r[1]);
+        caller = frame ? mem->read32(frame + 4) : 0;
+    }
     Op op(ctx, mem);
-    sleep_on(op.lk, ctx->r[3]);
+    sleep_on(op.lk, queue);
+    if (timed) bench::frames::sleep_hook(queue, caller, from, bench::now_ns());
 }
 
 // OSWakeupThread(queue): every sleeper of the queue becomes ready.

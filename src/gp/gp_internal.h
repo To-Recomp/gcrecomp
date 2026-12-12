@@ -127,6 +127,10 @@ void stop_pipeline();
 void sync_pipeline();
 // Runs fn(arg) on the render thread after the commands fed so far (at once, on this thread, without a render thread).
 void run_on_render_thread(void (*fn)(void*), void* arg);
+// GXDrawDone. With a parse thread and a GL thread it waits for the parse thread only (the game's promise to itself is that the GPU has read what
+// it wrote, so it may rewrite the data it pointed at: that is the parse stage, which reads guest memory) and queues the copy flush behind the draws;
+// GCRECOMP_DRAWDONE=full waits for the GL thread too, as before. With one render thread, or none, it is the old synchronous flush.
+void draw_done_sync();
 
 // GCRECOMP_GP_STRESS=seed (a test): randomised pauses and spins at the draws of the parse thread and of the GL thread (different streams), to move the
 // threads against each other; the pictures and the vertex hash must not change.
@@ -159,6 +163,10 @@ void draw(const DrawCall& call, const State& state);
 void copy_efb(const CopyRequest& request, const State& state);
 // The game synchronised with the GPU (draw-sync token, draw done): copies kept on the GPU are written to guest memory.
 void flush_copies();
+// Writes the copies kept on the GPU that overlap [addr, addr+len) (physical) into guest memory, ahead of a store to it (the store guard, gp_guard.h).
+void flush_copies_overlapping(uint32_t addr, uint32_t len);
+// Where an EFB copy to a texture (the copy command in `cmd`) writes: false when it writes nothing (empty, or outside RAM).
+bool copy_destination(const State& state, uint32_t cmd, uint32_t* addr, uint32_t* bytes);
 bool pump_events();
 // The render thread's GL context: acquire_context() makes it current on the calling thread, release_context() lets go;
 // idle_tick() runs on the render thread now and then while it has nothing to do (settings that need the GL context).

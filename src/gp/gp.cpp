@@ -6,6 +6,7 @@
 
 #include "gcrecomp/bench.h"
 
+#include "async_stdio.h"
 #include "gp_internal.h"
 #include "gcrecomp/runtime.h"
 #include "gp_record.h"
@@ -23,11 +24,12 @@ std::unique_ptr<settings::Store> g_settings;
 }
 
 bool init(const Config& config) {
+    async_stdio::install();
     reset();
     g_graphics = renderer::init(config.window_width, config.window_height, config.screenshot_dir, config.max_screenshots);
     g_wgp_write = &wgp_write;
     g_gp_sync = [] {
-        if (g_graphics) run_on_render_thread([](void*) { renderer::flush_copies(); }, nullptr);
+        if (g_graphics) draw_done_sync();
     };
     if (g_graphics) {
         std::string data_dir = config.data_dir ? config.data_dir : "";
@@ -64,6 +66,7 @@ void shutdown() {
     }
     g_graphics = false;
     g_settings.reset();
+    async_stdio::drain();
 }
 
 settings::Store* settings_store() { return g_settings.get(); }

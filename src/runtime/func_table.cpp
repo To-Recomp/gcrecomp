@@ -250,10 +250,11 @@ void FuncTable::call(uint32_t gc_addr, PPCContext* ctx, Memory* mem) const {
 
     RecompiledFunc func = lookup(gc_addr);
     if (func) {
-        // Trace indirect calls to understand execution flow
+        // The first indirect calls, to understand the start of the execution flow. Never later: the line and its fflush are a write to the log
+        // file by the running guest thread, which on Windows blocked for milliseconds now and then (a frame that ran long, GCRECOMP_BENCH_RIP).
         static int indirect_count = 0;
         indirect_count++;
-        if (indirect_count <= 20 || (indirect_count % 10000 == 0)) {
+        if (indirect_count <= 20) {
             printf("[Trace] Indirect call #%d -> 0x%08X (LR=0x%08X)\n",
                    indirect_count, gc_addr, ctx->lr);
             fflush(stdout);
