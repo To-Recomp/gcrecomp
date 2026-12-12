@@ -138,22 +138,26 @@ void rip_note_thread() {
     DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_main, 0, FALSE, DUPLICATE_SAME_ACCESS);
 }
 
-void* rip_self_handle() {
+namespace {
+void* self_handle_impl() {
     if (!g_enabled) return nullptr;
     HANDLE h = nullptr;
     DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS);
     return h;
 }
 
-void rip_current(void* host_thread, uint32_t guest_thread) {
+void current_impl(void* host_thread, uint32_t guest_thread) {
     if (!g_enabled) return;
     g_baton.store(static_cast<HANDLE>(host_thread), std::memory_order_relaxed);
     g_baton_guest.store(guest_thread, std::memory_order_relaxed);
 }
+}  // namespace
 
 void rip_start(double threshold_ms) {
     if (g_enabled) return;
     g_enabled = true;
+    g_rip_hooks.self_handle = self_handle_impl;
+    g_rip_hooks.current = current_impl;
     std::thread(sampler, threshold_ms > 0 ? threshold_ms : 10.0).detach();
 }
 
@@ -164,8 +168,6 @@ void rip_start(double threshold_ms) {
 namespace gcrecomp::bench {
 void rip_note_thread() {}
 void rip_start(double) {}
-void* rip_self_handle() { return nullptr; }
-void rip_current(void*, uint32_t) {}
 }  // namespace gcrecomp::bench
 
 #endif
