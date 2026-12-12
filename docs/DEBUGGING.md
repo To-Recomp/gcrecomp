@@ -31,6 +31,10 @@ Switches and tools for finding out why a frame looks wrong. Nothing here needs a
 
 With `GCRECOMP_BENCH=1`, F8 in the game window, or the pad's Back button (Select, View), writes `[mark] t=SECONDS` to the log, on the clock of the `[pace]` and `[frame]` lines. Press it when the game just felt slow; `scripts/marks.py LOG` (tos-recomp) prints, for each mark, what the game and the host were doing in the seconds around it.
 
+## Slow file operations (`[io]`)
+
+With `GCRECOMP_BENCH=1`, a disc file open or read of the guest's thread that takes 20 ms or more is logged: `[io] t=<s> open|read <ms> ms <file> (<bytes> bytes at <offset>)`. The open covers the path resolution (`paths.tsv`, the case-insensitive directory walk) and `fopen`; the read covers `fseek` and `fread`. Compare with a `[frame]` line of the same time to see how much of a long frame was file I/O.
+
 ## Logging does not stall the game (Windows)
 
 stdout and stderr go through a pipe drained by a thread of their own (`src/gp/async_stdio.cpp`). A log line written by the game's thread straight to the launcher's redirected file could take 150-290 ms on the Windows i7 (every `[padin]`, `[mark]`, `[DVD] Open` line was a hitch). On the scripted route it took the late frames from 3.3 % to 0.1-0.2 %. `GCRECOMP_SYNC_STDIO=1` writes directly again. Lines written in the last milliseconds before a crash may be lost.
