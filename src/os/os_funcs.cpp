@@ -27,6 +27,7 @@
 //       SDK calls via a symbol-name lookup table follows this project's design.
 // =============================================================================
 
+#include "gcrecomp/bench.h"
 #include "gcrecomp/runtime.h"
 #include "gcrecomp/interrupts.h"
 #include "gcrecomp/hw/gc_hw.h"
@@ -715,6 +716,23 @@ static void load_path_map(const std::string& root) {
     }
 }
 static std::unordered_map<uint32_t, FILE*> g_open_dvd_files;  // fileinfo addr -> FILE*
+static std::unordered_map<uint32_t, std::string> g_open_dvd_names;  // fileinfo addr -> disc path (for the [io] lines)
+
+// GCRECOMP_BENCH=1: a file operation of the guest's thread that took 20 ms or more is logged as
+//   [io] t=<s> <op> <ms> ms <file> (<bytes> bytes at <offset>)
+// to tell a slow open (path resolution, the host's antivirus) from a slow read (docs/DEBUGGING.md, "Slow file operations").
+struct IoTimer {
+    const char* op;
+    const std::string& file;
+    int64_t bytes, offset;
+    uint64_t start = bench::g_timing ? bench::now_ns() : 0;
+    IoTimer(const char* o, const std::string& f, int64_t b = 0, int64_t off = 0) : op(o), file(f), bytes(b), offset(off) {}
+    ~IoTimer() {
+        if (!bench::g_timing) return;
+        const double ms = double(bench::now_ns() - start) * 1e-6;
+        if (ms >= 20) std::fprintf(stderr, "[io] t=%.3f %s %.0f ms %s (%lld bytes at %lld)\n", double(bench::now_ns() - bench::frames::start_ns()) * 1e-9, op, ms, file.c_str(), (long long)bytes, (long long)offset);
+    }
+};
 static std::mutex g_opened_mu;
 static std::vector<std::string> g_opened_files;  // paths opened since take_opened_disc_files
 
@@ -766,6 +784,8 @@ static std::string resolve_disc_path(const std::string& root, const std::string&
 
 // Opens the disc file `path` for the DVDFileInfo at `info_addr`. Returns false when it does not exist.
 static bool open_disc_file(const char* path, uint32_t info_addr, Memory* mem) {
+    const std::string io_name = path;
+    IoTimer io_timer("open", io_name);
     // Convert game path to host path. Never open root/path first: with renamed files it can be another file
     // (disc "case.bin" and "Case.bin" are told apart by paths.tsv, not by the host).
     std::string host_path = g_game_root + "/" + path;
@@ -791,6 +811,8 @@ static bool open_disc_file(const char* path, uint32_t info_addr, Memory* mem) {
     auto it = g_open_dvd_files.find(info_addr);
     if (it != g_open_dvd_files.end()) fclose(it->second);
     g_open_dvd_files[info_addr] = fp;
+    g_open_dvd_names[info_addr] = io_name;
+    io_timer.bytes = file_size;
 
     rel_note_open(path);
     printf("[DVD] Open: %s (%u bytes)\n", path, file_size);
@@ -863,6 +885,7 @@ static void dvd_close(PPCContext* ctx, Memory* mem) {
     if (it != g_open_dvd_files.end()) {
         fclose(it->second);
         g_open_dvd_files.erase(it);
+        g_open_dvd_names.erase(info_addr);
     }
     ctx->r[3] = 1;
 }
@@ -878,6 +901,9 @@ static void dvd_read_prio(PPCContext* ctx, Memory* mem) {
     auto it = g_open_dvd_files.find(info_addr);
     if (it != g_open_dvd_files.end()) {
         FILE* fp = it->second;
+        static const std::string unknown = "?";
+        const auto name = g_open_dvd_names.find(info_addr);
+        IoTimer io_timer("read", name != g_open_dvd_names.end() ? name->second : unknown, length, offset);
         fseek(fp, offset, SEEK_SET);
 
         mem->guard_range(buf_addr, length > 0 ? (uint32_t)length : 0);
