@@ -31,6 +31,9 @@ struct Config {
     // The game's recomplauncher.json: the settings overlay (To-Recomp/overlay) reads it to know what to show and edit.
     // Null or empty: the TOREC_MANIFEST environment variable, else no overlay.
     const char* manifest = nullptr;
+    // The disc's game id (6 characters, e.g. "GQSFAF"): the cheats are looked up by it. Needed only when the game does not
+    // copy the disc header to the start of RAM; null or empty otherwise.
+    const char* game_id = nullptr;
 };
 
 // Creates the window and GL context and installs the write-gather pipe sink. Returns false when no

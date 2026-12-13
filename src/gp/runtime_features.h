@@ -21,6 +21,8 @@ namespace gcrecomp::gp::features {
 
 // Starts the worker thread (file writes, the video pipe) and installs the memory card hook. `store` outlives it.
 void start(settings::Store& store);
+// The disc's 6-character game id (`GQSFAF`), used when the game has not put it at the start of RAM. Null clears it.
+void set_game_id(const char* id);
 // Stops a recording, finishes the queued writes and joins the worker.
 void stop();
 

@@ -131,6 +131,8 @@ struct State {
     } cheat_set;
 
     std::atomic<bool> restart{false};
+    double logged_speed = 1.0;            // the speed last said on stderr
+    std::set<std::string> logged_cheats;  // the codes whose first application was said
 };
 
 State& S() {
@@ -183,11 +185,13 @@ public:
     void write32(uint32_t a, uint32_t v) override { g_mem.write32(a, v); }
 };
 
+std::string g_disc_id;  // Config::game_id, for games that never copy the disc header to the start of RAM
+
 std::string read_game_id() {
     char id[7] = {};
     for (int i = 0; i < 6; ++i) {
         const uint8_t c = g_mem.read8(0x80000000u + uint32_t(i));
-        if (c < 0x20 || c > 0x7E) return "";  // the game has not written its id yet
+        if (c < 0x20 || c > 0x7E) return g_disc_id;  // nothing in RAM: the id the host gave, if any
         id[i] = char(c);
     }
     return id;
@@ -214,6 +218,11 @@ void rescan_cheats_locked(State& s, const std::string& folder, const std::string
         if (lower(entry.path().extension().string()) == ".ini" && (stem == lower(id) || stem == lower(id.substr(0, 4)))) files.push_back(entry.path());
     }
     std::sort(files.begin(), files.end());
+    static std::string said;  // the id and folder last reported: once per change, not once per scan
+    const std::string where = id + "@" + folder;
+    const bool report = said != where;
+    said = where;
+    if (report) std::fprintf(stderr, "[features] game id %s; cheats folder %s: %zu file(s) for it\n", id.c_str(), folder.c_str(), files.size());
     for (const fs::path& f : files) {
         std::ifstream in(f, std::ios::binary);
         const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -379,6 +388,10 @@ Effects tick(const settings::Values& v, bool overlay_open) {
         if (fast) fx.speed = v.speed.fast;
         else if (slow) fx.speed = v.speed.slow;
     }
+    if (fx.speed != s.logged_speed) {
+        s.logged_speed = fx.speed;
+        std::fprintf(stderr, "[features] speed x%g\n", fx.speed);
+    }
     vi::retrace_timer().set_speed(fx.speed);
     fx.muted = fx.speed != 1.0 && !v.speed.audio;
     fx.free_running = fx.speed > 1.0;
@@ -394,7 +407,10 @@ Effects tick(const settings::Values& v, bool overlay_open) {
         rescan_cheats_locked(s, resolve_dir(v.cheats.folder, s.store ? s.store->data_dir() : "", "cheats"), id);
         GuestBus bus;
         for (const gecko::Code& code : s.cheat_set.codes)
-            if (code.supported && on.count(code.name)) gecko::run(code, bus);
+            if (code.supported && on.count(code.name)) {
+                const int writes = gecko::run(code, bus);
+                if (s.logged_cheats.insert(code.name).second) std::fprintf(stderr, "[features] cheat \"%s\" applied (%d write(s) this frame)\n", code.name.c_str(), writes);
+            }
     }
     return fx;
 }
@@ -472,6 +488,8 @@ std::string cheats_folder() {
 }
 
 std::string game_id() { return read_game_id(); }
+
+void set_game_id(const char* id) { g_disc_id = id ? id : ""; }
 
 std::vector<Cheat> cheats() {
     State& s = S();
