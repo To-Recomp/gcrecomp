@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <type_traits>
 
 #include "toml_edit.h"
 
@@ -73,6 +74,13 @@ Values sanitized(Values v) {
     v.audio.volume = std::clamp(v.audio.volume, 0.0f, 1.0f);
     if (!std::isfinite(v.input.stick_deadzone)) v.input.stick_deadzone = Values{}.input.stick_deadzone;
     v.input.stick_deadzone = std::clamp(v.input.stick_deadzone, 0.0f, 0.5f);
+    const auto finite_or = [](float x, float fallback) { return std::isfinite(x) ? x : fallback; };
+    v.speed.fast = std::clamp(finite_or(v.speed.fast, Values{}.speed.fast), 1.0f, 16.0f);
+    v.speed.slow = std::clamp(finite_or(v.speed.slow, Values{}.speed.slow), 0.05f, 1.0f);
+    if (!std::isfinite(v.play.seconds) || v.play.seconds < 0) v.play.seconds = 0;
+    v.capture.video_crf = std::clamp(v.capture.video_crf, 0, 51);
+    v.memory_card.copies = std::clamp(v.memory_card.copies, 0, 100);
+    if (v.capture.ffmpeg.empty()) v.capture.ffmpeg = Values{}.capture.ffmpeg;
     if (!is_glyph_family(v.input.glyphs)) v.input.glyphs = Values{}.input.glyphs;
     return v;
 }
@@ -109,6 +117,33 @@ bool Store::load(Values& out) const {
         read_key(doc, "settings.toml", "audio", "volume", [](auto& d, auto& t, auto k) { return d.get_number(t, k); }, volume);
         v.audio.volume = float(volume);
         read_key(doc, "settings.toml", "audio", "device", [](auto& d, auto& t, auto k) { return d.get_string(t, k); }, v.audio.device);
+        const auto num = [](auto& d, auto& t, auto k) { return d.get_number(t, k); };
+        const auto str = [](auto& d, auto& t, auto k) { return d.get_string(t, k); };
+        const auto flag = [](auto& d, auto& t, auto k) { return d.get_bool(t, k); };
+        const auto number_into = [&](const char* table, const char* key, auto& out) {
+            double x = double(out);
+            read_key(doc, "settings.toml", table, key, num, x);
+            out = static_cast<std::remove_reference_t<decltype(out)>>(x);
+        };
+        number_into("speed", "fast", v.speed.fast);
+        number_into("speed", "slow", v.speed.slow);
+        read_key(doc, "settings.toml", "speed", "audio", flag, v.speed.audio);
+        read_key(doc, "settings.toml", "speed", "fast_key", str, v.speed.fast_key);
+        read_key(doc, "settings.toml", "speed", "slow_key", str, v.speed.slow_key);
+        read_key(doc, "settings.toml", "speed", "fast_pad", str, v.speed.fast_pad);
+        read_key(doc, "settings.toml", "speed", "slow_pad", str, v.speed.slow_pad);
+        read_key(doc, "settings.toml", "capture", "screenshot_key", str, v.capture.screenshot_key);
+        read_key(doc, "settings.toml", "capture", "video_key", str, v.capture.video_key);
+        read_key(doc, "settings.toml", "capture", "screenshot_dir", str, v.capture.screenshot_dir);
+        read_key(doc, "settings.toml", "capture", "video_dir", str, v.capture.video_dir);
+        read_key(doc, "settings.toml", "capture", "ffmpeg", str, v.capture.ffmpeg);
+        number_into("capture", "video_crf", v.capture.video_crf);
+        number_into("memory_card", "copies", v.memory_card.copies);
+        read_key(doc, "settings.toml", "memory_card", "import_dir", str, v.memory_card.import_dir);
+        read_key(doc, "settings.toml", "memory_card", "export_dir", str, v.memory_card.export_dir);
+        read_key(doc, "settings.toml", "cheats", "folder", str, v.cheats.folder);
+        read_key(doc, "settings.toml", "cheats", "enabled", str, v.cheats.enabled);
+        number_into("play", "seconds", v.play.seconds);
     }
     text.clear();
     if (read_text_file(input_path(), text)) {
