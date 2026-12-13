@@ -811,4 +811,55 @@ bool take_overlay_request() {
     g_overlay_request = false;
     return requested;
 }
+
+std::vector<int> parse_key_names(const std::string& joined) {
+    std::vector<int> out;
+    size_t from = 0;
+    while (from <= joined.size()) {
+        size_t to = joined.find('|', from);
+        if (to == std::string::npos) to = joined.size();
+        const std::string name = joined.substr(from, to - from);
+        from = to + 1;
+        if (name.empty()) continue;
+        const SDL_Scancode sc = SDL_GetScancodeFromName(name.c_str());
+        if (sc != SDL_SCANCODE_UNKNOWN) out.push_back(int(sc));
+    }
+    return out;
+}
+
+std::vector<int> parse_pad_names(const std::string& joined) {
+    std::vector<int> out;
+    size_t from = 0;
+    while (from <= joined.size()) {
+        size_t to = joined.find('|', from);
+        if (to == std::string::npos) to = joined.size();
+        GamepadInput in;
+        if (parse_gamepad_input(joined.substr(from, to - from), in)) out.push_back(int(in));
+        from = to + 1;
+    }
+    return out;
+}
+
+bool any_key_down(const std::vector<int>& scancodes) {
+    if (scancodes.empty()) return false;
+    int count = 0;
+    const bool* keys = SDL_GetKeyboardState(&count);
+    for (const int sc : scancodes)
+        if (keys && sc >= 0 && sc < count && keys[sc]) return true;
+    return false;
+}
+
+bool any_pad_input_down(const std::vector<int>& inputs) {
+    if (inputs.empty()) return false;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    for (const Device& d : g_gamepads) {
+        const GamepadSnapshot snapshot = read_gamepad(d.pad);
+        for (const int in : inputs)
+            if (gamepad_value(GamepadInput(in), snapshot) >= 16384) return true;
+    }
+    return false;
+}
+
+bool request_diagnostic_bundle(const std::string& name) { return diag::g_trigger.request(name); }
+
 }  // namespace gcrecomp::gp::input

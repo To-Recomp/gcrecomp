@@ -39,6 +39,7 @@
 #include "gcrecomp/audio/audio_sink.h"
 #include "gcrecomp/gp/bindings.h"
 #include "gp_guard.h"
+#include "runtime_features.h"
 #include "overlay_glue.h"
 #include "window_thread.h"
 #include "card_image.h"
@@ -108,11 +109,14 @@ uint64_t g_frame_gl_first_ns = 0;  // the first draw of the frame in progress (G
 uint64_t g_presented = 0;  // frames presented, counted by the thread that draws (the parser's g_frames may be ahead of it)
 bool g_closed = false;
 std::mutex g_overlay_mutex;                 // the overlay (Dear ImGui) is fed events by the window thread and drawn by the render thread
+std::atomic<bool> g_free_running{false};   // fast-forward: V-Sync would hold the game back to the refresh rate
+std::atomic<bool> g_speed_muted{false};    // another speed with the sound off (settings speed/audio)
 std::atomic<int> g_want_swap{-1};           // the swap interval the settings ask for (applied by whoever owns the GL context)
 int g_have_swap = 0;                        // the one set
 settings::Store* g_store = nullptr;
 settings::Values g_applied;                 // the settings last applied to the window and the sink
 bool g_applied_valid = false;
+bool g_applied_muted = false;
 audio::AudioSink* g_audio_target = nullptr;  // the sink the audio settings were last applied to
 std::atomic<settings::Aspect> g_aspect{settings::Aspect::Stretch};  // without settings (tests, tools) the picture fills the window, as it always did
 bool g_overlay_was_visible = false;
@@ -1628,11 +1632,13 @@ void write_screenshot() {
     const std::vector<std::string> requested = input::take_shot_requests();
     const bool periodic = presented++ % every == 0 && g_shot_dir && !(g_shot_max && g_shot_count >= g_shot_max);
     const bool sig = input::wants_signature();
-    if (!periodic && requested.empty() && !sig) {
+    const bool capture = features::wants_frame();  // a screenshot or a recording of the player's (features.h)
+    if (!periodic && requested.empty() && !sig && !capture) {
         input::notify_frame(nullptr);
         return;
     }
     const std::vector<uint8_t> px = read_window_rgb();
+    if (capture) features::on_frame(px.data(), g_window_w, g_window_h);
     if (sig) {
         const input::FrameSignature s = input::frame_signature(px.data(), g_window_w, g_window_h);
         input::notify_frame(&s);
@@ -2107,6 +2113,7 @@ void shutdown() {
     g_mem.read_guard_hook = nullptr;
     g_mem.guard_count = 0;
     print_feature_use();
+    features::stop();
     overlay_glue::stop();
     if (g_context) SDL_GL_DestroyContext(g_context);
     g_context = nullptr;
@@ -3002,18 +3009,20 @@ static void apply_settings() {
     g_aspect = v.video.aspect;
     input::set_stick_deadzone(v.input.stick_deadzone);
     audio::AudioSink* sink = ai_hle_sink();
-    if (sink && (sink != g_audio_target || !g_applied_valid || v.audio != g_applied.audio)) {
-        sink->set_volume(v.audio.volume * v.audio.volume);  // the slider is perceptual: the gain is its square
+    const bool muted = g_speed_muted.load();
+    if (sink && (sink != g_audio_target || !g_applied_valid || v.audio != g_applied.audio || muted != g_applied_muted)) {
+        sink->set_volume(muted ? 0.0f : v.audio.volume * v.audio.volume);  // the slider is perceptual: the gain is its square
         if (sink != g_audio_target || !g_applied_valid || v.audio.device != g_applied.audio.device) sink->set_device(v.audio.device);
         g_audio_target = sink;
     }
     g_applied = v;
+    g_applied_muted = muted;
     g_applied_valid = true;
 }
 
 // The swap interval the settings ask for, set by the thread that owns the GL context.
 static void apply_swap_interval() {
-    const int want = g_want_swap.load();
+    const int want = g_free_running.load() ? 0 : g_want_swap.load();
     if (want >= 0 && want != g_have_swap) {
         SDL_GL_SetSwapInterval(want);
         g_have_swap = want;
@@ -3037,6 +3046,7 @@ void idle_tick() {
 void attach_settings(settings::Store& store, const char* manifest) {
     g_store = &store;
     overlay_glue::start(g_window, store, manifest ? manifest : "");
+    features::start(store);
     apply_settings();
 }
 
@@ -3049,6 +3059,7 @@ bool pump_events() {
             taken = overlay_glue::process_event(e);
         }
         if (taken) return;  // the overlay is open: the game's input does not see it
+        features::handle_event(e);
         input::handle_event(e);
     });
     input::update();
@@ -3067,8 +3078,12 @@ bool pump_events() {
             if (visible && !g_overlay_was_visible) input::reload_bindings();
         }
         g_overlay_was_visible = visible;
+        // Speed keys, cheats; the sound and the V-Sync follow the speed.
+        const features::Effects fx = features::tick(g_store->values(), visible);
+        g_free_running = fx.free_running;
+        const bool was_muted = g_speed_muted.exchange(fx.muted);
         // The audio sink appears when the game first uses it: apply its settings then, not only when they change.
-        if (g_store->values() != g_applied || (ai_hle_sink() && ai_hle_sink() != g_audio_target)) apply_settings();
+        if (g_store->values() != g_applied || (ai_hle_sink() && ai_hle_sink() != g_audio_target) || was_muted != fx.muted) apply_settings();
         if (quit) g_closed = true;
     }
     return !g_closed;

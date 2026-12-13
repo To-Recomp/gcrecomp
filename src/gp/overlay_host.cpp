@@ -1,17 +1,25 @@
 // SPDX-License-Identifier: MIT
 //
 // The settings overlay's host for the GameCube runtime: lists the devices, captures a key or a button for a rebinding,
-// suspends the pad while the menu is open, and re-reads the files the runtime applies live when the overlay writes
-// one. The overlay itself (To-Recomp/overlay) is console-agnostic and knows nothing of the GameCube.
+// suspends the pad while the menu is open, re-reads the files the runtime applies live when the overlay writes one, and
+// fills the pages only the runtime can (capture, memory card, cheats, help) from features.h and card_tools.h. The overlay
+// itself (To-Recomp/overlay) is console-agnostic and knows nothing of the GameCube; every option these pages show is a
+// setting of the manifest, so the rows here only describe state and start actions.
 #include "overlay_glue.h"
 
 #include <SDL3/SDL.h>
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 
+#include "card_tools.h"
+#include "diag.h"
+#include "runtime_features.h"
 #include "gcrecomp/audio/audio_sink.h"
 #include "gcrecomp/gp/bindings.h"
 #include "torecomp/overlay/overlay.h"
@@ -20,11 +28,80 @@ namespace gcrecomp::gp::overlay_glue {
 namespace {
 
 namespace ov = torecomp::overlay;
+namespace fs = std::filesystem;
+using Row = ov::HostRow;
+using Kind = ov::HostRow::Kind;
+
+std::string toml_quote(const std::string& s) {
+    std::string out = "\"";
+    for (const char c : s) {
+        if (c == '"' || c == '\\') out += '\\';
+        out += c;
+    }
+    return out + "\"";
+}
+
+std::string format_time(std::time_t t) {
+    char buf[40];
+    std::tm tm{};
+#ifdef _WIN32
+    localtime_s(&tm, &t);
+#else
+    localtime_r(&t, &tm);
+#endif
+    std::strftime(buf, sizeof buf, "%Y-%m-%d %H:%M", &tm);
+    return buf;
+}
+
+std::string format_duration(double seconds) {
+    const long total = long(seconds);
+    char buf[48];
+    std::snprintf(buf, sizeof buf, "%ld h %02ld", total / 3600, total / 60 % 60);
+    return buf;
+}
 
 class GameCubeHost final : public ov::Host {
 public:
     explicit GameCubeHost(settings::Store& store) : store_(store) {}
 
+    ov::Overlay* overlay = nullptr;  // set once the overlay exists: the rows that keep state write through its Instance
+
+    // ---- the pages -------------------------------------------------------------------------------------------------
+    std::vector<std::string> pages() override { return {"capture", "memory-card", "cheats", "help"}; }
+
+    std::vector<ov::HostSection> sections(const std::string& page) override {
+        if (page == "capture") return capture_page();
+        if (page == "memory-card") return card_page();
+        if (page == "cheats") return cheats_page();
+        if (page == "help") return help_page();
+        return {};
+    }
+
+    void row_event(const std::string& page, const std::string& row, int value) override {
+        namespace f = features;
+        if (page == "capture") {
+            if (row == "shot") f::request_screenshot();
+            else if (row == "video") f::toggle_recording();
+        } else if (page == "memory-card") {
+            card_event(row);
+        } else if (page == "cheats") {
+            if (row.rfind("cheat:", 0) == 0) set_cheat(row.substr(6), value != 0);
+        } else if (page == "help") {
+            if (row == "bug") {
+                input::request_diagnostic_bundle("report");
+                note_ = fr() ? "Rapport demandé : la prochaine image est enregistrée dans " + diag::output_dir()
+                             : "Report asked for: the next frame is recorded in " + diag::output_dir();
+            }
+        }
+    }
+
+    bool can_restart() override { return features::can_restart(); }
+    void restart() override {
+        features::request_restart();
+        quit_ = true;
+    }
+
+    // ---- devices and the rest of the Host --------------------------------------------------------------------------
     std::vector<std::string> list(const std::string& name) override {
         if (name == "audio.devices") return audio::list_playback_devices();
         if (name == "gamepads") return input::connected_gamepads();
@@ -45,10 +122,231 @@ public:
     bool take_toggle_request() override { return input::take_overlay_request(); }
     void quit() override { quit_ = true; }
 
+    // Once a minute the play time goes to settings.toml, where the Help page and the next run read it.
+    void tick() {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last_play_write_ < std::chrono::seconds(60) || !overlay) return;
+        last_play_write_ = now;
+        char text[32];
+        std::snprintf(text, sizeof text, "%.0f", features::play_seconds());
+        std::string error;
+        overlay->instance().set_raw("main", "play/seconds", text, error);
+    }
+
     bool quit_ = false;
 
 private:
+    bool fr() const {
+        if (!overlay) return false;
+        const auto language = overlay->instance().raw("main", "overlay/language");
+        return language && *language == "\"fr\"";
+    }
+    // The runtime's own rows are in the overlay's language: English or French.
+    std::string T(const char* en, const char* french) const { return fr() ? french : en; }
+
+    Row info(std::string id, std::string label, std::string value, std::string help = {}) const {
+        Row r;
+        r.kind = Kind::Info;
+        r.id = std::move(id), r.label = std::move(label), r.value = std::move(value), r.help = std::move(help);
+        return r;
+    }
+    Row buttons(std::string id, std::string label, std::vector<std::string> names, std::string help = {}, std::string value = {}) const {
+        Row r;
+        r.kind = Kind::Buttons;
+        r.id = std::move(id), r.label = std::move(label), r.buttons = std::move(names), r.help = std::move(help), r.value = std::move(value);
+        return r;
+    }
+
+    // ---- capture ---------------------------------------------------------------------------------------------------
+    std::vector<ov::HostSection> capture_page() {
+        const features::CaptureStatus c = features::capture_status();
+        const settings::Values v = store_.values();
+        ov::HostSection take;
+        take.title = T("Take a capture", "Faire une capture");
+        take.first = true;  // what the player comes for, above the keys and folders
+        take.rows.push_back(buttons("shot", T("Screenshot", "Capture d'écran"), {T("Take", "Prendre")}, c.screenshot_dir, v.capture.screenshot_key));
+        take.rows.push_back(buttons("video", T("Video recording", "Enregistrement vidéo"), {c.recording ? T("Stop", "Arrêter") : T("Start", "Démarrer")},
+                                    c.video_dir, v.capture.video_key));
+        if (!c.message.empty()) take.rows.push_back(info("message", T("Last capture", "Dernière capture"), c.message));
+        take.note = T("The sound is not recorded. Folders, keys, quality and the ffmpeg program are set above.",
+                      "Le son n'est pas enregistré. Les dossiers, les touches, la qualité et le programme ffmpeg se règlent plus haut.");
+        return {take};
+    }
+
+    // ---- memory card -----------------------------------------------------------------------------------------------
+    struct CardCache {
+        std::chrono::steady_clock::time_point at{};
+        std::string path;
+        card_tools::Summary summary;
+    } card_cache_;
+
+    const card_tools::Summary& card_summary(const std::string& path) {
+        const auto now = std::chrono::steady_clock::now();
+        if (card_cache_.path != path || now - card_cache_.at > std::chrono::seconds(2)) {
+            card_cache_.summary = card_tools::summarize(path);
+            card_cache_.path = path;
+            card_cache_.at = now;
+        }
+        return card_cache_.summary;
+    }
+
+    std::string import_dir() const { return features::resolve_dir(store_.values().memory_card.import_dir, store_.data_dir(), "import"); }
+    std::string export_dir() const { return features::resolve_dir(store_.values().memory_card.export_dir, store_.data_dir(), "export"); }
+    std::string backup_dir() const { return features::resolve_dir("", store_.data_dir(), "backups"); }
+
+    std::vector<ov::HostSection> card_page() {
+        std::vector<ov::HostSection> out;
+        const std::string path = card_image_path();
+        if (path.empty()) {
+            ov::HostSection none;
+            none.note = T("This game has no memory card file: nothing to show.", "Ce jeu n'a pas de fichier de carte mémoire : rien à afficher.");
+            return {none};
+        }
+        const card_tools::Summary& s = card_summary(path);
+        ov::HostSection card;
+        card.title = T("Memory card, slot A", "Carte mémoire du port A");
+        std::string state;
+        if (!s.ok) state = s.error;
+        else if (!s.formatted) state = T("not formatted", "non formatée");
+        else state = T("formatted", "formatée") + std::string(" · ") + std::to_string(s.saves.size()) + " " + T("save(s)", "sauvegarde(s)") + " · " +
+                     std::to_string(s.free_blocks) + " " + T("free blocks", "blocs libres");
+        card.rows.push_back(info("card", T("Card", "Carte"), state, path));
+        card.rows.push_back(buttons("export-card", T("Whole card (Dolphin .raw)", "Carte complète (Dolphin .raw)"), {T("Export", "Exporter")},
+                                    T("In the export folder, in Dolphin's .raw format.", "Dans le dossier d'export, au format Dolphin .raw.")));
+        if (!note_.empty()) card.rows.push_back(info("last", T("Last action", "Dernière action"), note_));
+        out.push_back(std::move(card));
+
+        if (s.ok && !s.saves.empty()) {
+            ov::HostSection saves;
+            saves.title = T("Saves on the card", "Sauvegardes de la carte");
+            for (const card_tools::Save& save : s.saves) {
+                const std::time_t unix_time = std::time_t(save.time) + 946684800;  // the card counts from 2000-01-01
+                saves.rows.push_back(buttons("save:" + std::to_string(save.file_no), save.name, {T("Export .gci", "Exporter .gci")},
+                                             save.game_code + " · " + std::to_string(save.blocks) + " " + T("blocks", "blocs") + " · " + format_time(unix_time)));
+            }
+            saves.note = T("A save is exported to the export folder as a .gci file.", "Une sauvegarde est exportée dans le dossier d'export, en fichier .gci.");
+            out.push_back(std::move(saves));
+        }
+
+        ov::HostSection import;
+        import.title = T("Import saves", "Importer des sauvegardes");
+        int waiting = 0;
+        std::error_code ec;
+        for (const auto& entry : fs::directory_iterator(import_dir(), ec)) {
+            std::string ext = entry.path().extension().string();
+            for (char& c : ext) c = char(std::tolower(static_cast<unsigned char>(c)));
+            if (ext == ".gci") ++waiting;
+        }
+        import.rows.push_back(info("waiting", T("Waiting in the import folder", "En attente dans le dossier d'import"),
+                                   waiting ? std::to_string(waiting) + " .gci" : T("none", "aucun"), import_dir()));
+        import.note = T("The .gci files of the import folder are put on the card at the next start.",
+                        "Les fichiers .gci du dossier d'import sont mis sur la carte au prochain démarrage.");
+        out.push_back(std::move(import));
+
+        ov::HostSection backups;
+        backups.title = T("Card backups", "Sauvegardes de la carte");
+        const auto list = card_tools::list_backups(backup_dir());
+        for (size_t i = 0; i < list.size() && i < 8; ++i) {
+            const std::string when = format_time(std::time_t(list[i].modified));
+            backups.rows.push_back(buttons("restore:" + std::to_string(i), when, {T("Restore", "Restaurer")}, list[i].name));
+            backups.rows.back().confirm = true;
+        }
+        backups.note = card_tools::restore_scheduled(path)
+                           ? T("A restore is waiting: the card is replaced at the next start.", "Une restauration est en attente : la carte sera remplacée au prochain démarrage.")
+                           : list.empty() ? T("No copy yet: one is made at every start (Copies kept, above).", "Aucune copie : une est faite à chaque démarrage (Copies conservées, plus haut).")
+                                          : T("A restore replaces the card at the next start; the card as it is now is copied first.",
+                                              "Une restauration remplace la carte au prochain démarrage ; la carte actuelle est d'abord copiée.");
+        out.push_back(std::move(backups));
+        return out;
+    }
+
+    void card_event(const std::string& row) {
+        const std::string path = card_image_path();
+        std::string made, error;
+        if (path.empty()) return;
+        if (row == "export-card") {
+            note_ = card_tools::export_card(path, export_dir(), made, error) ? T("Exported: ", "Exporté : ") + made : error;
+        } else if (row.rfind("save:", 0) == 0) {
+            note_ = card_tools::export_save(path, std::atoi(row.c_str() + 5), export_dir(), made, error) ? T("Exported: ", "Exporté : ") + made : error;
+        } else if (row.rfind("restore:", 0) == 0) {
+            const auto list = card_tools::list_backups(backup_dir());
+            const size_t i = size_t(std::atoi(row.c_str() + 8));
+            if (i < list.size())
+                note_ = card_tools::schedule_restore(list[i].path, path, error) ? T("The card is restored at the next start.", "La carte sera restaurée au prochain démarrage.") : error;
+        }
+    }
+
+    // ---- cheats ----------------------------------------------------------------------------------------------------
+    std::vector<ov::HostSection> cheats_page() {
+        std::vector<ov::HostSection> out;
+        const std::vector<features::Cheat> cheats = features::cheats();
+        ov::HostSection codes;
+        codes.title = T("Codes for this game", "Codes de ce jeu");
+        for (const features::Cheat& c : cheats) {
+            Row r;
+            r.kind = Kind::Toggle;
+            r.id = "cheat:" + c.name;
+            r.label = c.name;
+            r.on = c.enabled;
+            r.enabled = c.supported;
+            r.help = !c.supported ? (c.bad_type.empty() ? T("Not supported: the code is cut short", "Non pris en charge : le code est tronqué")
+                                                       : T("Not supported: code type ", "Non pris en charge : type de code ") + c.bad_type) : c.author.empty() ? c.note : (c.note.empty() ? c.author : c.author + " · " + c.note);
+            codes.rows.push_back(std::move(r));
+        }
+        const std::string id = features::game_id();
+        if (codes.rows.empty()) {
+            codes.note = id.empty() ? T("The game has not started yet.", "Le jeu n'a pas encore démarré.")
+                                    : T("No code for this game. Put its INI file (", "Aucun code pour ce jeu. Mettez son fichier INI (") + id + T(".ini, Dolphin's format) in ", ".ini, au format Dolphin) dans ") + features::cheats_folder();
+        } else {
+            codes.note = T("Codes are applied once per frame while they are on. Folder: ", "Les codes sont appliqués à chaque image tant qu'ils sont activés. Dossier : ") + features::cheats_folder();
+        }
+        out.push_back(std::move(codes));
+        return out;
+    }
+
+    void set_cheat(const std::string& name, bool on) {
+        if (!overlay) return;
+        std::vector<std::string> names = gecko_names();
+        names.erase(std::remove(names.begin(), names.end(), name), names.end());
+        if (on) names.push_back(name);
+        std::string joined;
+        for (const std::string& n : names) joined += (joined.empty() ? "" : "|") + n;
+        std::string error;
+        if (overlay->instance().set_raw("main", "cheats/enabled", toml_quote(joined), error)) store_.reload();
+        else note_ = error;
+    }
+
+    std::vector<std::string> gecko_names() const {
+        std::vector<std::string> out;
+        const std::string joined = store_.values().cheats.enabled;
+        for (size_t from = 0; from <= joined.size();) {
+            size_t to = joined.find('|', from);
+            if (to == std::string::npos) to = joined.size();
+            if (to > from) out.push_back(joined.substr(from, to - from));
+            from = to + 1;
+        }
+        return out;
+    }
+
+    // ---- help ------------------------------------------------------------------------------------------------------
+    std::vector<ov::HostSection> help_page() {
+        ov::HostSection about;
+        about.title = T("About and play time", "À propos et temps de jeu");
+        about.rows.push_back(info("time", T("Play time", "Temps de jeu"), format_duration(features::play_seconds())));
+        about.rows.push_back(info("data", T("Data folder", "Dossier de données"), store_.data_dir().empty() ? "-" : store_.data_dir()));
+        const std::string id = features::game_id();
+        if (!id.empty()) about.rows.push_back(info("id", T("Game id", "Identifiant du jeu"), id));
+        ov::HostSection report;
+        report.title = T("Bug report", "Rapport de bug");
+        report.rows.push_back(buttons("bug", T("Diagnostic bundle", "Rapport de diagnostic"), {T("Create", "Créer")},
+                                      T("Records the next frame with the state of the renderer, like F10.", "Enregistre la prochaine image et l'état du moteur de rendu, comme F10.")));
+        if (!note_.empty()) report.rows.push_back(info("last", T("Last action", "Dernière action"), note_));
+        return {about, report};
+    }
+
     settings::Store& store_;
+    std::string note_;
+    std::chrono::steady_clock::time_point last_play_write_ = std::chrono::steady_clock::now();
 };
 
 std::unique_ptr<GameCubeHost> g_host;
@@ -77,17 +375,21 @@ bool start(SDL_Window* window, settings::Store& store, const std::string& manife
         g_host.reset();
         return false;
     }
+    g_host->overlay = g_overlay.get();
     return true;
 }
 
 void stop() {
+    if (g_host) g_host->overlay = nullptr;
     g_overlay.reset();
     g_host.reset();
 }
 
 bool process_event(const SDL_Event& event) { return g_overlay && g_overlay->process_event(event); }
 void draw(int window_w, int window_h, double game_fps) {
-    if (g_overlay) g_overlay->draw(window_w, window_h, game_fps);
+    if (!g_overlay) return;
+    g_host->tick();
+    g_overlay->draw(window_w, window_h, game_fps);
 }
 bool visible() { return g_overlay && g_overlay->visible(); }
 bool quit_requested() { return g_host && g_host->quit_ || (g_overlay && g_overlay->quit_requested()); }

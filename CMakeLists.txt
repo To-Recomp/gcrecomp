@@ -59,6 +59,7 @@ if(GCRECOMP_BUILD_RUNTIME)
         src/os/dsp_interface.cpp
         src/os/card_image.cpp
         src/os/card_funcs.cpp
+        src/os/card_tools.cpp
         src/os/dvd_funcs.cpp
         src/os/gx_funcs.cpp
         src/os/pad_funcs.cpp
@@ -178,6 +179,10 @@ if(GCRECOMP_BUILD_RUNTIME)
             src/gp/gp_decode.cpp
             src/gp/diag.cpp
             src/gp/gp_record.cpp
+            src/gp/png.cpp
+            src/gp/gecko.cpp
+            src/gp/ffmpeg_cmd.cpp
+            src/gp/runtime_features.cpp
             src/settings/settings.cpp
             src/settings/toml_edit.cpp
         )
@@ -231,6 +236,10 @@ if(GCRECOMP_BUILD_RUNTIME)
             add_executable(gp_render_check tests/gp_render_check.cpp)
             target_include_directories(gp_render_check PRIVATE src/gp)
             target_link_libraries(gp_render_check PRIVATE gcrecomp_gp gcrecomp_runtime)
+            # The capture keys on a real window: SDL_VIDEO_DRIVER=offscreen ./features_check (not run by ctest; needs ffmpeg for the video part).
+            add_executable(features_check tests/features_check.cpp)
+            target_include_directories(features_check PRIVATE src/gp src/os)
+            target_link_libraries(features_check PRIVATE gcrecomp_gp gcrecomp_runtime)
             # The vertex shader's transform against the parser's (GCRECOMP_GPU_XFORM): SDL_VIDEO_DRIVER=offscreen ./gp_xform_check (not run by ctest).
             add_executable(gp_xform_check tests/gp_xform_check.cpp)
             target_include_directories(gp_xform_check PRIVATE src/gp)
@@ -443,6 +452,19 @@ if(GCRECOMP_BUILD_TESTS)
     add_executable(card_image_test tests/card_image_test.cpp src/os/card_image.cpp)
     target_include_directories(card_image_test PRIVATE src/os)
     add_test(NAME card_image COMMAND card_image_test)
+    add_executable(card_tools_test tests/card_tools_test.cpp src/os/card_tools.cpp src/os/card_image.cpp)
+    target_include_directories(card_tools_test PRIVATE src/os)
+    add_test(NAME card_tools COMMAND card_tools_test)
+    # The pure parts of the player features (docs/FEATURES.md): no window, no game.
+    add_executable(png_test tests/png_test.cpp src/gp/png.cpp)
+    target_include_directories(png_test PRIVATE src/gp)
+    add_test(NAME png COMMAND png_test)
+    add_executable(gecko_test tests/gecko_test.cpp src/gp/gecko.cpp)
+    target_include_directories(gecko_test PRIVATE src/gp)
+    add_test(NAME gecko COMMAND gecko_test)
+    add_executable(ffmpeg_cmd_test tests/ffmpeg_cmd_test.cpp src/gp/ffmpeg_cmd.cpp)
+    target_include_directories(ffmpeg_cmd_test PRIVATE src/gp)
+    add_test(NAME ffmpeg_cmd COMMAND ffmpeg_cmd_test)
     add_executable(card_gci tools/card_gci.cpp src/os/card_image.cpp)
     target_include_directories(card_gci PRIVATE src/os)
     find_package(Python3 COMPONENTS Interpreter)

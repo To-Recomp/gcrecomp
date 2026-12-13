@@ -22,9 +22,11 @@ The runtime applies these keys live (the settings overlay and the launcher write
 | `[video]` | `fullscreen` | bool | `false` | full screen or a window (`RECOMPLAUNCHER_MODE=bigpicture` forces full screen for one run, not saved) |
 | `[video]` | `vsync` | bool | `true` | wait for the screen's refresh (never during a `GCRECOMP_BENCH` run) |
 | `[video]` | `aspect` | `"fit"` \| `"stretch"` \| `"wide16x9"` \| `"wide21x9"` | `"fit"` | `fit`: 4:3 with bars; `stretch`: fills the window; the others stretch the 4:3 picture into the largest box of that shape |
-| `[video]` | `stats` | `"off"` \| `"fps"` | `"off"` | frame-rate counter (drawn by the overlay) |
+| `[video]` | `stats` | `"off"` \| `"fps"` \| `"detailed"` | `"off"` | frame rate, or frame rate with frame time and 1 % low (drawn by the overlay) |
 | `[audio]` | `volume` | float 0..1 | `1.0` | the perceived volume: the gain is its square |
 | `[audio]` | `device` | string | `""` | playback device name; empty = the system's default |
+
+The speed, capture, memory card, cheats and play-time keys (`[speed]`, `[capture]`, `[memory_card]`, `[cheats]`, `[play]`) are in [FEATURES.md](FEATURES.md). The overlay's own keys (`[overlay] language` and `scale`) are in its `docs/MANIFEST.md`.
 
 `input.toml`:
 
