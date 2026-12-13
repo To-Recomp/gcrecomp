@@ -81,6 +81,12 @@ static void test_store() {
     CHECK(got.audio.volume == 0.4f && got.audio.device == "USB");
     CHECK(got.input.glyphs == "Nintendo" && got.input.stick_deadzone == 0.2f);
 
+    // The overlay's statistics modes: off, fps and detailed read and write back by name; anything else is refused.
+    Stats mode = Stats::Off;
+    CHECK(parse_stats("detailed", mode) && mode == Stats::Detailed && std::string(stats_name(mode)) == "detailed");
+    CHECK(parse_stats("fps", mode) && mode == Stats::Fps && std::string(stats_name(mode)) == "fps");
+    CHECK(!parse_stats("full", mode) && mode == Stats::Fps);
+
     // Values nobody should write are repaired key by key, the rest is kept.
     TempDir bad;
     spit(bad.path / "settings.toml", "[video]\naspect = \"cinema\"\nvsync = false\n[audio]\nvolume = 7\n");

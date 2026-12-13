@@ -22,7 +22,7 @@ enum class Aspect : uint8_t {
     Wide21x9,  // the same for 21:9
 };
 
-enum class Stats : uint8_t { Off, Fps };
+enum class Stats : uint8_t { Off, Fps, Detailed };
 
 struct Values {
     struct Video {
@@ -48,7 +48,7 @@ struct Values {
 // Names used in the files.
 const char* aspect_name(Aspect a);                // "fit", "stretch", "wide16x9", "wide21x9"
 bool parse_aspect(const std::string& s, Aspect& out);
-const char* stats_name(Stats s);                  // "off", "fps"
+const char* stats_name(Stats s);                  // "off", "fps", "detailed"
 bool parse_stats(const std::string& s, Stats& out);
 bool is_glyph_family(const std::string& s);       // GameCube, Xbox, Nintendo, PlayStation
 const char* const* glyph_families(int& count);    // the four names, in menu order
