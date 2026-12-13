@@ -49,11 +49,12 @@ bool parse_aspect(const std::string& s, Aspect& out) {
     return false;
 }
 
-const char* stats_name(Stats s) { return s == Stats::Fps ? "fps" : "off"; }
+const char* stats_name(Stats s) { return s == Stats::Fps ? "fps" : s == Stats::Detailed ? "detailed" : "off"; }
 
 bool parse_stats(const std::string& s, Stats& out) {
     if (s == "off") out = Stats::Off;
     else if (s == "fps") out = Stats::Fps;
+    else if (s == "detailed") out = Stats::Detailed;
     else return false;
     return true;
 }
@@ -102,7 +103,7 @@ bool Store::load(Values& out) const {
         }
         if (doc.raw("video", "stats")) {
             if (const auto a = doc.get_string("video", "stats"); !a || !parse_stats(*a, v.video.stats))
-                std::fprintf(stderr, "[settings] settings.toml: video/stats is not off or fps: using the default\n");
+                std::fprintf(stderr, "[settings] settings.toml: video/stats is not off, fps or detailed: using the default\n");
         }
         double volume = v.audio.volume;
         read_key(doc, "settings.toml", "audio", "volume", [](auto& d, auto& t, auto k) { return d.get_number(t, k); }, volume);
