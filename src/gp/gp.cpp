@@ -11,6 +11,7 @@
 #include "gcrecomp/runtime.h"
 #include "gp_record.h"
 #include "input.h"
+#include "runtime_features.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -36,6 +37,7 @@ bool init(const Config& config) {
         if (data_dir.empty())
             if (const char* env = std::getenv("RECOMPLAUNCHER_DATA")) data_dir = env;
         g_settings = std::make_unique<settings::Store>(data_dir);
+        features::set_game_id(config.game_id);
         const std::string input_path = g_settings->input_path();
         input::init(config.input_config ? config.input_config : input_path.c_str());
         renderer::attach_settings(*g_settings, config.manifest);
