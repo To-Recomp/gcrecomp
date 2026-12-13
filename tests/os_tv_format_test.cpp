@@ -4,11 +4,21 @@
 // Left at zero, a PAL game that configures a PAL video mode trips the SDK's "Tried to change mode from (0) to (1), which is
 // forbidden" panic (Tales of Symphonia PAL, three times a session).
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "gcrecomp/hw/gc_hw.h"
 #include "gcrecomp/runtime.h"
 #include "gcrecomp/vi.h"
+
+#ifdef _WIN32
+// The CRT has no setenv/unsetenv; an empty value removes the variable there.
+static void set_env(const char* name, const char* value) { _putenv_s(name, value); }
+static void unset_env(const char* name) { _putenv_s(name, ""); }
+#else
+static void set_env(const char* name, const char* value) { setenv(name, value, 1); }
+static void unset_env(const char* name) { unsetenv(name); }
+#endif
 
 using namespace gcrecomp;
 
@@ -51,16 +61,16 @@ int main() {
 
     // The retrace clock follows the standard (PAL 50 Hz, NTSC 59.94 Hz), and GCRECOMP_VI_HZ=60 puts a PAL game on the NTSC field rate.
     constexpr long long kPal = 20000000, kNtsc = 16683333;
-    unsetenv("GCRECOMP_VI_HZ");
+    unset_env("GCRECOMP_VI_HZ");
     tv_format_after_init("GQSF");
     CHECK_EQ(vi::retrace_timer().period().count(), kPal);
-    setenv("GCRECOMP_VI_HZ", "60", 1);
+    set_env("GCRECOMP_VI_HZ", "60");
     tv_format_after_init("GQSF");
     CHECK_EQ(vi::retrace_timer().period().count(), kNtsc);
     CHECK(vi::pal_at_60hz());
     tv_format_after_init("GQSE");   // an NTSC game is not touched
     CHECK_EQ(vi::retrace_timer().period().count(), kNtsc);
-    setenv("GCRECOMP_VI_HZ", "50", 1);   // anything but 60 leaves the standard's rate
+    set_env("GCRECOMP_VI_HZ", "50");   // anything but 60 leaves the standard's rate
     tv_format_after_init("GQSF");
     CHECK_EQ(vi::retrace_timer().period().count(), kPal);
     CHECK(!vi::pal_at_60hz());
