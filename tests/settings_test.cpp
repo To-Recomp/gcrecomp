@@ -87,6 +87,24 @@ static void test_store() {
     CHECK(parse_stats("fps", mode) && mode == Stats::Fps && std::string(stats_name(mode)) == "fps");
     CHECK(!parse_stats("full", mode) && mode == Stats::Fps);
 
+    // The feature keys (speed, capture, memory card, cheats): the defaults without the file, the file's values with it, repaired when wrong.
+    const Values none_v = none.values();
+    CHECK(none_v.speed.fast == 2.0f && none_v.speed.slow == 0.5f && none_v.speed.audio && none_v.speed.fast_key == "Tab" && none_v.speed.slow_pad == "L3");
+    CHECK(none_v.capture.screenshot_key == "F12" && none_v.capture.video_key == "F11" && none_v.capture.ffmpeg == "ffmpeg" && none_v.capture.video_crf == 23);
+    CHECK(none_v.memory_card.copies == 5 && none_v.cheats.enabled.empty());
+    TempDir feat;
+    spit(feat.path / "settings.toml",
+         "[speed]\nfast = 4\nslow = 0.25\naudio = false\nfast_key = \"Left Shift|X\"\n[capture]\nscreenshot_key = \"P\"\nvideo_dir = \"/v\"\nffmpeg = \"/opt/ffmpeg\"\nvideo_crf = 18\n"
+         "[memory_card]\ncopies = 10\nexport_dir = \"/e\"\n[cheats]\nfolder = \"/c\"\nenabled = \"Infinite HP|Max EXP\"\n");
+    const Values fv = Store(feat.path.string()).values();
+    CHECK(fv.speed.fast == 4.0f && fv.speed.slow == 0.25f && !fv.speed.audio && fv.speed.fast_key == "Left Shift|X" && fv.speed.slow_key == "CapsLock");
+    CHECK(fv.capture.screenshot_key == "P" && fv.capture.video_key == "F11" && fv.capture.video_dir == "/v" && fv.capture.ffmpeg == "/opt/ffmpeg" && fv.capture.video_crf == 18);
+    CHECK(fv.memory_card.copies == 10 && fv.memory_card.export_dir == "/e" && fv.cheats.folder == "/c" && fv.cheats.enabled == "Infinite HP|Max EXP");
+    TempDir wild;
+    spit(wild.path / "settings.toml", "[speed]\nfast = 500\nslow = 0\n[capture]\nvideo_crf = 99\nffmpeg = \"\"\n[memory_card]\ncopies = -3\n");
+    const Values wv = Store(wild.path.string()).values();
+    CHECK(wv.speed.fast == 16.0f && wv.speed.slow == 0.05f && wv.capture.video_crf == 51 && wv.capture.ffmpeg == "ffmpeg" && wv.memory_card.copies == 0);
+
     // Values nobody should write are repaired key by key, the rest is kept.
     TempDir bad;
     spit(bad.path / "settings.toml", "[video]\naspect = \"cinema\"\nvsync = false\n[audio]\nvolume = 7\n");

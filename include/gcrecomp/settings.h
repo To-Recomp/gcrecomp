@@ -37,6 +37,37 @@ struct Values {
         std::string device;   // name of a playback device; empty = the system's default
         bool operator==(const Audio&) const = default;
     } audio;
+    // Speed (docs/FEATURES.md): the factors of the fast-forward and slow-motion holds, and the keys and pad buttons that hold
+    // them (names joined by `|`, in the file's spelling: SDL key names, the launcher's pad names).
+    struct Speed {
+        float fast = 2.0f;  // 1..16
+        float slow = 0.5f;  // 0.05..1
+        bool audio = true;  // false: the game is muted while it runs at another speed
+        std::string fast_key = "Tab", slow_key = "CapsLock", fast_pad = "R3", slow_pad = "L3";
+        bool operator==(const Speed&) const = default;
+    } speed;
+    // Screenshots and video. Empty folders mean `<data>/screenshots` and `<data>/videos`.
+    struct Capture {
+        std::string screenshot_key = "F12", video_key = "F11";
+        std::string screenshot_dir, video_dir;
+        std::string ffmpeg = "ffmpeg";  // a name looked up in the PATH, or a full path
+        int video_crf = 23;             // x264 quality, 0 (best) .. 51
+        bool operator==(const Capture&) const = default;
+    } capture;
+    struct MemoryCard {
+        int copies = 5;  // backups of the card image kept (one is made at every start); 0 = none
+        std::string import_dir, export_dir;  // empty: `<data>/import` and `<data>/export`
+        bool operator==(const MemoryCard&) const = default;
+    } memory_card;
+    struct Cheats {
+        std::string folder;   // the INI files; empty: `<data>/cheats`
+        std::string enabled;  // names of the codes that are on, joined by `|`
+        bool operator==(const Cheats&) const = default;
+    } cheats;
+    struct Play {
+        double seconds = 0;  // the play time so far (the overlay's Help page writes it once a minute)
+        bool operator==(const Play&) const = default;
+    } play;
     struct Input {
         std::string glyphs = "GameCube";  // controller family drawn by the overlay: GameCube, Xbox, Nintendo, PlayStation
         float stick_deadzone = 0.125f;    // fraction of the stick's travel that reads as centred, 0..0.5
