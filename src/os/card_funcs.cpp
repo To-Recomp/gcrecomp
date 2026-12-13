@@ -18,7 +18,10 @@
 #include <mutex>
 #include <string>
 
+#include <functional>
+
 #include "card_image.h"
+#include "card_tools.h"
 #include "gcrecomp/runtime.h"
 
 namespace gcrecomp {
@@ -37,6 +40,7 @@ constexpr uint32_t kCardStatSize = 0x6C;
 
 std::mutex g_mu;
 std::string g_path;
+std::function<void(const std::string&)> g_prepare;  // run once per image load, before the file is opened (set_card_prepare_hook)
 size_t g_size = 0x200000;
 
 struct Slot {
@@ -84,6 +88,7 @@ bool present(int32_t chan) {
 bool ensure_image(Slot& s) {
     if (s.image_ready) return true;
     if (s.image_bad) return false;
+    if (g_prepare) g_prepare(g_path);
     std::FILE* f = std::fopen(g_path.c_str(), "rb");
     if (f) {
         std::fclose(f);
@@ -776,6 +781,17 @@ void card_run_pending_callbacks(PPCContext* ctx, Memory* mem) {
         run_callback(ctx, mem, p.cb, p.chan, p.result);
     }
     running = false;
+}
+
+std::string card_image_path() {
+    std::lock_guard<std::mutex> lk(g_mu);
+    card_from_env();
+    return g_path;
+}
+
+void set_card_prepare_hook(std::function<void(const std::string& card_path)> hook) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_prepare = std::move(hook);
 }
 
 void set_card_image(const std::string& path, size_t size_bytes) {

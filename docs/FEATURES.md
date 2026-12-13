@@ -1,0 +1,84 @@
+# Player features of the GameCube runtime
+
+What the runtime does for the player besides running the game: speed, captures, cheats, the memory card as a file, play time,
+restart. **Every option is a setting of `<data>/settings.toml`**; none is fixed in the code. The overlay's pages
+([To-Recomp/overlay](https://github.com/To-Recomp/overlay), its `packaging/features-manifest.json` fragment, merged into the game's
+`recomplauncher.json`) and the launcher show and write those settings; the runtime reads them (`settings.h`) and applies them while
+the game runs. The runtime's own pages (`src/gp/overlay_host.cpp`) only describe state and start actions; they own no option.
+
+The code is in `src/gp/runtime_features.cpp` (nothing in it depends on the overlay), with the pure parts apart and tested:
+`png.cpp`, `gecko.cpp`, `ffmpeg_cmd.cpp`, `src/os/card_tools.cpp`.
+
+## Speed
+
+Hold a key or a pad button: the game runs faster or slower while it is held.
+
+| Key (`[speed]`) | Default | Meaning |
+| --- | --- | --- |
+| `fast` | `2` | factor while the fast-forward input is held, 1 to 16 |
+| `slow` | `0.5` | factor while the slow-motion input is held, 0.05 to 1 |
+| `audio` | `true` | `false` mutes the game while it runs at another speed |
+| `fast_key`, `slow_key` | `"Tab"`, `"CapsLock"` | SDL key names joined by `\|` |
+| `fast_pad`, `slow_pad` | `"R3"`, `"L3"` | pad inputs, as the bindings in `input.toml` name them |
+
+The factor shortens or stretches the video retrace (`vi::RetraceTimer::set_speed`), which paces nearly every game: its frames, its
+logic, what waits for a retrace. Time read from the clock (`OSGetTime`, alarms) and the audio are not scaled: the sound keeps
+playing at its own rate, which is why `audio = false` exists. V-Sync is released while the game runs faster than normal, or it would
+hold it to the refresh rate. Nothing happens while the overlay is open.
+
+## Capture
+
+| Key (`[capture]`) | Default | Meaning |
+| --- | --- | --- |
+| `screenshot_key`, `video_key` | `"F12"`, `"F11"` | SDL key names (`F1`, `F8`, `F9`, `F10` are the runtime's) |
+| `screenshot_dir`, `video_dir` | `""` | empty: `<data>/screenshots`, `<data>/videos` |
+| `ffmpeg` | `"ffmpeg"` | a name found in the PATH, or a full path |
+| `video_crf` | `23` | quality, 0 (best) to 51 |
+
+A screenshot is the window as presented, without the overlay, written as a PNG (`png.cpp`: no dependency, fixed Huffman codes) by a
+worker thread. A recording starts and stops with its key (or the overlay's button): the frames go to ffmpeg's standard input and come
+out as an MP4 at 60 images a second, timed by the clock they arrive on. The encoder is picked from `ffmpeg -encoders`: libx264, else
+libopenh264, else mpeg4 (`crf` is read as x264's crf, a bitrate for OpenH264, a quantizer for mpeg4). The sound is not recorded. A
+slow encoder loses frames, never holds the game up; a window resized during a recording skips frames. `ffmpeg` missing or without an
+encoder is said on the Capture page.
+
+`tests/features_check.cpp` (`SDL_VIDEO_DRIVER=offscreen ./features_check`, not run by ctest) presses both keys on a real offscreen
+window and checks the PNG and the MP4 with `ffprobe`.
+
+## Cheats
+
+Dolphin-style game INI files in `cheats/` (or `[cheats] folder`): the runtime reads `GAMEID.ini` for the id the game wrote at
+0x80000000 (the 6 characters, or the first 4). The `[Gecko]` codes are listed on the Cheats page; the ones that are on
+(`[cheats] enabled`, names joined by `|`, written by the page) are applied to guest memory once per retrace.
+
+Supported types (`gecko.h`): 8, 16 and 32-bit writes and fills (`00`, `02`, `04`), string writes (`06`), serial writes (`08`),
+the 32 and 16-bit conditions (`20`..`2E`, nested, closed by `E0` or `E2`) and `F0`. A code with anything else (the assembly
+insertions `C0`/`C2`, pointers, registers, Action Replay) is listed as not supported and never applied. A false condition skips up
+to its endif.
+
+## Memory card
+
+The card image is the file the game's CARD calls work on. The page (`card_tools.cpp`) reads it as a file:
+
+- what is on it (the saves, the free blocks) and a **.gci export** of each save, or the whole card as a Dolphin **.raw**, into
+  `[memory_card] export_dir` (default `<data>/export`);
+- **import**: every `.gci` in `[memory_card] import_dir` (default `<data>/import`) is put on the card at the next start, and moved to
+  `imported/`; one that cannot go on (card full, same save already there) stays and is logged;
+- **backups**: a copy of the card is made at every start in `<data>/backups`, `[memory_card] copies` of them kept (0 = none); a copy
+  can be scheduled for **restore**, applied at the next start (the card as it was is copied first).
+
+The imports, the restore and the backup run once, just before the game first opens the card (`set_card_prepare_hook`), never under it.
+
+## Play time, restart, bug report
+
+- `[play] seconds`: the time played; the Help page shows it and the overlay writes it once a minute (so up to a minute can be lost).
+- **Restart** ends the game and starts it again with the same command line. On Linux a shell waits for the old process to be gone;
+  on Windows the new one simply takes longer to start than the old one needs to leave. It works where the game ends through
+  `gp::shutdown()` (the shipped `game_main`), not in a binary that `_Exit`s from its retrace hook before calling it.
+- **Diagnostic bundle**: the Help page's button does what F10 does (docs/DEBUGGING.md).
+
+## What is not here
+
+Quick saves and rewind (the runtime has no way to save its whole state: guest threads, host handles), mods, and the game's own
+language and native cheats (those belong to the game project). The overlay's design has pages for them; they appear when a runtime
+supplies them through `Host::sections`.
