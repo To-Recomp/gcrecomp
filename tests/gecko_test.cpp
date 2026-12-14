@@ -88,6 +88,22 @@ int main() {
         CHECK((split_names("a|b c||d ") == std::vector<std::string>{"a", "b c", "d"}));
         CHECK(join_names({"x", "y"}) == "x|y");
     }
+    {  // Editing the INI: what a player pastes, adding at the end of [Gecko], removing one code.
+        std::vector<Line> l;
+        std::string err;
+        CHECK(parse_code_text("04123456 0000270F; 20123456 00000001\n", l, err) && l.size() == 2 && l[1].first == 0x20123456u);
+        CHECK(!parse_code_text("04123456", l, err) && !err.empty());
+        CHECK(!parse_code_text("0412345 0000270F", l, err));
+        CHECK(!parse_code_text("", l, err));
+        std::string ini = "[Core]\nCPUCore = 1\n[Gecko]\n$A [me]\n04000000 00000001\n\n[Gecko_Enabled]\n$A\n";
+        CHECK(parse_code_text("04000004 00000002", l, err) && add_code(ini, "B code", l, err));
+        const File f = parse_ini(ini);
+        CHECK(f.codes.size() == 2 && f.codes[1].name == "B code" && f.codes[1].lines.size() == 1 && f.enabled_here.size() == 1);
+        CHECK(!add_code(ini, "B code", l, err) && !add_code(ini, "x|y", l, err) && !add_code(ini, " ", l, err));
+        CHECK(remove_code(ini, "A") && parse_ini(ini).codes.size() == 1 && parse_ini(ini).codes[0].name == "B code" && !remove_code(ini, "A"));
+        std::string fresh;  // no file yet: [Gecko] is created
+        CHECK(add_code(fresh, "New", l, err) && parse_ini(fresh).codes.size() == 1 && fresh.rfind("[Gecko]", 0) == 0);
+    }
     if (g_failures) return 1;
     std::printf("gecko_test: all passed\n");
     return 0;

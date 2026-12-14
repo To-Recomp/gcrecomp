@@ -45,6 +45,15 @@ struct File {
 // Parses a Dolphin game INI (other sections are ignored). Lines it cannot read are skipped. `\r\n` files read the same.
 File parse_ini(const std::string& text);
 
+// Editing a game INI. `parse_code_text` reads what a player pastes: hex words in pairs, separated by anything that is not a hex
+// digit ("04123456 0000270F; 20123456 00000001"); false with `error` when a word is not 8 digits or a word is left over.
+bool parse_code_text(const std::string& text, std::vector<Line>& out, std::string& error);
+// The INI text with the code added at the end of its [Gecko] section (the section is created when missing). False with `error`
+// when the name is empty, has a newline or `|` (the settings join the names with it), or is already taken.
+bool add_code(std::string& ini, const std::string& name, const std::vector<Line>& lines, std::string& error);
+// The INI text without the code of that name (its `$` line, notes and lines). False when there is none.
+bool remove_code(std::string& ini, const std::string& name);
+
 // Guest memory as the codes see it (big-endian values).
 class Bus {
 public:

@@ -60,6 +60,25 @@ bool parse_stats(const std::string& s, Stats& out) {
     return true;
 }
 
+const char* texture_filter_name(TextureFilter f) { return f == TextureFilter::Linear ? "linear" : f == TextureFilter::Nearest ? "nearest" : "game"; }
+
+bool parse_texture_filter(const std::string& s, TextureFilter& out) {
+    if (s == "game") out = TextureFilter::Game;
+    else if (s == "linear") out = TextureFilter::Linear;
+    else if (s == "nearest") out = TextureFilter::Nearest;
+    else return false;
+    return true;
+}
+
+const char* scaling_name(Scaling s) { return s == Scaling::Sharp ? "sharp" : "smooth"; }
+
+bool parse_scaling(const std::string& s, Scaling& out) {
+    if (s == "smooth") out = Scaling::Smooth;
+    else if (s == "sharp") out = Scaling::Sharp;
+    else return false;
+    return true;
+}
+
 bool is_glyph_family(const std::string& s) {
     return std::any_of(std::begin(kGlyphFamilies), std::end(kGlyphFamilies), [&](const char* f) { return s == f; });
 }
@@ -75,6 +94,7 @@ Values sanitized(Values v) {
     if (!std::isfinite(v.input.stick_deadzone)) v.input.stick_deadzone = Values{}.input.stick_deadzone;
     v.input.stick_deadzone = std::clamp(v.input.stick_deadzone, 0.0f, 0.5f);
     const auto finite_or = [](float x, float fallback) { return std::isfinite(x) ? x : fallback; };
+    if (v.graphics.anisotropy != 1 && v.graphics.anisotropy != 2 && v.graphics.anisotropy != 4 && v.graphics.anisotropy != 8 && v.graphics.anisotropy != 16) v.graphics.anisotropy = 1;
     v.speed.fast = std::clamp(finite_or(v.speed.fast, Values{}.speed.fast), 1.0f, 16.0f);
     v.speed.slow = std::clamp(finite_or(v.speed.slow, Values{}.speed.slow), 0.05f, 1.0f);
     if (!std::isfinite(v.play.seconds) || v.play.seconds < 0) v.play.seconds = 0;
@@ -113,6 +133,20 @@ bool Store::load(Values& out) const {
             if (const auto a = doc.get_string("video", "stats"); !a || !parse_stats(*a, v.video.stats))
                 std::fprintf(stderr, "[settings] settings.toml: video/stats is not off, fps or detailed: using the default\n");
         }
+        if (doc.raw("graphics", "texture_filter")) {
+            if (const auto a = doc.get_string("graphics", "texture_filter"); !a || !parse_texture_filter(*a, v.graphics.texture_filter))
+                std::fprintf(stderr, "[settings] settings.toml: graphics/texture_filter is not game, linear or nearest: using the default\n");
+        }
+        if (doc.raw("graphics", "scaling")) {
+            if (const auto a = doc.get_string("graphics", "scaling"); !a || !parse_scaling(*a, v.graphics.scaling))
+                std::fprintf(stderr, "[settings] settings.toml: graphics/scaling is not smooth or sharp: using the default\n");
+        }
+        {
+            double aniso = v.graphics.anisotropy;
+            read_key(doc, "settings.toml", "graphics", "anisotropy", [](auto& d, auto& t, auto k) { return d.get_number(t, k); }, aniso);
+            v.graphics.anisotropy = int(aniso);
+        }
+        read_key(doc, "settings.toml", "graphics", "integer_scale", [](auto& d, auto& t, auto k) { return d.get_bool(t, k); }, v.graphics.integer_scale);
         double volume = v.audio.volume;
         read_key(doc, "settings.toml", "audio", "volume", [](auto& d, auto& t, auto k) { return d.get_number(t, k); }, volume);
         v.audio.volume = float(volume);

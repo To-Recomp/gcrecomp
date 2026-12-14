@@ -77,8 +77,21 @@ public:
         return {};
     }
 
+    void row_text(const std::string& page, const std::string& row, const std::string& text) override {
+        if (page == "capture" && row == "ffmpeg") {
+            write_key("capture/ffmpeg", text.empty() ? "ffmpeg" : text);
+        } else if (page == "cheats") {
+            if (row == "new-name") new_name_ = text;
+            else if (row == "new-code") new_code_ = text;
+        }
+    }
+
     void row_event(const std::string& page, const std::string& row, int value) override {
         namespace f = features;
+        if (row.rfind("dir:", 0) == 0) {
+            dir_event(row.substr(4), value);
+            return;
+        }
         if (page == "capture") {
             if (row == "shot") f::request_screenshot();
             else if (row == "video") f::toggle_recording();
@@ -86,6 +99,8 @@ public:
             card_event(row);
         } else if (page == "cheats") {
             if (row.rfind("cheat:", 0) == 0) set_cheat(row.substr(6), value != 0);
+            else if (row.rfind("delete:", 0) == 0) delete_cheat(row.substr(7));
+            else if (row == "add") add_cheat();
         } else if (page == "help") {
             if (row == "bug") {
                 input::request_diagnostic_bundle("report");
@@ -157,6 +172,56 @@ private:
         return r;
     }
 
+    // ---- folders ---------------------------------------------------------------------------------------------------
+    // The folders the runtime uses: a row shows where one is (the path the files really go to) and opens it or puts it back to
+    // its default (`<data>/name`). A different folder is a line of settings.toml.
+    struct Folder {
+        const char* id;
+        const char* key;       // settings.toml key
+        const char* fallback;  // the default's name under the data folder
+    };
+    static constexpr Folder kFolders[] = {{"shots", "capture/screenshot_dir", "screenshots"}, {"videos", "capture/video_dir", "videos"},
+                                          {"import", "memory_card/import_dir", "import"},    {"export", "memory_card/export_dir", "export"},
+                                          {"cheats", "cheats/folder", "cheats"}};
+    static const Folder* folder_of(const std::string& id) {
+        for (const Folder& f : kFolders)
+            if (id == f.id) return &f;
+        return nullptr;
+    }
+    std::string folder_path(const Folder& f) const {
+        const settings::Values v = store_.values();
+        const std::string id = f.id;
+        const std::string& set = id == "shots" ? v.capture.screenshot_dir : id == "videos" ? v.capture.video_dir : id == "import" ? v.memory_card.import_dir
+                                 : id == "export" ? v.memory_card.export_dir : v.cheats.folder;
+        return features::resolve_dir(set, store_.data_dir(), f.fallback);
+    }
+    Row folder_row(const char* id, std::string label, std::string help = {}) const {
+        const Folder* f = folder_of(id);
+        const std::string path = f ? folder_path(*f) : std::string();
+        return buttons(std::string("dir:") + id, std::move(label), {T("Open", "Ouvrir"), T("Default", "Par défaut")}, help.empty() ? path : help + " · " + path);
+    }
+    void dir_event(const std::string& id, int button) {
+        const Folder* f = folder_of(id);
+        if (!f) return;
+        if (button == 1) {
+            write_key(f->key, "");
+            return;
+        }
+        const std::string path = folder_path(*f);
+        std::error_code ec;
+        fs::create_directories(path, ec);
+        std::string url = fs::path(path).generic_string();
+        if (url.empty() || url.front() != '/') url.insert(0, "/");
+        if (!SDL_OpenURL(("file://" + url).c_str())) note_ = std::string(SDL_GetError());
+    }
+    // Writes one settings.toml string through the overlay's own writer, then lets the runtime read it.
+    void write_key(const char* key, const std::string& value) {
+        if (!overlay) return;
+        std::string error;
+        if (overlay->instance().set_raw("main", key, toml_quote(value), error)) store_.reload();
+        else note_ = error;
+    }
+
     // ---- capture ---------------------------------------------------------------------------------------------------
     std::vector<ov::HostSection> capture_page() {
         const features::CaptureStatus c = features::capture_status();
@@ -168,9 +233,22 @@ private:
         take.rows.push_back(buttons("video", T("Video recording", "Enregistrement vidéo"), {c.recording ? T("Stop", "Arrêter") : T("Start", "Démarrer")},
                                     c.video_dir, v.capture.video_key));
         if (!c.message.empty()) take.rows.push_back(info("message", T("Last capture", "Dernière capture"), c.message));
-        take.note = T("The sound is not recorded. Folders, keys, quality and the ffmpeg program are set above.",
-                      "Le son n'est pas enregistré. Les dossiers, les touches, la qualité et le programme ffmpeg se règlent plus haut.");
-        return {take};
+        take.note = T("The sound is not recorded. The keys and the quality are set above.", "Le son n'est pas enregistré. Les touches et la qualité se règlent plus haut.");
+        ov::HostSection where;
+        where.title = T("Folders and encoder", "Dossiers et encodeur");
+        where.rows.push_back(folder_row("shots", T("Screenshots", "Captures d'écran")));
+        where.rows.push_back(folder_row("videos", T("Videos", "Vidéos")));
+        Row ff;
+        ff.kind = Kind::Text;
+        ff.id = "ffmpeg";
+        ff.label = T("ffmpeg program", "Programme ffmpeg");
+        ff.help = T("A name looked up in the PATH, or a full path.", "Un nom cherché dans le PATH, ou un chemin complet.");
+        ff.value = v.capture.ffmpeg;
+        where.rows.push_back(std::move(ff));
+        const std::string encoder = features::video_encoder();
+        where.rows.push_back(info("encoder", T("Video encoder", "Encodeur vidéo"),
+                                  encoder.empty() ? T("ffmpeg not found", "ffmpeg introuvable") : encoder == "-" ? T("no H.264 or MPEG-4 encoder", "aucun encodeur H.264 ni MPEG-4") : encoder));
+        return {take, where};
     }
 
     // ---- memory card -----------------------------------------------------------------------------------------------
@@ -238,7 +316,9 @@ private:
             if (ext == ".gci") ++waiting;
         }
         import.rows.push_back(info("waiting", T("Waiting in the import folder", "En attente dans le dossier d'import"),
-                                   waiting ? std::to_string(waiting) + " .gci" : T("none", "aucun"), import_dir()));
+                                   waiting ? std::to_string(waiting) + " .gci" : T("none", "aucun")));
+        import.rows.push_back(folder_row("import", T("Import folder", "Dossier d'import")));
+        import.rows.push_back(folder_row("export", T("Export folder", "Dossier d'export")));
         import.note = T("The .gci files of the import folder are put on the card at the next start.",
                         "Les fichiers .gci du dossier d'import sont mis sur la carte au prochain démarrage.");
         out.push_back(std::move(import));
@@ -280,6 +360,7 @@ private:
     std::vector<ov::HostSection> cheats_page() {
         std::vector<ov::HostSection> out;
         const std::vector<features::Cheat> cheats = features::cheats();
+        const std::string id = features::game_id();
         ov::HostSection codes;
         codes.title = T("Codes for this game", "Codes de ce jeu");
         for (const features::Cheat& c : cheats) {
@@ -293,15 +374,65 @@ private:
                                                        : T("Not supported: code type ", "Non pris en charge : type de code ") + c.bad_type) : c.author.empty() ? c.note : (c.note.empty() ? c.author : c.author + " · " + c.note);
             codes.rows.push_back(std::move(r));
         }
-        const std::string id = features::game_id();
         if (codes.rows.empty()) {
-            codes.note = id.empty() ? T("The game has not started yet.", "Le jeu n'a pas encore démarré.")
-                                    : T("No code for this game. Put its INI file (", "Aucun code pour ce jeu. Mettez son fichier INI (") + id + T(".ini, Dolphin's format) in ", ".ini, au format Dolphin) dans ") + features::cheats_folder();
+            codes.note = id.empty() ? T("The game has not started yet.", "Le jeu n'a pas encore démarré.") : T("No code for this game yet: add one below.", "Aucun code pour ce jeu : ajoutez-en un ci-dessous.");
         } else {
-            codes.note = T("Codes are applied once per frame while they are on. Folder: ", "Les codes sont appliqués à chaque image tant qu'ils sont activés. Dossier : ") + features::cheats_folder();
+            codes.note = T("Codes are applied once per frame while they are on.", "Les codes sont appliqués à chaque image tant qu'ils sont activés.");
         }
         out.push_back(std::move(codes));
+
+        ov::HostSection add;
+        add.title = T("Add a code", "Ajouter un code");
+        auto field = [&](const char* row_id, std::string label, std::string help, const std::string& value, std::string hint) {
+            Row r;
+            r.kind = Kind::Text;
+            r.id = row_id, r.label = std::move(label), r.help = std::move(help), r.value = value, r.hint = std::move(hint);
+            r.enabled = !id.empty();
+            return r;
+        };
+        add.rows.push_back(field("new-name", T("Name", "Nom"), T("What the code is called in the list.", "Le nom du code dans la liste."), new_name_, "Infinite HP"));
+        add.rows.push_back(field("new-code", T("Code", "Code"),
+                                 T("Gecko lines (pairs of 8 hex digits, as in 04123456 0000270F). Paste them all on one line.", "Lignes Gecko (paires de 8 chiffres hexa, comme 04123456 0000270F). Collez-les sur une seule ligne."), new_code_, "04123456 0000270F"));
+        Row go = buttons("add", T("Add to the list", "Ajouter à la liste"), {T("Add", "Ajouter")});
+        go.enabled = !id.empty();
+        add.rows.push_back(std::move(go));
+        if (!note_.empty()) add.rows.push_back(info("last", T("Last action", "Dernière action"), note_));
+        out.push_back(std::move(add));
+
+        if (!cheats.empty()) {
+            ov::HostSection del;
+            del.title = T("Delete a code", "Supprimer un code");
+            for (const features::Cheat& c : cheats) {
+                Row r = buttons("delete:" + c.name, c.name, {T("Delete", "Supprimer")});
+                r.confirm = true;  // the button turns red and asks again
+                del.rows.push_back(std::move(r));
+            }
+            out.push_back(std::move(del));
+        }
+
+        ov::HostSection where;
+        where.title = T("Folder", "Dossier");
+        where.rows.push_back(folder_row("cheats", T("Cheats folder", "Dossier des codes"), id.empty() ? std::string() : id + ".ini"));
+        where.note = T("The INI files are in Dolphin's format: a game's file can be copied here as it is.", "Les fichiers INI sont au format Dolphin : le fichier d'un jeu se copie ici tel quel.");
+        out.push_back(std::move(where));
         return out;
+    }
+
+    void add_cheat() {
+        std::string error;
+        if (features::add_cheat(new_name_, new_code_, error)) {
+            note_ = T("Added: ", "Ajouté : ") + new_name_;
+            new_name_.clear();
+            new_code_.clear();
+        } else {
+            note_ = error;
+        }
+    }
+
+    void delete_cheat(const std::string& name) {
+        set_cheat(name, false);
+        std::string error;
+        note_ = features::remove_cheat(name, error) ? T("Deleted: ", "Supprimé : ") + name : error;
     }
 
     void set_cheat(const std::string& name, bool on) {
@@ -346,6 +477,7 @@ private:
 
     settings::Store& store_;
     std::string note_;
+    std::string new_name_, new_code_;  // the "Add a code" fields, kept until the code is added
     std::chrono::steady_clock::time_point last_play_write_ = std::chrono::steady_clock::now();
 };
 

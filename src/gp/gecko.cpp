@@ -110,6 +110,132 @@ File parse_ini(const std::string& text) {
     return file;
 }
 
+bool parse_code_text(const std::string& text, std::vector<Line>& out, std::string& error) {
+    std::vector<uint32_t> words;
+    for (size_t i = 0; i < text.size();) {
+        if (!std::isxdigit(static_cast<unsigned char>(text[i]))) {
+            ++i;
+            continue;
+        }
+        size_t j = i;
+        while (j < text.size() && std::isxdigit(static_cast<unsigned char>(text[j]))) ++j;
+        uint32_t w = 0;
+        if (j - i != 8 || !hex_word(text, i, w)) {
+            error = "Each word has 8 hex digits: " + text.substr(i, j - i);
+            return false;
+        }
+        words.push_back(w);
+        i = j;
+    }
+    if (words.empty() || words.size() % 2) {
+        error = words.empty() ? "No code: type pairs of 8 hex digits" : "A word is missing: the lines are pairs of 8 hex digits";
+        return false;
+    }
+    out.clear();
+    for (size_t i = 0; i < words.size(); i += 2) out.push_back({words[i], words[i + 1]});
+    return true;
+}
+
+namespace {
+// The [Gecko] section's line range [begin, end) in `lines` (end: the next section header or the end); begin == end == npos when missing.
+bool gecko_range(const std::vector<std::string>& lines, size_t& begin, size_t& end) {
+    begin = end = std::string::npos;
+    for (size_t i = 0; i < lines.size(); ++i) {
+        const std::string t = trim(lines[i]);
+        if (!t.empty() && t.front() == '[') {
+            if (begin != std::string::npos) {
+                end = i;
+                return true;
+            }
+            if (t == "[Gecko]") begin = i + 1;
+        }
+    }
+    if (begin == std::string::npos) return false;
+    end = lines.size();
+    return true;
+}
+std::vector<std::string> split_lines(const std::string& text) {
+    std::vector<std::string> out;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t e = text.find('\n', pos);
+        if (e == std::string::npos) e = text.size();
+        std::string l = text.substr(pos, e - pos);
+        if (!l.empty() && l.back() == '\r') l.pop_back();
+        out.push_back(std::move(l));
+        pos = e + 1;
+    }
+    return out;
+}
+std::string join_lines(const std::vector<std::string>& lines) {
+    std::string out;
+    for (const std::string& l : lines) out += l + "\n";
+    return out;
+}
+// The name a `$` line carries, without the author.
+std::string name_of_header(const std::string& line) {
+    std::string name = trim(line.substr(1));
+    if (!name.empty() && name.back() == ']') {
+        const size_t open = name.rfind('[');
+        if (open != std::string::npos && open > 0) name = trim(name.substr(0, open));
+    }
+    return name;
+}
+}  // namespace
+
+bool add_code(std::string& ini, const std::string& name_in, const std::vector<Line>& code, std::string& error) {
+    const std::string name = trim(name_in);
+    if (name.empty() || name.find_first_of("\r\n|") != std::string::npos) {
+        error = name.empty() ? "Give the code a name" : "The name cannot have a line break or |";
+        return false;
+    }
+    if (code.empty()) {
+        error = "No code";
+        return false;
+    }
+    if (name.back() == ']') {
+        error = "The name cannot end with ]";
+        return false;
+    }
+    std::vector<std::string> lines = split_lines(ini);
+    size_t begin, end;
+    if (!gecko_range(lines, begin, end)) {
+        if (!lines.empty() && !trim(lines.back()).empty()) lines.push_back("");
+        lines.push_back("[Gecko]");
+        begin = end = lines.size();
+    }
+    for (size_t i = begin; i < end; ++i)
+        if (!lines[i].empty() && lines[i].front() == '$' && name_of_header(lines[i]) == name) {
+            error = "A code has this name already";
+            return false;
+        }
+    while (end > begin && trim(lines[end - 1]).empty()) --end;  // after the last line of the section, before its blank lines
+    std::vector<std::string> block{"$" + name};
+    for (const Line& l : code) {
+        char buf[24];
+        std::snprintf(buf, sizeof buf, "%08X %08X", unsigned(l.first), unsigned(l.second));
+        block.push_back(buf);
+    }
+    lines.insert(lines.begin() + std::ptrdiff_t(end), block.begin(), block.end());
+    ini = join_lines(lines);
+    return true;
+}
+
+bool remove_code(std::string& ini, const std::string& name) {
+    std::vector<std::string> lines = split_lines(ini);
+    size_t begin, end;
+    if (!gecko_range(lines, begin, end)) return false;
+    for (size_t i = begin; i < end; ++i) {
+        if (lines[i].empty() || lines[i].front() != '$' || name_of_header(lines[i]) != trim(name)) continue;
+        size_t to = i + 1;
+        while (to < end && (lines[to].empty() || lines[to].front() != '$')) ++to;
+        lines.erase(lines.begin() + std::ptrdiff_t(i), lines.begin() + std::ptrdiff_t(to));
+        ini = join_lines(lines);
+        return true;
+    }
+    return false;
+}
+
 int run(const Code& code, Bus& bus) {
     if (!code.supported) return 0;
     int writes = 0;
