@@ -51,6 +51,12 @@ Dolphin-style game INI files in `cheats/` (or `[cheats] folder`): the runtime re
 0x80000000 (the 6 characters, or the first 4). The `[Gecko]` codes are listed on the Cheats page; the ones that are on
 (`[cheats] enabled`, names joined by `|`, written by the page) are applied to guest memory once per retrace.
 
+The Cheats page also edits the file: **Add a code** takes a name and the Gecko lines pasted on one line (pairs of 8 hex digits, any
+separator) and appends `$Name` and the lines to the `[Gecko]` section of `GAMEID.ini` (created when missing; a name is unique,
+cannot have `|` or a line break); **Delete a code** (asks twice) removes it from the file and turns it off. The folder is shown with
+Open / Default buttons; another folder is `[cheats] folder`. The same Open / Default rows exist for the screenshot, video,
+import and export folders, and the Capture page shows the ffmpeg program (editable, default `ffmpeg`) and the encoder it would use.
+
 Supported types (`gecko.h`): 8, 16 and 32-bit writes and fills (`00`, `02`, `04`), string writes (`06`), serial writes (`08`),
 the 32 and 16-bit conditions (`20`..`2E`, nested, closed by `E0` or `E2`) and `F0`. A code with anything else (the assembly
 insertions `C0`/`C2`, pointers, registers, Action Replay) is listed as not supported and never applied. A false condition skips up

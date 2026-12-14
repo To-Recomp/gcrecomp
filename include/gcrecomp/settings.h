@@ -24,6 +24,11 @@ enum class Aspect : uint8_t {
 
 enum class Stats : uint8_t { Off, Fps, Detailed };
 
+// What the game's textures are filtered with: its own choice per texture, or one filter for all of them.
+enum class TextureFilter : uint8_t { Game, Linear, Nearest };
+// How the finished picture is scaled to the window: smoothed (bilinear) or pixel-sharp (nearest neighbour).
+enum class Scaling : uint8_t { Smooth, Sharp };
+
 struct Values {
     struct Video {
         bool fullscreen = false;
@@ -32,6 +37,14 @@ struct Values {
         Stats stats = Stats::Off;
         bool operator==(const Video&) const = default;
     } video;
+    // Graphics (docs/FEATURES.md): the options of the picture the runtime can change without touching the game's own drawing.
+    struct Graphics {
+        TextureFilter texture_filter = TextureFilter::Game;
+        int anisotropy = 1;        // 1, 2, 4, 8 or 16 samples; 1 = off
+        Scaling scaling = Scaling::Smooth;
+        bool integer_scale = false;  // the picture is drawn at a whole multiple of its own size (black borders around it)
+        bool operator==(const Graphics&) const = default;
+    } graphics;
     struct Audio {
         float volume = 1.0f;  // 0..1, a linear gain
         std::string device;   // name of a playback device; empty = the system's default
@@ -81,6 +94,10 @@ const char* aspect_name(Aspect a);                // "fit", "stretch", "wide16x9
 bool parse_aspect(const std::string& s, Aspect& out);
 const char* stats_name(Stats s);                  // "off", "fps", "detailed"
 bool parse_stats(const std::string& s, Stats& out);
+const char* texture_filter_name(TextureFilter f);  // "game", "linear", "nearest"
+bool parse_texture_filter(const std::string& s, TextureFilter& out);
+const char* scaling_name(Scaling s);               // "smooth", "sharp"
+bool parse_scaling(const std::string& s, Scaling& out);
 bool is_glyph_family(const std::string& s);       // GameCube, Xbox, Nintendo, PlayStation
 const char* const* glyph_families(int& count);    // the four names, in menu order
 

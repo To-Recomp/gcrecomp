@@ -118,6 +118,10 @@ settings::Values g_applied;                 // the settings last applied to the 
 bool g_applied_valid = false;
 bool g_applied_muted = false;
 audio::AudioSink* g_audio_target = nullptr;  // the sink the audio settings were last applied to
+std::atomic<settings::TextureFilter> g_texture_filter{settings::TextureFilter::Game};  // the `[graphics]` options, set by apply_settings()
+std::atomic<int> g_anisotropy{1};
+std::atomic<bool> g_sharp_scaling{false}, g_integer_scale{false};
+float g_max_anisotropy = 1.0f;  // what the driver offers (GL_EXT_texture_filter_anisotropic); 1: none
 std::atomic<settings::Aspect> g_aspect{settings::Aspect::Stretch};  // without settings (tests, tools) the picture fills the window, as it always did
 bool g_overlay_was_visible = false;
 std::chrono::steady_clock::time_point g_last_reload = std::chrono::steady_clock::now();
@@ -146,6 +150,18 @@ PresentRect present_rect_for(settings::Aspect aspect, int window_w, int window_h
         w = int(std::lround(window_h * shape));
     }
     return {(window_w - w) / 2, (window_h - h) / 2, w, h};
+}
+// The largest whole multiple of the picture (w x h pixels, shown in a box of the aspect's shape) that fits the box `box`, centred in it.
+// A box smaller than the picture is kept as it is.
+PresentRect whole_multiple(const PresentRect& box, int w, int h, settings::Aspect aspect) {
+    if (w <= 0 || h <= 0) return box;
+    // A picture shown wider than its own shape (16:9) is a multiple of its width, stretched: the height step stays that of the box.
+    const double shape = aspect == settings::Aspect::Wide16x9 ? 16.0 / 9.0 : aspect == settings::Aspect::Wide21x9 ? 21.0 / 9.0 : double(w) / h;
+    const int step_w = aspect == settings::Aspect::Wide16x9 || aspect == settings::Aspect::Wide21x9 ? int(std::lround(h * shape)) : w;
+    const int n = std::min(box.w / step_w, box.h / h);
+    if (n < 1) return box;
+    const int nw = step_w * n, nh = h * n;
+    return {box.x + (box.w - nw) / 2, box.y + (box.h - nh) / 2, nw, nh};
 }
 const char* g_shot_dir = nullptr;
 int g_shot_max = 0;
@@ -807,9 +823,10 @@ GLuint compile(GLenum type, const char* source) {
 struct SamplerParams {
     GLint wrap_s = 0, wrap_t = 0, mag = 0, min = 0;
     float lod_bias = 0, min_lod = 0, max_lod = 0;
+    float aniso = 1;
     bool operator==(const SamplerParams& o) const {
         return wrap_s == o.wrap_s && wrap_t == o.wrap_t && mag == o.mag && min == o.min && lod_bias == o.lod_bias &&
-               min_lod == o.min_lod && max_lod == o.max_lod;
+               min_lod == o.min_lod && max_lod == o.max_lod && aniso == o.aniso;
     }
 };
 
@@ -1062,6 +1079,21 @@ SamplerParams wanted_sampler(uint32_t mode0, uint32_t mode1, uint32_t levels) {
     want.lod_bias = lod_bias_of(mode0);
     want.min_lod = min_lod_of(mode1);
     want.max_lod = max_lod_of(mode1);
+    // The player's graphics options (settings `[graphics]`): one filter for every texture, and anisotropic filtering.
+    switch (g_texture_filter.load(std::memory_order_relaxed)) {
+        case settings::TextureFilter::Linear:
+            want.mag = GL_LINEAR;
+            if (want.min == GL_NEAREST) want.min = GL_LINEAR;
+            else if (want.min == GL_NEAREST_MIPMAP_NEAREST || want.min == GL_NEAREST_MIPMAP_LINEAR) want.min = GL_LINEAR_MIPMAP_LINEAR;
+            break;
+        case settings::TextureFilter::Nearest:
+            want.mag = GL_NEAREST;
+            if (want.min == GL_LINEAR) want.min = GL_NEAREST;
+            else if (want.min != GL_NEAREST) want.min = GL_NEAREST_MIPMAP_NEAREST;
+            break;
+        case settings::TextureFilter::Game: break;
+    }
+    want.aniso = float(g_anisotropy.load(std::memory_order_relaxed));
     return want;
 }
 
@@ -1076,6 +1108,7 @@ void apply_sampler(int map, GLuint id, SamplerParams& cache, bool& valid, const 
     glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, want.lod_bias);
     glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MIN_LOD, want.min_lod);
     glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_LOD, want.max_lod);
+    if (g_max_anisotropy > 1.0f) glTexParameterf(GL_TEXTURE_2D, 0x84FE /* GL_TEXTURE_MAX_ANISOTROPY */, std::min(want.aniso, g_max_anisotropy));
     cache = want;
     valid = true;
 }
@@ -1719,6 +1752,10 @@ static bool init_window_and_gl(int window_w, int window_h, const char* screensho
     diag::set_default_dir(screenshot_dir);
     std::fprintf(stderr, "[GL] %s, %s\n", reinterpret_cast<const char*>(glGetString(GL_RENDERER)),
                  reinterpret_cast<const char*>(glGetString(GL_VERSION)));
+    if (SDL_GL_ExtensionSupported("GL_EXT_texture_filter_anisotropic") || SDL_GL_ExtensionSupported("GL_ARB_texture_filter_anisotropic")) {
+        { GLint n = 1; glGetIntegerv(0x84FF /* GL_MAX_TEXTURE_MAX_ANISOTROPY */, &n); g_max_anisotropy = float(n); }
+        std::fprintf(stderr, "[GL] anisotropic filtering up to x%g\n", g_max_anisotropy);
+    }
 
     glGenFramebuffers(1, &g_fbo);
     glGenTextures(1, &g_color);
@@ -2944,12 +2981,13 @@ void copy_efb(const CopyRequest& r, const State& s) {
         glClearColor(0, 0, 0, 1);
         glClear(GL_COLOR_BUFFER_BIT);
         g_present_rect = present_rect_for(g_aspect, g_window_w, g_window_h);
+        if (g_integer_scale.load()) g_present_rect = whole_multiple(g_present_rect, r.w, r.h, g_aspect);
         glViewport(g_present_rect.x, g_present_rect.y, g_present_rect.w, g_present_rect.h);
         const int sy0 = kEfbHeight - (r.y + r.h), sy1 = kEfbHeight - r.y;
         const CopyFilter filter = copy_filter_of(s, (s.bp[0x43] & 7) == 3);
         if (filter.identity() || !g_present_program) {
             glBlitFramebuffer(r.x, sy0, r.x + r.w, sy1, g_present_rect.x, g_present_rect.y, g_present_rect.x + g_present_rect.w,
-                              g_present_rect.y + g_present_rect.h, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+                              g_present_rect.y + g_present_rect.h, GL_COLOR_BUFFER_BIT, g_sharp_scaling.load() ? GL_NEAREST : GL_LINEAR);
         } else {
             ++g_use.filtered_copies;
             present_filtered(r, s, filter);
@@ -3007,6 +3045,10 @@ static void apply_settings() {
     if (!g_applied_valid || v.video.vsync != g_applied.video.vsync)
         g_want_swap.store(v.video.vsync && (!bench::g_timing || bench_vsync) ? 1 : 0);  // applied where the GL context is (apply_swap_interval)
     g_aspect = v.video.aspect;
+    g_texture_filter = v.graphics.texture_filter;
+    g_anisotropy = v.graphics.anisotropy;
+    g_sharp_scaling = v.graphics.scaling == settings::Scaling::Sharp;
+    g_integer_scale = v.graphics.integer_scale;
     input::set_stick_deadzone(v.input.stick_deadzone);
     audio::AudioSink* sink = ai_hle_sink();
     const bool muted = g_speed_muted.load();

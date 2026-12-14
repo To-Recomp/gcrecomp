@@ -52,6 +52,9 @@ struct CaptureStatus {
     std::string video_dir;
 };
 CaptureStatus capture_status();
+// The video encoder the configured ffmpeg would use ("libx264"...), "-" when it has none we can use, "" when ffmpeg cannot be run.
+// Starts the program once per ffmpeg name, so call it only when the player looks at it.
+std::string video_encoder();
 
 // ---- Cheats ----
 struct Cheat {
@@ -65,6 +68,10 @@ struct Cheat {
 // whether each is on. Re-reads the folder when it is stale.
 std::vector<Cheat> cheats();
 std::string cheats_folder();      // resolved
+// Adds a code to the game's INI file (created in the cheats folder when there is none) from the name and the pasted hex words;
+// removes one. False with `error`. The next `cheats()` shows the change.
+bool add_cheat(const std::string& name, const std::string& code_text, std::string& error);
+bool remove_cheat(const std::string& name, std::string& error);
 std::string game_id();            // "" until the game has set it up
 
 // ---- Folders and the rest ----

@@ -271,7 +271,7 @@ void start_recording(State& s, int w, int h) {
     const std::string dir = resolve_dir(v.capture.video_dir, s.store ? s.store->data_dir() : "", "videos");
     std::string encoder;
     if (!probe_encoder(v.capture.ffmpeg, encoder)) {
-        say("ffmpeg was not found (" + v.capture.ffmpeg + "): set its path in Capture");
+        say("ffmpeg was not found (" + v.capture.ffmpeg + "): set the ffmpeg program in the Capture page");
         return;
     }
     if (encoder.empty()) {
@@ -488,6 +488,100 @@ std::string cheats_folder() {
 }
 
 std::string game_id() { return read_game_id(); }
+
+namespace {
+// The INI files of the game in the cheats folder that exist: `ID.ini` (6 characters) first, then `ID4.ini`.
+std::vector<fs::path> cheat_files(const std::string& folder, const std::string& id) {
+    std::vector<fs::path> out;
+    std::error_code ec;
+    for (const std::string& stem : {id, id.substr(0, 4)})
+        for (const auto& entry : fs::directory_iterator(folder, ec))
+            if (lower(entry.path().extension().string()) == ".ini" && lower(entry.path().stem().string()) == lower(stem) &&
+                std::find(out.begin(), out.end(), entry.path()) == out.end())
+                out.push_back(entry.path());
+    return out;
+}
+bool read_file(const fs::path& p, std::string& text) {
+    std::ifstream in(p, std::ios::binary);
+    if (!in) return false;
+    text.assign(std::istreambuf_iterator<char>(in), {});
+    return true;
+}
+bool write_file(const fs::path& p, const std::string& text, std::string& error) {
+    std::ofstream out(p, std::ios::binary | std::ios::trunc);
+    if (!(out << text) || !out.flush()) {
+        error = "Cannot write " + p.string();
+        return false;
+    }
+    return true;
+}
+void forget_cheat_scan() {
+    State& s = S();
+    std::lock_guard<std::mutex> lock(s.m);
+    s.cheat_set.folder.clear();  // the next cheats() reads the folder again
+}
+}  // namespace
+
+bool add_cheat(const std::string& name, const std::string& code_text, std::string& error) {
+    const std::string id = read_game_id();
+    if (id.empty()) {
+        error = "The game has not started yet";
+        return false;
+    }
+    std::vector<gecko::Line> lines;
+    if (!gecko::parse_code_text(code_text, lines, error)) return false;
+    const fs::path folder = cheats_folder();
+    const std::vector<fs::path> files = cheat_files(folder.string(), id);
+    const fs::path file = files.empty() ? folder / (id + ".ini") : files.front();
+    std::string ini;
+    read_file(file, ini);
+    for (const fs::path& f : files) {  // a name is unique across the game's files
+        std::string other;
+        if (f != file && read_file(f, other))
+            for (const gecko::Code& c : gecko::parse_ini(other).codes)
+                if (c.name == name) {
+                    error = "A code has this name already";
+                    return false;
+                }
+    }
+    if (!gecko::add_code(ini, name, lines, error)) return false;
+    std::error_code ec;
+    fs::create_directories(folder, ec);
+    if (!write_file(file, ini, error)) return false;
+    forget_cheat_scan();
+    return true;
+}
+
+bool remove_cheat(const std::string& name, std::string& error) {
+    const std::string id = read_game_id();
+    for (const fs::path& f : cheat_files(cheats_folder(), id)) {
+        std::string ini;
+        if (!read_file(f, ini) || !gecko::remove_code(ini, name)) continue;
+        if (!write_file(f, ini, error)) return false;
+        forget_cheat_scan();
+        return true;
+    }
+    error = "The code is not in the cheats folder";
+    return false;
+}
+
+std::string video_encoder() {
+    State& s = S();
+    std::string ffmpeg;
+    {
+        std::lock_guard<std::mutex> lock(s.m);
+        ffmpeg = s.values.capture.ffmpeg;
+    }
+    static std::mutex m;
+    static std::string probed_for, result;
+    std::lock_guard<std::mutex> lock(m);
+    if (probed_for != ffmpeg) {  // once per program name: it starts a process
+        probed_for = ffmpeg;
+        std::string encoder;
+        result = !probe_encoder(ffmpeg, encoder) ? "" : encoder.empty() ? "-" : encoder;
+    }
+    return result;
+}
 
 void set_game_id(const char* id) { g_disc_id = id ? id : ""; }
 

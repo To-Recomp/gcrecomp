@@ -19,6 +19,7 @@
 #include "gl_loader.h"
 #include "gcrecomp/runtime.h"
 #include "gp_internal.h"
+#include "runtime_features.h"
 #include "test_env.h"
 
 using namespace gcrecomp;
@@ -183,6 +184,22 @@ int main() {
         in.read(head, 8);
         CHECK(std::string(head + 1, 3) == "PNG");
         std::printf("screenshot: %s (%ju bytes)\n", shot.string().c_str(), uintmax_t(fs::file_size(shot)));
+    }
+
+    // The cheat editor: a code added from the overlay lands in the game's INI and in the list, a duplicate and bad words are refused,
+    // and deleting it takes it out of the file.
+    {
+        for (int i = 0; i < 6; ++i) g_mem.write8(0x80000000u + uint32_t(i), uint8_t("GFEP01"[i]));
+        std::string error;
+        CHECK(features::add_cheat("Gold", "04123456 000003E7; 0412345A 00000001", error));
+        bool listed = false;
+        for (const features::Cheat& c : features::cheats()) listed |= c.name == "Gold" && c.supported;
+        CHECK(listed);
+        CHECK(!features::add_cheat("Gold", "04123456 000003E7", error) && !features::add_cheat("Bad", "04123456", error));
+        CHECK(fs::exists(root / "data" / "cheats" / "GFEP01.ini"));
+        CHECK(features::remove_cheat("Gold", error));
+        for (const features::Cheat& c : features::cheats()) CHECK(c.name != "Gold");
+        CHECK(!features::remove_cheat("Gold", error));
     }
 
     // F11 twice: a video.

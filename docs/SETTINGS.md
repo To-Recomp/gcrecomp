@@ -23,6 +23,10 @@ The runtime applies these keys live (the settings overlay and the launcher write
 | `[video]` | `vsync` | bool | `true` | wait for the screen's refresh (never during a `GCRECOMP_BENCH` run) |
 | `[video]` | `aspect` | `"fit"` \| `"stretch"` \| `"wide16x9"` \| `"wide21x9"` | `"fit"` | `fit`: 4:3 with bars; `stretch`: fills the window; the others stretch the 4:3 picture into the largest box of that shape |
 | `[video]` | `stats` | `"off"` \| `"fps"` \| `"detailed"` | `"off"` | frame rate, or frame rate with frame time and 1 % low (drawn by the overlay) |
+| `[graphics]` | `texture_filter` | `"game"` \| `"linear"` \| `"nearest"` | `"game"` | `game`: each texture as the game asks; `linear` / `nearest`: one filter for all of them |
+| `[graphics]` | `anisotropy` | `1`, `2`, `4`, `8`, `16` | `1` | anisotropic filtering; used when the driver offers it (`[GL] anisotropic filtering` in the log); another value reads as `1` |
+| `[graphics]` | `scaling` | `"smooth"` \| `"sharp"` | `"smooth"` | how the finished picture is scaled to the window: bilinear, or nearest-neighbour (hard pixel edges) |
+| `[graphics]` | `integer_scale` | bool | `false` | the picture is drawn at the largest whole multiple of its size that fits its box, centred (a smaller window keeps the box) |
 | `[audio]` | `volume` | float 0..1 | `1.0` | the perceived volume: the gain is its square |
 | `[audio]` | `device` | string | `""` | playback device name; empty = the system's default |
 
