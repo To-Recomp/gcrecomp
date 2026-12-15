@@ -117,7 +117,7 @@ static void draw_gpu(const Tri& t, bool palette, bool new_palette) {
     }
     float d[kXformMaxVec4 * 4];
     uint32_t base_tex[8] = {};
-    const uint32_t n = xform_constants(s, 0, base_tex, palette ? xform_palette_index(g_pserial) : -1, d);
+    const uint32_t n = xform_constants(s, 0, base_tex, palette ? xform_palette_index(g_pserial) : -1, g_projection_x_scale.load(), d);
     if (palette && new_palette) xform_palette(s, d + 4 * n);
     ++s.gen;
     DrawCall call{kTriangles, 3, v};
