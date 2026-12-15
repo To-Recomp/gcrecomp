@@ -3318,6 +3318,7 @@ static void apply_settings() {
                            : v.video.aspect == settings::Aspect::Wide16x9 ? (4.0f / 3.0f) / (16.0f / 9.0f)
                            : v.video.aspect == settings::Aspect::Wide21x9 ? (4.0f / 3.0f) / (21.0f / 9.0f)
                                                                          : 1.0f;
+    g_remove_depth_blur = v.graphics.remove_depth_blur;
     g_integer_scale = v.graphics.integer_scale;
     input::set_stick_deadzone(v.input.stick_deadzone);
     audio::AudioSink* sink = ai_hle_sink();

@@ -117,6 +117,8 @@ extern RenderStats g_render_stats;  // written by the renderer
 extern std::atomic<uint64_t> g_frames;
 // The player's "widen the view" option: the x scale of every perspective projection (1 = the game's own), set by the renderer from the aspect.
 extern std::atomic<float> g_projection_x_scale;
+// The player's "remove the depth blur" option: the draws of the field maps' depth-of-field pass are dropped (gp_parser.cpp, is_depth_blur_pass).
+extern std::atomic<bool> g_remove_depth_blur;
 extern bool g_graphics;
 extern std::string (*g_timeline_text)();
 

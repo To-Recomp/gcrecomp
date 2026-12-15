@@ -94,12 +94,12 @@ static void test_store() {
     CHECK(none_v.memory_card.copies == 5 && none_v.cheats.enabled.empty());
     // The graphics options: defaults, the file's values, and a bad value falls back to the default of that key only.
     CHECK(none_v.graphics.texture_filter == TextureFilter::Game && none_v.graphics.anisotropy == 1 && none_v.graphics.scaling == Scaling::Smooth && !none_v.graphics.integer_scale &&
-          none_v.graphics.internal_scale == 1 && none_v.graphics.anti_aliasing == AntiAliasing::Off && none_v.graphics.sharpen == 0.0f && !none_v.graphics.widen_view);
+          none_v.graphics.internal_scale == 1 && none_v.graphics.anti_aliasing == AntiAliasing::Off && none_v.graphics.sharpen == 0.0f && !none_v.graphics.widen_view && !none_v.graphics.remove_depth_blur);
     TempDir gfx;
-    spit(gfx.path / "settings.toml", "[graphics]\ntexture_filter = \"nearest\"\nanisotropy = 8\nscaling = \"sharp\"\ninteger_scale = true\ninternal_scale = 3\nanti_aliasing = \"fxaa\"\nsharpen = 0.5\nwiden_view = true\n");
+    spit(gfx.path / "settings.toml", "[graphics]\ntexture_filter = \"nearest\"\nanisotropy = 8\nscaling = \"sharp\"\ninteger_scale = true\ninternal_scale = 3\nanti_aliasing = \"fxaa\"\nsharpen = 0.5\nwiden_view = true\nremove_depth_blur = true\n");
     const Values gv = Store(gfx.path.string()).values();
     CHECK(gv.graphics.texture_filter == TextureFilter::Nearest && gv.graphics.anisotropy == 8 && gv.graphics.scaling == Scaling::Sharp && gv.graphics.integer_scale);
-    CHECK(gv.graphics.internal_scale == 3 && gv.graphics.anti_aliasing == AntiAliasing::Fxaa && gv.graphics.sharpen == 0.5f && gv.graphics.widen_view);
+    CHECK(gv.graphics.internal_scale == 3 && gv.graphics.anti_aliasing == AntiAliasing::Fxaa && gv.graphics.sharpen == 0.5f && gv.graphics.widen_view && gv.graphics.remove_depth_blur);
     TempDir gfx_bad;
     spit(gfx_bad.path / "settings.toml", "[graphics]\ntexture_filter = \"blurry\"\nanisotropy = 3\nscaling = \"sharp\"\ninternal_scale = 9\nsharpen = 4\nanti_aliasing = \"smaa\"\n");
     const Values gb = Store(gfx_bad.path.string()).values();
