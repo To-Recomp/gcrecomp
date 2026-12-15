@@ -48,7 +48,7 @@ struct Values {
         AntiAliasing anti_aliasing = AntiAliasing::Off;  // a pass over the finished picture
         float sharpen = 0.0f;        // 0..1: contrast-adaptive sharpening of the finished picture; 0 = off
         bool widen_view = false;     // with a wide aspect: the 3D scenes show more at the sides and the 2D layers keep their 4:3 shape, instead of everything being stretched
-        int frame_interpolation = 1;     // 1 = off; 2..4: that many pictures are shown per frame of the game, the ones between made from two frames (needs a faster display)
+        int target_hz = 0;               // 0 = off; else the refresh rate (Hz) of the display the game is shown at: pictures made from two frames fill it up (settings.toml: refresh_target = "120 Hz")
         bool movie_deinterlace = true;  // the movies' combed moving edges are rebuilt (movie_filter.h)
         bool movie_upscale = false;     // the movies are enlarged to twice their size with a sharper filter than bilinear
         bool remove_depth_blur = false;  // field maps: the game's depth-of-field pass (the scene blurred behind the characters) is not drawn

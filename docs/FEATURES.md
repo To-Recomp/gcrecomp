@@ -108,15 +108,19 @@ The imports, the restore and the backup run once, just before the game first ope
   temporal deinterlacer would leave it. *Upscale*: the picture is enlarged to twice its size
   (Catmull-Rom) before it is uploaded, so the window's scaling starts from a sharper picture; it costs about 10 ms of one core per picture.
 
-- **Frame interpolation** (`frame_interpolation = n`, 1 = off): the game draws 60 pictures a second; on a faster display the renderer shows `n` per frame. The
-  finished window picture (after the scaling and post passes, before the overlay) of the frame and of the one before are reduced to a quarter of their size;
-  for each texel a motion vector is searched by block matching (3 x 3 texels, within 3 texels, so about 12 pixels, with a small bias to stay still); the `n - 1`
-  pictures in between are drawn from both frames, each moved by its share of the vector (bilinear on the vectors). Where the two moved pictures disagree
-  (something appears, a cut, an animation of a sprite) the nearer frame is shown as it is, so there are no ghosts but those parts keep the game's own rate. The
-  real picture is shown last, so the option adds one frame (16.7 ms) of delay. With V-Sync on, each swap waits for the refresh: `n` is held down to
-  `floor(refresh rate x frame time)`, so a 60 Hz screen shows no extra pictures and a 144 Hz one shows x2; with V-Sync off the swaps are spaced by 1/n of the frame
-  with a sleep. It is off while the speed is changed (fast-forward, slow motion). Screenshots and recordings contain the real pictures only.
-  Limits: the search covers motions up to about 12 pixels of the window per frame, a larger one (a quick camera turn) shows the nearer frame; thin moving lines can break up; the reduced pictures use the window's size, so a large window costs more. `GCRECOMP_INTERP_DUMP=dir` (with `GCRECOMP_INTERP_DUMP_AFTER=frame`) writes the pictures made and the real ones as PPM (60 of each) to check it.
+- **Frame interpolation** (`refresh_target = "144 Hz"`, empty = off): the game draws about 60 pictures a second; on a faster display the renderer fills the display's
+  refresh rate. The overlay's list is the refresh rates the display can show at its current size (90 Hz and above); a pictures-per-frame multiplier is not
+  chosen, it follows: rate / the game's measured rate (144 / 60 = 2.4: two or three pictures per frame of the game, in turn; a game that drops to 45 fps gets 3.2).
+  The finished window picture (after the scaling and post passes, before the overlay) of the frame and of the one before are reduced to a quarter of their size; for
+  each texel a motion vector is searched by block matching (3 x 3 texels, within 3 texels, so about 12 pixels, with a small bias to stay still); each picture is drawn
+  from both frames at its time between them, each moved by its share of the vector (bilinear on the vectors). Where the two moved pictures disagree (something appears,
+  a cut, a sprite's own animation) the nearer frame is shown as it is, so there are no ghosts but those parts keep the game's own rate. The real picture is never shown
+  alone: the last picture of a frame is the one nearest to it, so the option adds one frame (16.7 ms) of delay. With V-Sync on each swap waits for the refresh, so the
+  rate is held to the display's current one (choosing 144 Hz on a screen running at 120 Hz gives 120); with V-Sync off the swaps are spaced by a sleep. It is off while the
+  speed is changed (fast-forward, slow motion). Screenshots and recordings contain the real pictures only.
+  Limits: the search covers motions up to about 12 pixels of the window per frame, a larger one (a quick camera turn) shows the nearer frame; thin moving lines can break up;
+  the reduced pictures use the window's size, so a large window costs more; the option does not change the display's mode (it cannot make a 60 Hz screen show more).
+  `GCRECOMP_INTERP_DUMP=dir` (with `GCRECOMP_INTERP_DUMP_AFTER=frame`) writes the pictures made as PPM (`interp_NNN_tTTT.ppm`, T = the time between the frames in percent; 90 files) to check it.
 
 ## Play time, restart, bug report
 
