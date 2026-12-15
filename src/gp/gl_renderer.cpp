@@ -26,6 +26,7 @@
 #include "gcrecomp/gx/gx.h"
 #include "gcrecomp/runtime.h"
 #include "efb_copy.h"
+#include "gcrecomp/vi.h"
 #include "movie_filter.h"
 #include "efb_gpu_copy.h"
 #include "gl_loader.h"
@@ -471,6 +472,10 @@ void main() {
         precise float depth = xdiv(P1.z + zgc * P1.w, F.z);
         precise float zc = (2.0 * depth - 1.0) * cw;
         gl_Position = vec4(cx, cy, zc, cw);
+        // widen_view: a narrowed 2D layer (F.x = 2 + the narrowing, see xform_constants) keeps the clipping of the guest's own picture: what lies outside its 640 pixels is cut.
+        float lim = F.x > 1.5 ? F.x - 2.0 : 1.0;
+        gl_ClipDistance[0] = lim * cw - cx;
+        gl_ClipDistance[1] = cx + lim * cw;
         if (u_nfactors > 0) {
             vec3 r0, r1, r2;  // the rows of the normal matrix
             if (pm) {
