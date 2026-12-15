@@ -100,6 +100,14 @@ The imports, the restore and the backup run once, just before the game first ope
   (compare on, no write): what lies behind that depth is drawn again, offset and blended. The option drops those draws (`is_depth_blur_pass`: an orthographic
   quad of map 0 = the last copy, depth test on and not writing), so the picture stays sharp. The world map draws its copy back with the depth test off and is not touched.
 
+- **Movies** (`movie_deinterlace`, `movie_upscale`): the game decodes a movie by its own code into one RGBA8 texture of at least 640 x 200 texels (640 x 336
+  for the opening of Tales of Symphonia) and draws it as a single quad, so the renderer only ever sees that picture (`movie_filter.h`; `is_movie_texture`).
+  *Deinterlace*: the source is interlaced, so a moving edge combs (and in the opening one field is darker than the other, block by block). A pixel that
+  sticks out of the lines above and below it by more than 10 of 255, with its neighbours to the left and right, becomes the 1-2-1 blend of itself and them;
+  everything else is left alone, so still parts keep their detail. It uses one picture only, not the neighbouring frames, so a moving edge is softer than a
+  temporal deinterlacer would leave it. *Upscale*: the picture is enlarged to twice its size
+  (Catmull-Rom) before it is uploaded, so the window's scaling starts from a sharper picture; it costs about 10 ms of one core per picture.
+
 ## Play time, restart, bug report
 
 - `[play] seconds`: the time played; the Help page shows it and the overlay writes it once a minute (so up to a minute can be lost).

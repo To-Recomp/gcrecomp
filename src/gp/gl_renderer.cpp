@@ -26,6 +26,7 @@
 #include "gcrecomp/gx/gx.h"
 #include "gcrecomp/runtime.h"
 #include "efb_copy.h"
+#include "movie_filter.h"
 #include "efb_gpu_copy.h"
 #include "gl_loader.h"
 #include "gp_decode.h"
@@ -125,6 +126,8 @@ std::atomic<bool> g_integer_scale{false};
 std::atomic<int> g_scale_wanted{1};  // `[graphics] internal_scale`; g_scale follows it between two frames
 std::atomic<settings::AntiAliasing> g_anti_aliasing{settings::AntiAliasing::Off};
 std::atomic<float> g_sharpen{0.0f};
+std::atomic<bool> g_movie_deinterlace{true};
+std::atomic<bool> g_movie_upscale{false};
 float g_max_anisotropy = 1.0f;  // what the driver offers (GL_EXT_texture_filter_anisotropic); 1: none
 std::atomic<settings::Aspect> g_aspect{settings::Aspect::Stretch};  // without settings (tests, tools) the picture fills the window, as it always did
 bool g_overlay_was_visible = false;
@@ -1289,7 +1292,17 @@ GLuint texture_for_map(const State& s, int map) {
         t.decoded = true;
         t.decoded_data = t.data_hash;
         t.decoded_tlut = tlut;
-        const std::vector<uint8_t> rgba = decode_level(0);
+        std::vector<uint8_t> rgba = decode_level(0);
+        // The pictures of a movie (one big RGBA8 texture the game rewrites for every frame) go through the player's movie options first.
+        uint32_t tex_w = w, tex_h = h;
+        std::vector<uint8_t> enlarged;
+        if (movie::is_movie_texture(fmt, w, h, levels, indexed)) {
+            if (g_movie_deinterlace.load(std::memory_order_relaxed)) movie::deinterlace(rgba, w, h);
+            if (g_movie_upscale.load(std::memory_order_relaxed)) {
+                movie::upscale2x(rgba, w, h, enlarged);
+                tex_w = w * 2, tex_h = h * 2;
+            }
+        }
         ++g_render_stats.tex_decodes;
         g_render_stats.tex_decoded_texels += size_t(w) * h;
         if (indexed) ++g_render_stats.tex_indexed_decodes;
@@ -1321,7 +1334,7 @@ GLuint texture_for_map(const State& s, int map) {
         if (pic->id == 0) glGenTextures(1, &pic->id);
         edit_unit_texture(map, pic->id);
         glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, tex_w, tex_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, enlarged.empty() ? rgba.data() : enlarged.data());
         for (uint32_t level = 1; level < levels; ++level) {
             const std::vector<uint8_t> mip = decode_level(level);
             glTexImage2D(GL_TEXTURE_2D, level, GL_RGBA8, mip_dim(w, level), mip_dim(h, level), 0, GL_RGBA,
@@ -3319,6 +3332,8 @@ static void apply_settings() {
                            : v.video.aspect == settings::Aspect::Wide21x9 ? (4.0f / 3.0f) / (21.0f / 9.0f)
                                                                          : 1.0f;
     g_remove_depth_blur = v.graphics.remove_depth_blur;
+    g_movie_deinterlace = v.graphics.movie_deinterlace;
+    g_movie_upscale = v.graphics.movie_upscale;
     g_integer_scale = v.graphics.integer_scale;
     input::set_stick_deadzone(v.input.stick_deadzone);
     audio::AudioSink* sink = ai_hle_sink();
