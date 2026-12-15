@@ -115,6 +115,7 @@ Values sanitized(Values v) {
     const auto finite_or = [](float x, float fallback) { return std::isfinite(x) ? x : fallback; };
     if (v.graphics.anisotropy != 1 && v.graphics.anisotropy != 2 && v.graphics.anisotropy != 4 && v.graphics.anisotropy != 8 && v.graphics.anisotropy != 16) v.graphics.anisotropy = 1;
     if (v.graphics.internal_scale < 1 || v.graphics.internal_scale > 4) v.graphics.internal_scale = 1;
+    if (v.graphics.frame_interpolation < 1 || v.graphics.frame_interpolation > 4) v.graphics.frame_interpolation = 1;
     v.graphics.sharpen = std::clamp(finite_or(v.graphics.sharpen, 0.0f), 0.0f, 1.0f);
     v.speed.fast = std::clamp(finite_or(v.speed.fast, Values{}.speed.fast), 1.0f, 16.0f);
     v.speed.slow = std::clamp(finite_or(v.speed.slow, Values{}.speed.slow), 0.05f, 1.0f);
@@ -172,7 +173,9 @@ bool Store::load(Values& out) const {
                 std::fprintf(stderr, "[settings] settings.toml: graphics/anti_aliasing is not off or fxaa: using the default\n");
         }
         {
-            double scale = v.graphics.internal_scale, sharpen = v.graphics.sharpen;
+            double scale = v.graphics.internal_scale, sharpen = v.graphics.sharpen, interpolation = v.graphics.frame_interpolation;
+            read_key(doc, "settings.toml", "graphics", "frame_interpolation", [](auto& d, auto& t, auto k) { return d.get_number(t, k); }, interpolation);
+            v.graphics.frame_interpolation = int(interpolation);
             read_key(doc, "settings.toml", "graphics", "internal_scale", [](auto& d, auto& t, auto k) { return d.get_number(t, k); }, scale);
             read_key(doc, "settings.toml", "graphics", "sharpen", [](auto& d, auto& t, auto k) { return d.get_number(t, k); }, sharpen);
             v.graphics.internal_scale = int(scale);

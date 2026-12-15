@@ -30,6 +30,7 @@ The runtime applies these keys live (the settings overlay and the launcher write
 | `[graphics]` | `internal_scale` | `1`..`4` | `1` | the game is drawn at this many times its own 640x528 (a frame boundary applies it). What the game reads back (EFB copies to memory) stays native: the central sample of each native pixel |
 | `[graphics]` | `anti_aliasing` | `"off"` \| `"fxaa"` | `"off"` | FXAA over the finished picture |
 | `[graphics]` | `sharpen` | float 0..1 | `0` | contrast-adaptive sharpening (AMD CAS' formula) of the finished picture; 0 = off |
+| `[graphics]` | `frame_interpolation` | `1`..`4` | `1` | `1` = off; `n`: `n` pictures are shown per frame of the game, the `n - 1` between made from two frames (docs/FEATURES.md, "Frame interpolation"); with V-Sync on, `n` is held down to what the display's refresh rate allows |
 | `[graphics]` | `movie_deinterlace` | bool | `true` | the combed moving edges of the movies (an interlaced source) are rebuilt (docs/FEATURES.md, "Movies") |
 | `[graphics]` | `movie_upscale` | bool | `false` | each movie picture is enlarged to twice its size with Catmull-Rom before it is drawn |
 | `[graphics]` | `remove_depth_blur` | bool | `false` | field maps (not the world map): the game's depth-of-field pass, which blurs the scene behind the characters, is not drawn (docs/FEATURES.md) |
