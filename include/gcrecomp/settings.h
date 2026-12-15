@@ -47,7 +47,7 @@ struct Values {
         int internal_scale = 1;      // the game is drawn at 1..4 times its own 640x528 (the copies the game reads back stay native)
         AntiAliasing anti_aliasing = AntiAliasing::Off;  // a pass over the finished picture
         float sharpen = 0.0f;        // 0..1: contrast-adaptive sharpening of the finished picture; 0 = off
-        bool widen_view = false;     // with a wide aspect: the 3D scenes show more at the sides instead of being stretched
+        bool widen_view = false;     // with a wide aspect: the 3D scenes show more at the sides and the 2D layers keep their 4:3 shape, instead of everything being stretched
         bool operator==(const Graphics&) const = default;
     } graphics;
     struct Audio {

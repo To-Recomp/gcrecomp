@@ -87,10 +87,11 @@ The imports, the restore and the backup run once, just before the game first ope
   the copy shader's `u_scale`), so they are what the game would get at 1x. Effects the game builds from such a copy (blur, reflections) stay native-size.
   The size changes at a frame boundary, the EFB being cleared. The copy filter (`GP_COPY_FILTER`, a debugging option) is for 1x only.
 - **Anti-aliasing** (`anti_aliasing = "fxaa"`) and **sharpening** (`sharpen`): one last pass over the finished picture, through a texture of its size.
-- **Widen the view** (`widen_view`, with a wide `aspect`): the perspective projections' x scale is multiplied by 4:3 over the aspect's shape
+- **Widen the view** (`widen_view`, with a wide `aspect`): the x scale of every projection is multiplied by 4:3 over the aspect's shape
   (`g_projection_x_scale`, read where the parser transforms vertices), so the 4:3 picture stretched to the window shows the scene's sides instead of
-  distorting it. Orthographic (2D) layers are not touched, so the menus and the HUD stay stretched; the game's own culling is unchanged, so objects
-  at the new edges can appear suddenly.
+  distorting it. The 2D layers (HUD, menus, movies) get the same narrowing: they are drawn as a 4:3 picture in the middle, not stretched. What the
+  game draws across the whole 640 pixels (a fade to black, a full-width bar) therefore stops short of the window's sides, and the game's own
+  culling is unchanged, so objects at the new edges can appear suddenly.
 
 ## Play time, restart, bug report
 
