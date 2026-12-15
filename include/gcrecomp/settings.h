@@ -27,7 +27,8 @@ enum class Stats : uint8_t { Off, Fps, Detailed };
 // What the game's textures are filtered with: its own choice per texture, or one filter for all of them.
 enum class TextureFilter : uint8_t { Game, Linear, Nearest };
 // How the finished picture is scaled to the window: smoothed (bilinear) or pixel-sharp (nearest neighbour).
-enum class Scaling : uint8_t { Smooth, Sharp };
+enum class Scaling : uint8_t { Smooth, Sharp, SharpBilinear, Bicubic };
+enum class AntiAliasing : uint8_t { Off, Fxaa };
 
 struct Values {
     struct Video {
@@ -43,6 +44,10 @@ struct Values {
         int anisotropy = 1;        // 1, 2, 4, 8 or 16 samples; 1 = off
         Scaling scaling = Scaling::Smooth;
         bool integer_scale = false;  // the picture is drawn at a whole multiple of its own size (black borders around it)
+        int internal_scale = 1;      // the game is drawn at 1..4 times its own 640x528 (the copies the game reads back stay native)
+        AntiAliasing anti_aliasing = AntiAliasing::Off;  // a pass over the finished picture
+        float sharpen = 0.0f;        // 0..1: contrast-adaptive sharpening of the finished picture; 0 = off
+        bool widen_view = false;     // with a wide aspect: the 3D scenes show more at the sides instead of being stretched
         bool operator==(const Graphics&) const = default;
     } graphics;
     struct Audio {
@@ -96,8 +101,10 @@ const char* stats_name(Stats s);                  // "off", "fps", "detailed"
 bool parse_stats(const std::string& s, Stats& out);
 const char* texture_filter_name(TextureFilter f);  // "game", "linear", "nearest"
 bool parse_texture_filter(const std::string& s, TextureFilter& out);
-const char* scaling_name(Scaling s);               // "smooth", "sharp"
+const char* scaling_name(Scaling s);               // "smooth", "sharp", "sharp_bilinear", "bicubic"
 bool parse_scaling(const std::string& s, Scaling& out);
+const char* anti_aliasing_name(AntiAliasing a);    // "off", "fxaa"
+bool parse_anti_aliasing(const std::string& s, AntiAliasing& out);
 bool is_glyph_family(const std::string& s);       // GameCube, Xbox, Nintendo, PlayStation
 const char* const* glyph_families(int& count);    // the four names, in menu order
 
