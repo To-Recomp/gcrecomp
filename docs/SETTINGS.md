@@ -31,7 +31,7 @@ The runtime applies these keys live (the settings overlay and the launcher write
 | `[graphics]` | `anti_aliasing` | `"off"` \| `"fxaa"` | `"off"` | FXAA over the finished picture |
 | `[graphics]` | `sharpen` | float 0..1 | `0` | contrast-adaptive sharpening (AMD CAS' formula) of the finished picture; 0 = off |
 | `[graphics]` | `remove_depth_blur` | bool | `false` | field maps (not the world map): the game's depth-of-field pass, which blurs the scene behind the characters, is not drawn (docs/FEATURES.md) |
-| `[graphics]` | `widen_view` | bool | `false` | with `aspect = "wide16x9"` or `"wide21x9"`: every projection is narrowed by the 4:3-to-window ratio: the 3D scenes show more at the sides, the 2D layers (HUD, menus) are drawn as a 4:3 picture in the middle instead of stretched |
+| `[graphics]` | `widen_view` | bool | `false` | with `aspect = "wide16x9"` or `"wide21x9"`: every projection is narrowed by the 4:3-to-window ratio: the 3D scenes show more at the sides, the 2D layers (HUD, menus) are drawn as a 4:3 picture in the middle instead of stretched, their full-width backdrops (fades, the save menu's background) still fill the window |
 | `[audio]` | `volume` | float 0..1 | `1.0` | the perceived volume: the gain is its square |
 | `[audio]` | `device` | string | `""` | playback device name; empty = the system's default |
 

@@ -89,9 +89,10 @@ The imports, the restore and the backup run once, just before the game first ope
 - **Anti-aliasing** (`anti_aliasing = "fxaa"`) and **sharpening** (`sharpen`): one last pass over the finished picture, through a texture of its size.
 - **Widen the view** (`widen_view`, with a wide `aspect`): the x scale of every projection is multiplied by 4:3 over the aspect's shape
   (`g_projection_x_scale`, read where the parser transforms vertices), so the 4:3 picture stretched to the window shows the scene's sides instead of
-  distorting it. The 2D layers (HUD, menus, movies) get the same narrowing: they are drawn as a 4:3 picture in the middle, not stretched. What the
-  game draws across the whole 640 pixels (a fade to black, a full-width bar) therefore stops short of the window's sides, and the game's own
-  culling is unchanged, so objects at the new edges can appear suddenly.
+  distorting it. The 2D layers (HUD, menus, movies) get the same narrowing: they are drawn as a 4:3 picture in the middle, not stretched. The
+  exception is a backdrop that covers the whole 640 pixels (`is_full_width_quad`: an untextured quad, as a fade or a tint, or a quad textured with the
+  last scene copy, as the background of the save menu): it is not narrowed and fills the window. The game's own culling is unchanged, so objects at the
+  new edges of a 3D scene can appear suddenly.
 
 - **Depth blur** (`remove_depth_blur`): on the field maps the game blurs the scenery behind the characters (a depth of field). After the scene is copied to a
   texture, it draws that copy back as two full-screen quads, a little larger than the picture and half transparent, each tested against the scene's depth
