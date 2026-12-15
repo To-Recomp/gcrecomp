@@ -115,12 +115,16 @@ The imports, the restore and the backup run once, just before the game first ope
   each texel a motion vector is searched by block matching (3 x 3 texels, within 3 texels, so about 12 pixels, with a small bias to stay still); each picture is drawn
   from both frames at its time between them, each moved by its share of the vector (bilinear on the vectors). Where the two moved pictures disagree (something appears,
   a cut, a sprite's own animation) the nearer frame is shown as it is, so there are no ghosts but those parts keep the game's own rate. The real picture is never shown
-  alone: the last picture of a frame is the one nearest to it, so the option adds one frame (16.7 ms) of delay. With V-Sync on each swap waits for the refresh, so the
-  rate is held to the display's current one (choosing 144 Hz on a screen running at 120 Hz gives 120); with V-Sync off the swaps are spaced by a sleep. It is off while the
-  speed is changed (fast-forward, slow motion). Screenshots and recordings contain the real pictures only.
+  alone: the pictures of a frame are made when the game's copy to the XFB is met, and shown by the GL thread between the records of the next frames (`interp_poll`, a
+  hook of the queue's consumer loop, called before each record and while it waits), one every 1/rate seconds, so the thread is never held for a whole frame and the game
+  is not slowed (a first version showed them from the copy itself with the thread blocked in the swaps, and the game, which waits for what the thread has drawn, dropped to
+  30 frames a second). The option adds one frame (16.7 ms) of delay. At most one picture waits when a frame arrives (more would be a lag that never goes away), and if
+  this thread is more than three frames behind what is waiting is dropped. With V-Sync on each swap waits for the refresh, so the rate is held to the display's current one
+  (a swap is started 0.7 ms before the refresh it is for); with V-Sync off the pictures keep a steady grid. It is off while the speed is changed (fast-forward, slow motion)
+  and without the two-stage queue. Screenshots and recordings contain the real pictures only.
   Limits: the search covers motions up to about 12 pixels of the window per frame, a larger one (a quick camera turn) shows the nearer frame; thin moving lines can break up;
   the reduced pictures use the window's size, so a large window costs more; the option does not change the display's mode (it cannot make a 60 Hz screen show more).
-  `GCRECOMP_INTERP_DUMP=dir` (with `GCRECOMP_INTERP_DUMP_AFTER=frame`) writes the pictures made as PPM (`interp_NNN_tTTT.ppm`, T = the time between the frames in percent; 90 files) to check it.
+  The offered rates are what SDL reports for the display at its current size: on Wayland that is only the rate the desktop runs at now (to change it, change the desktop's mode). `GCRECOMP_INTERP_TRACE=1` prints once a second the game's frames, the lag, the period, the rate and the pictures waiting, and at the start the display's modes. `GCRECOMP_INTERP_DUMP=dir` (with `GCRECOMP_INTERP_DUMP_AFTER=frame`) writes the pictures shown as PPM (`interp_NNN_tTTT.ppm`, T = the time between the frames in percent; 90 files) to check it.
 
 ## Play time, restart, bug report
 
