@@ -75,6 +75,7 @@ Stats g_stats;
 RenderStats g_render_stats;
 State g_state;
 std::atomic<float> g_projection_x_scale{1.0f};
+std::atomic<bool> g_remove_depth_blur{false};
 std::atomic<uint64_t> g_frames{0};
 std::atomic<long> g_trace_request{-1};  // request_trace_frame(): the frame to trace, overrides GP_TRACE_FRAME
 bool g_graphics = false;
@@ -886,6 +887,7 @@ private:
     bool pal_dirty_ = true;
     bool xhdr_stale_ = true;  // a write to what the header is made of since it was built (xf_written, cp_write)  // the XF matrix memory changed since the last palette sent with a draw (GCRECOMP_GPU_XFORM)
     uint32_t light_gen_ = 0;  // counts the rebuilds of light_ (what the GL side was sent)
+    uint32_t last_copy_dest_ = 0;  // the destination of the last EFB copy to a texture (0: none yet), for is_depth_blur_pass
     uint32_t mat_words_[2] = {};
     float mat_cache_[2][4] = {};
     bool mat_valid_ = false;
@@ -1165,6 +1167,10 @@ private:
         const State& s = g_state;
         CopyRequest r;
         r.to_xfb = (value >> 14) & 1;
+        if (!r.to_xfb) {
+            uint32_t dest, bytes;
+            last_copy_dest_ = renderer::copy_destination(s, value, &dest, &bytes) ? dest : 0;
+        }
         if (!r.to_xfb && g_two_stage && sguard::enabled()) {
             uint32_t dest, bytes;  // the store guard (gp_guard.h): the guest must not store there before the GL thread has written the copy
             if (renderer::copy_destination(s, value, &dest, &bytes)) sguard::add_copy(dest, bytes);
@@ -1297,11 +1303,23 @@ private:
 
     void dump_state() const { std::fputs(state_text().c_str(), stderr); }
 
+    // The depth-of-field pass of the field maps: after the scene's copy to a texture, the game draws that copy back over the picture as full-screen
+    // quads, a little larger than the picture and half transparent, each tested against the scene's depth (compare on, no write), so what is behind
+    // a depth is drawn again, offset and blended: the blur behind the characters. The world map draws its copy back with the depth test off.
+    bool is_depth_blur_pass(Primitive prim, uint32_t count) const {
+        const State& s = g_state;
+        if (prim != kQuads || count != 4 || last_copy_dest_ == 0 || s.xf[0x1026] == 0) return false;
+        const uint32_t z = s.bp[0x40];
+        if ((z & 1) == 0 || (z & 0x10) != 0 || ((z >> 1) & 7) == 7) return false;  // the depth test on, not always passing, and no depth write
+        return ((s.bp[0x94] & 0x1FFFFF) << 5) == last_copy_dest_;                   // map 0 is the last copy
+    }
+
     void draw(Primitive prim, uint32_t count, const Layout& l, const uint8_t* data) {
         if (count == 0) return;
         ++g_stats.draws;
         g_stats.vertices += count;
         if (!g_graphics) return;
+        if (g_remove_depth_blur.load(std::memory_order_relaxed) && is_depth_blur_pass(prim, count)) return;
         static uint32_t parse_sample_counter = 0;
         bench::ScopedNs timer(g_render_stats.parse_ns, (++parse_sample_counter & (bench::ScopedNs::kSample - 1)) == 0);  // one draw in eight, counted eight times
 

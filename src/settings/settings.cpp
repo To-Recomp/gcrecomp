@@ -179,6 +179,7 @@ bool Store::load(Values& out) const {
             v.graphics.sharpen = float(sharpen);
         }
         read_key(doc, "settings.toml", "graphics", "widen_view", [](auto& d, auto& t, auto k) { return d.get_bool(t, k); }, v.graphics.widen_view);
+        read_key(doc, "settings.toml", "graphics", "remove_depth_blur", [](auto& d, auto& t, auto k) { return d.get_bool(t, k); }, v.graphics.remove_depth_blur);
         read_key(doc, "settings.toml", "graphics", "integer_scale", [](auto& d, auto& t, auto k) { return d.get_bool(t, k); }, v.graphics.integer_scale);
         double volume = v.audio.volume;
         read_key(doc, "settings.toml", "audio", "volume", [](auto& d, auto& t, auto k) { return d.get_number(t, k); }, volume);

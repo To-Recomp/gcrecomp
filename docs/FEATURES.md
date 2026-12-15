@@ -93,6 +93,11 @@ The imports, the restore and the backup run once, just before the game first ope
   game draws across the whole 640 pixels (a fade to black, a full-width bar) therefore stops short of the window's sides, and the game's own
   culling is unchanged, so objects at the new edges can appear suddenly.
 
+- **Depth blur** (`remove_depth_blur`): on the field maps the game blurs the scenery behind the characters (a depth of field). After the scene is copied to a
+  texture, it draws that copy back as two full-screen quads, a little larger than the picture and half transparent, each tested against the scene's depth
+  (compare on, no write): what lies behind that depth is drawn again, offset and blended. The option drops those draws (`is_depth_blur_pass`: an orthographic
+  quad of map 0 = the last copy, depth test on and not writing), so the picture stays sharp. The world map draws its copy back with the depth test off and is not touched.
+
 ## Play time, restart, bug report
 
 - `[play] seconds`: the time played; the Help page shows it and the overlay writes it once a minute (so up to a minute can be lost).
