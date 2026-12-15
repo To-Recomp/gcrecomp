@@ -181,6 +181,7 @@ if(GCRECOMP_BUILD_RUNTIME)
             src/gp/gp_record.cpp
             src/gp/png.cpp
             src/gp/gecko.cpp
+            src/gp/movie_filter.cpp
             src/gp/ffmpeg_cmd.cpp
             src/gp/runtime_features.cpp
             src/settings/settings.cpp
@@ -462,6 +463,9 @@ if(GCRECOMP_BUILD_TESTS)
     add_executable(gecko_test tests/gecko_test.cpp src/gp/gecko.cpp)
     target_include_directories(gecko_test PRIVATE src/gp)
     add_test(NAME gecko COMMAND gecko_test)
+    add_executable(movie_filter_test tests/movie_filter_test.cpp src/gp/movie_filter.cpp)
+    target_include_directories(movie_filter_test PRIVATE src/gp)
+    add_test(NAME movie_filter COMMAND movie_filter_test)
     add_executable(ffmpeg_cmd_test tests/ffmpeg_cmd_test.cpp src/gp/ffmpeg_cmd.cpp)
     target_include_directories(ffmpeg_cmd_test PRIVATE src/gp)
     add_test(NAME ffmpeg_cmd COMMAND ffmpeg_cmd_test)
