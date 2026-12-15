@@ -106,6 +106,7 @@ struct CopyRequest {
     int x, y, w, h;
     // The frame timeline (bench.h): the stream position of this copy, when the parse thread began the frame and met the copy.
     uint64_t stream_end = 0, parse_first_ns = 0, parse_end_ns = 0;
+    int64_t stamp_ns = 0;  // when the parse thread met a copy to the XFB (steady clock): the game's own frame timing, for the frame interpolation
     bool diag = false;  // a diagnostic bundle is recording this frame (diag.h): the renderer keeps the EFB picture of the copy
 };
 
@@ -157,6 +158,8 @@ void xform_palette(const State& s, float* d);
 namespace renderer {
 // The refresh rates (Hz, 90 and above) the display of the window can show at its current size, ascending: what the overlay offers for the frame interpolation.
 std::vector<int> display_refresh_rates();
+// The GL thread's timed work (the pictures the frame interpolation shows between the game's frames): called before each record and while idle; returns the microseconds until it is next due, or -1.
+int interp_poll();
 bool init(int window_w, int window_h, const char* screenshot_dir, int max_screenshots);
 void shutdown();
 // Room for the vertices of the next draw(): count * `stride` floats (kVertexFloats unless the renderer asked for compact vertices), which the parser fills and passes as DrawCall::vertices.

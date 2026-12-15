@@ -86,6 +86,7 @@ void copy_efb(const CopyRequest& request, const State&) { g_copies.push_back(req
 void acquire_context() {}
 void release_context() {}
 void idle_tick() {}
+int interp_poll() { return -1; }
 bool pump_events() { return true; }
 }  // namespace gcrecomp::gp::renderer
 

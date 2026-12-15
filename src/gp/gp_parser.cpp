@@ -1167,6 +1167,7 @@ private:
         const State& s = g_state;
         CopyRequest r;
         r.to_xfb = (value >> 14) & 1;
+        if (r.to_xfb) r.stamp_ns = std::chrono::steady_clock::now().time_since_epoch().count();
         if (!r.to_xfb) {
             uint32_t dest, bytes;
             if (renderer::copy_destination(s, value, &dest, &bytes) && dest != recent_copies_[0]) {
@@ -1940,6 +1941,7 @@ bool start_pipeline(size_t ring_bytes, int stages) {
         qh.acquire = &renderer::acquire_context;
         qh.release = &renderer::release_context;
         qh.idle = &renderer::idle_tick;
+        qh.poll = &renderer::interp_poll;
         if (!queue::start(qh, size_t(32) << 20)) {
             delete g_gl_state;
             g_gl_state = nullptr;

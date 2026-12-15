@@ -3262,16 +3262,25 @@ void main() {
 }
 )";
 
+constexpr int kInterpSlots = 3;  // the newest picture, the one before, and the one the next frame will be copied into (pictures between the last two may still be waiting)
+
 struct Interp {
     GLuint down = 0, search = 0, mix = 0;
-    GLuint pic[2] = {}, pic_fbo[2] = {}, low[2] = {}, low_fbo[2] = {}, mv = 0, mv_fbo = 0;
+    GLuint pic[kInterpSlots] = {}, pic_fbo[kInterpSlots] = {}, low[kInterpSlots] = {}, low_fbo[kInterpSlots] = {}, mv[kInterpSlots] = {}, mv_fbo[kInterpSlots] = {};
     int w = 0, h = 0, lw = 0, lh = 0;
-    int newest = 0;       // which of the two pictures is the newer
-    bool have_old = false;  // the older picture holds the frame before
+    int newest = -1;        // the slot of the newest picture
+    bool have_old = false;  // the slot before it holds the frame before
     double carry = 0.0;     // the part of a display refresh already elapsed when the frame began (0..1)
+    struct Pending {
+        int old, cur;  // the slots of the two frames the picture is made from
+        float t;       // its time between them
+    } pend[16];
+    int npend = 0, ipend = 0;  // the pictures waiting to be shown: pend[ipend..npend)
+    PresentRect rect{0, 0, 0, 0};  // where they go in the window
+    std::chrono::steady_clock::time_point next_due{}, last_swap{};
+    double tick = 1.0 / 144.0;  // seconds between two pictures
     bool tried = false, usable = false;
-    GLint down_pic = -1, mix_params = -1;
-    std::chrono::steady_clock::time_point last_swap{};
+    GLint mix_params = -1;
     double period = 1.0 / 60.0;  // seconds this frame of the game spans
 } g_interp;
 
@@ -3320,12 +3329,12 @@ static bool interp_init() {
     glUniform1i(glGetUniformLocation(I.mix, "u_mv"), 2);
     I.mix_params = glGetUniformLocation(I.mix, "u_params");
     glUseProgram(g_active);
-    glGenTextures(2, I.pic);
-    glGenTextures(2, I.low);
-    glGenTextures(1, &I.mv);
-    glGenFramebuffers(2, I.pic_fbo);
-    glGenFramebuffers(2, I.low_fbo);
-    glGenFramebuffers(1, &I.mv_fbo);
+    glGenTextures(kInterpSlots, I.pic);
+    glGenTextures(kInterpSlots, I.low);
+    glGenTextures(kInterpSlots, I.mv);
+    glGenFramebuffers(kInterpSlots, I.pic_fbo);
+    glGenFramebuffers(kInterpSlots, I.low_fbo);
+    glGenFramebuffers(kInterpSlots, I.mv_fbo);
     I.usable = true;
     return true;
 }
@@ -3335,21 +3344,24 @@ static bool interp_size(int w, int h) {
     Interp& I = g_interp;
     if (I.w == w && I.h == h) return true;
     const int lw = (w + 3) / 4, lh = (h + 3) / 4;
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < kInterpSlots; ++i) {
         interp_texture(I.pic[i], w, h);
         interp_texture(I.low[i], lw, lh);
+        interp_texture(I.mv[i], lw, lh);
     }
-    interp_texture(I.mv, lw, lh);
-    const GLuint targets[5][2] = {{I.pic_fbo[0], I.pic[0]}, {I.pic_fbo[1], I.pic[1]}, {I.low_fbo[0], I.low[0]}, {I.low_fbo[1], I.low[1]}, {I.mv_fbo, I.mv}};
     bool ok = true;
-    for (const auto& t : targets) {
-        glBindFramebuffer(GL_FRAMEBUFFER, t[0]);
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t[1], 0);
-        ok = ok && glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    for (int i = 0; i < kInterpSlots; ++i) {
+        const GLuint targets[3][2] = {{I.pic_fbo[i], I.pic[i]}, {I.low_fbo[i], I.low[i]}, {I.mv_fbo[i], I.mv[i]}};
+        for (const auto& t : targets) {
+            glBindFramebuffer(GL_FRAMEBUFFER, t[0]);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t[1], 0);
+            ok = ok && glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+        }
     }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     I.w = w, I.h = h, I.lw = lw, I.lh = lh;
-    I.have_old = false;  // the older picture is of another size
+    I.have_old = false;  // the older pictures are of another size
+    I.npend = I.ipend = 0;
     if (!ok) {
         std::fprintf(stderr, "[GL] the frame interpolation targets do not fit this GPU: the option does nothing\n");
         I.w = I.h = 0;
@@ -3391,127 +3403,205 @@ std::vector<int> display_refresh_rates() {
     return rates;
 }
 
-// How many pictures to show per frame of the game: the display's rate over the game's (measured), at most the target; with V-Sync on a swap waits for the
-// refresh, so the rate is held down to the display's current one. 1 = nothing is added (the option is off, the target is below 1.5 times the game's rate, or the
-// game is fast-forwarded or slowed).
-static double interp_rate() {
-    const int target = g_target_hz.load();
-    if (target < 90 || g_free_running.load() || g_present_rect.w < 16 || g_present_rect.h < 16) return 1.0;
-    double hz = target;
+// The rate (Hz) the pictures are shown at: the target, held to the display's current refresh rate with V-Sync on (a swap then waits for the refresh).
+static double interp_hz() {
+    double hz = g_target_hz.load();
     if (g_have_swap != 0) {
         const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(g_window));
         if (mode && mode->refresh_rate > 1.0f) hz = std::min<double>(hz, mode->refresh_rate);
     }
-    const double n = std::min(hz * g_interp.period, 8.0);
+    return hz;
+}
+
+// How many pictures to show per frame of the game: the display's rate over the game's. 1 = nothing is added (the option is off, the target is below 1.5 times the
+// game's rate, the game is fast-forwarded or slowed, or the queue is not the two-stage one that can show pictures in between).
+static double interp_rate() {
+    if (g_target_hz.load() < 90 || g_free_running.load() || g_present_rect.w < 16 || g_present_rect.h < 16 || !gcrecomp::gp::queue::active()) return 1.0;
+    const double n = std::min(interp_hz() * g_interp.period, 8.0);
     return n < 1.5 ? 1.0 : n;
 }
 
-// Called with the real picture drawn in the window's back buffer. Shows the pictures between the previous frame and this one except the last, which is left in
-// the back buffer for the caller to show (overlay and swap), and keeps this frame as the previous one for the next call.
-static const char* const dump_dir = std::getenv("GCRECOMP_INTERP_DUMP");  // GCRECOMP_INTERP_DUMP=dir (docs/DEBUGGING.md): the pictures made, and the real ones, as PPM files
+static const char* const dump_dir = std::getenv("GCRECOMP_INTERP_DUMP");  // GCRECOMP_INTERP_DUMP=dir (docs/DEBUGGING.md): the pictures made, as PPM files
 static const long dump_after = std::getenv("GCRECOMP_INTERP_DUMP_AFTER") ? std::atol(std::getenv("GCRECOMP_INTERP_DUMP_AFTER")) : 0;
 
-// Called with the real picture drawn in the window's back buffer. Shows the pictures between the previous frame and this one, then draws this one again
-// (the caller shows it: overlay and swap), and keeps it as the previous frame for the next call.
-static void interp_present(const PresentRect& rect) {
+// Shows one waiting picture: made from its two frames at its time, then the overlay, then the swap. Called on the GL thread between two records of the stream,
+// so what the renderer remembers about the framebuffer, the program and the units is forgotten afterwards.
+static void interp_show(const Interp::Pending& p) {
     Interp& I = g_interp;
-    // The time this frame of the game spans, from the retraces the game saw (not from when it reaches here: this thread waits between the pictures, so that would
-    // feed on itself): a game that presents every retrace spans one, one that presents every other (movies, menus) two.
-    {
-        static uint64_t last_retraces = 0;
-        const uint64_t retraces = vi::retrace_timer().count();
-        const double field = std::chrono::duration<double>(vi::retrace_timer().base_period()).count();
-        I.period = field * double(retraces > last_retraces && last_retraces != 0 ? std::min<uint64_t>(retraces - last_retraces, 4) : 1);
-        last_retraces = retraces;
+    flush_batch(kWhyOther);  // the draws queued so far use the state this changes
+    interp_pass_state();
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glViewport(I.rect.x, I.rect.y, I.rect.w, I.rect.h);
+    glUseProgram(I.mix);
+    interp_bind(0, I.pic[p.old]);
+    interp_bind(1, I.pic[p.cur]);
+    interp_bind(2, I.mv[p.cur]);
+    glUniform4f(I.mix_params, p.t, 0.0f, float(I.rect.x), float(I.rect.y));
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    if (dump_dir && *dump_dir && long(g_presented) >= dump_after) {
+        static int dumped = 0;
+        if (dumped < 90) {
+            const std::vector<uint8_t> px = read_window_rgb();
+            char path[512];
+            std::snprintf(path, sizeof path, "%s/interp_%03d_t%03d.ppm", dump_dir, dumped++, int(p.t * 100 + 0.5f));
+            if (FILE* f = std::fopen(path, "wb")) {
+                std::fprintf(f, "P6\n%d %d\n255\n", g_window_w, g_window_h);
+                std::fwrite(px.data(), 1, px.size(), f);
+                std::fclose(f);
+            }
+        }
     }
+    {
+        std::lock_guard<std::mutex> overlay_lock(g_overlay_mutex);
+        glActiveTexture(GL_TEXTURE0);
+        overlay_glue::draw(g_window_w, g_window_h, g_fps);
+    }
+    apply_swap_interval();
+    SDL_GL_SwapWindow(g_window);
+    I.last_swap = std::chrono::steady_clock::now();
+    SDL_GetWindowSizeInPixels(g_window, &g_window_w, &g_window_h);
+    // What the renderer remembers is no longer true.
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    for (int u = 0; u < 3; ++u) g_bound[u] = ~0u;
+    g_active_unit = -1;
+    g_efb_bound = false;
+    invalidate_shadow();
+    glUseProgram(g_active);
+    glBindVertexArray(g_vao_layout[g_layout]);
+}
+
+int interp_poll() {
+    Interp& I = g_interp;
+    if (I.ipend >= I.npend) return -1;
+    auto now = std::chrono::steady_clock::now();
+    if (now < I.next_due) return int(std::chrono::duration_cast<std::chrono::microseconds>(I.next_due - now).count());
+    interp_show(I.pend[I.ipend++]);
+    now = std::chrono::steady_clock::now();
+    const auto tick = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(I.tick));
+    if (g_have_swap != 0) {
+        // The swap came back at a refresh: the next picture is due one refresh later, a little early so that its swap waits only a moment.
+        I.next_due = now + tick - std::chrono::microseconds(700);
+    } else {
+        I.next_due = std::max(I.next_due + tick, now - tick);  // no V-Sync: a steady grid, catching up a little when late
+    }
+    if (I.ipend >= I.npend) return -1;
+    return std::max(0, int(std::chrono::duration_cast<std::chrono::microseconds>(I.next_due - now).count()));
+}
+
+// Called with the real picture drawn in the window's back buffer. Keeps it as the newest frame and, with the previous one, makes the pictures between them that
+// interp_poll shows over the next frame. Returns true when the real picture is not to be shown by the caller (the pictures replace it).
+static bool interp_present(const PresentRect& rect, int64_t stamp_ns) {
+    Interp& I = g_interp;
+    // The time this frame of the game spans, from when the game made it (the parse thread's stamp), rounded to whole fields. Taken at the XFB copy, it does not
+    // depend on how long this thread takes: the pictures are shown between the records, so the game is not made to wait for them.
+    const auto now = std::chrono::steady_clock::now();
+    const double field = std::chrono::duration<double>(vi::retrace_timer().base_period()).count();
+    {
+        static int64_t last_stamp = 0;
+        const double gap = last_stamp != 0 && stamp_ns > last_stamp ? double(stamp_ns - last_stamp) * 1e-9 : field;
+        I.period = field * std::clamp(std::round(gap / field), 1.0, 4.0);
+        last_stamp = stamp_ns;
+    }
+    // How long ago the game made this frame: more than three frames means this thread is far behind, and what is waiting is dropped.
+    const double lag = stamp_ns != 0 ? double(now.time_since_epoch().count() - stamp_ns) * 1e-9 : 0.0;
+    const bool behind = lag > 3.0 * I.period;
     const double n = interp_rate();
     const bool on = n > 1.0;
-    if (!on && !I.have_old) return;  // nothing is kept while the option is off
-    // What the renderer remembers about the units, the framebuffer and the program is no longer true once this has touched them.
-    const auto restore = [&] {
+    {
+        // GCRECOMP_INTERP_TRACE=1: once a second, the frames of the game reaching here, how often this thread was behind, the mean lag and period, the rate.
+        static const bool trace = std::getenv("GCRECOMP_INTERP_TRACE") != nullptr;
+        static auto since = now;
+        static int frames = 0, behinds = 0, shown = 0;
+        static double lag_sum = 0, period_sum = 0;
+        if (trace) {
+            static bool listed = false;
+            if (!listed) {
+                listed = true;
+                const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(g_window));
+                std::fprintf(stderr, "[interp] display now %dx%d at %.2f Hz; offered:", mode ? mode->w : 0, mode ? mode->h : 0, mode ? mode->refresh_rate : 0.0f);
+                for (int hz : display_refresh_rates()) std::fprintf(stderr, " %d", hz);
+                int count = 0;
+                SDL_DisplayMode** modes = SDL_GetFullscreenDisplayModes(SDL_GetDisplayForWindow(g_window), &count);
+                std::fprintf(stderr, "; all modes:");
+                for (int i = 0; modes && i < count; ++i) std::fprintf(stderr, " %dx%d@%.2f", modes[i]->w, modes[i]->h, modes[i]->refresh_rate);
+                std::fprintf(stderr, "\n");
+                SDL_free(modes);
+            }
+            ++frames, behinds += behind ? 1 : 0, lag_sum += lag, period_sum += I.period;
+            if (now - since >= std::chrono::seconds(1)) {
+                std::fprintf(stderr, "[interp] %d game frames/s, behind %d, lag %.1f ms, period %.1f ms, rate x%.2f, waiting %d\n", frames, behinds, lag_sum / frames * 1e3,
+                             period_sum / frames * 1e3, n, I.npend - I.ipend);
+                since = now, frames = behinds = shown = 0, lag_sum = period_sum = 0;
+            }
+        }
+    }
+    if (!on) {
+        I.have_old = false;
+        I.npend = I.ipend = 0;
+        I.carry = 0.0;
+        return false;
+    }
+    if (!interp_init() || !interp_size(rect.w, rect.h)) {
+        g_interp.npend = g_interp.ipend = 0;
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         for (int u = 0; u < 3; ++u) g_bound[u] = ~0u;
         g_active_unit = -1;
         glUseProgram(g_active);
         glBindVertexArray(g_vao_layout[g_layout]);
-        glViewport(rect.x, rect.y, rect.w, rect.h);
-    };
-    if (!interp_init() || !interp_size(rect.w, rect.h)) {
-        restore();
-        return;
+        return false;
     }
-    const int cur = I.have_old ? 1 - I.newest : 0;  // the picture slot for this frame
-    // The real picture, copied from the back buffer.
+    const int cur = (I.newest + 1) % kInterpSlots;  // the slot for this frame: the one the oldest pictures were made from
+    // The real picture, copied from the back buffer, and its reduced copy.
+    interp_pass_state();
     glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
     glReadBuffer(GL_BACK);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, I.pic_fbo[cur]);
     glBlitFramebuffer(rect.x, rect.y, rect.x + rect.w, rect.y + rect.h, 0, 0, rect.w, rect.h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-    if (on) {
-        interp_pass_state();
-        // The reduced picture and, when there is an older one, the motion between them.
-        glBindFramebuffer(GL_FRAMEBUFFER, I.low_fbo[cur]);
-        glViewport(0, 0, I.lw, I.lh);
-        glUseProgram(I.down);
-        interp_bind(0, I.pic[cur]);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
-    }
-    if (on && I.have_old) {
+    glBindFramebuffer(GL_FRAMEBUFFER, I.low_fbo[cur]);
+    glViewport(0, 0, I.lw, I.lh);
+    glUseProgram(I.down);
+    interp_bind(0, I.pic[cur]);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    bool deferred = false;
+    if (I.have_old) {
         const int old = I.newest;
-        glBindFramebuffer(GL_FRAMEBUFFER, I.mv_fbo);
+        // The motion from the older frame to this one.
+        glBindFramebuffer(GL_FRAMEBUFFER, I.mv_fbo[cur]);
         glViewport(0, 0, I.lw, I.lh);
         glUseProgram(I.search);
         interp_bind(0, I.low[cur]);
         interp_bind(1, I.low[old]);
         glDrawArrays(GL_TRIANGLES, 0, 3);
+        // What waits from before: pictures made from the slot this frame overwrites are dropped (the thread is far behind), the others are shown first.
+        int kept = 0;
+        for (int i = I.ipend; i < I.npend; ++i)
+            if (!behind && I.pend[i].old != cur && I.pend[i].cur != cur) I.pend[kept++] = I.pend[i];
+        // At most one picture may be left waiting: more would be a lag (this phase would last for ever) that the oldest ones, skipped, give back.
+        const int drop = std::max(0, kept - 1);
+        for (int i = drop; i < kept; ++i) I.pend[i - drop] = I.pend[i];
+        I.npend = kept - drop, I.ipend = 0;
         // The refreshes of the display that fall between the previous frame (time 0) and this one (time 1): the j-th is at (j - carry) / n, `carry` being the part
-        // of a refresh already elapsed when the frame before ended. The last is left in the back buffer for the caller to show.
-        const int p = std::max(1, int(I.carry + n + 1e-6));
-        for (int j = 1; j <= p; ++j) {
-            const double t = std::min(1.0, (double(j) - I.carry) / n);
-            // With V-Sync off nothing paces the swaps: wait for this picture's turn.
-            if (g_have_swap == 0) {
-                const auto due = I.last_swap + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(I.period / n));
-                if (due > std::chrono::steady_clock::now()) std::this_thread::sleep_until(due);
-            }
-            glBindFramebuffer(GL_FRAMEBUFFER, 0);
-            glViewport(rect.x, rect.y, rect.w, rect.h);
-            glUseProgram(I.mix);
-            interp_bind(0, I.pic[old]);
-            interp_bind(1, I.pic[cur]);
-            interp_bind(2, I.mv);
-            glUniform4f(I.mix_params, float(t), 0.0f, float(rect.x), float(rect.y));
-            glDrawArrays(GL_TRIANGLES, 0, 3);
-            if (dump_dir && *dump_dir && long(g_presented) >= dump_after) {
-                static int dumped = 0;
-                if (dumped < 90) {
-                    const std::vector<uint8_t> px = read_window_rgb();
-                    char path[512];
-                    std::snprintf(path, sizeof path, "%s/interp_%03d_t%03d.ppm", dump_dir, dumped++, int(t * 100 + 0.5));
-                    if (FILE* f = std::fopen(path, "wb")) {
-                        std::fprintf(f, "P6\n%d %d\n255\n", g_window_w, g_window_h);
-                        std::fwrite(px.data(), 1, px.size(), f);
-                        std::fclose(f);
-                    }
-                }
-            }
-            if (j == p) break;  // the caller shows this one
-            {
-                std::lock_guard<std::mutex> overlay_lock(g_overlay_mutex);
-                glActiveTexture(GL_TEXTURE0);
-                overlay_glue::draw(g_window_w, g_window_h, g_fps);
-            }
-            SDL_GL_SwapWindow(g_window);
-            I.last_swap = std::chrono::steady_clock::now();
-            glBindFramebuffer(GL_FRAMEBUFFER, 0);
-            glClearColor(0, 0, 0, 1);
-            glClear(GL_COLOR_BUFFER_BIT);
-        }
-        I.carry = std::clamp(I.carry + n - double(p), 0.0, 0.999999);
+        // of a refresh already elapsed when the frame before ended.
+        const int p = behind ? 1 : std::max(1, int(I.carry + n + 1e-6));
+        for (int j = 1; j <= p && I.npend < 16; ++j)
+            I.pend[I.npend++] = {old, cur, float(behind ? 1.0 : std::min(1.0, (double(j) - I.carry) / n))};
+        I.carry = behind ? 0.0 : std::clamp(I.carry + n - double(p), 0.0, 0.999999);
+        I.rect = rect;
+        I.tick = 1.0 / interp_hz();
+        if (I.next_due < now) I.next_due = now;
+        deferred = true;
     }
     I.newest = cur;
-    I.have_old = on;
-    if (!on) I.carry = 0.0;
-    restore();
+    I.have_old = true;
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    for (int u = 0; u < 3; ++u) g_bound[u] = ~0u;
+    g_active_unit = -1;
+    glUseProgram(g_active);
+    glBindVertexArray(g_vao_layout[g_layout]);
+    glViewport(rect.x, rect.y, rect.w, rect.h);
+    return deferred;
 }
 
 void copy_efb(const CopyRequest& r, const State& s) {
@@ -3611,7 +3701,7 @@ void copy_efb(const CopyRequest& r, const State& s) {
             win.h = g_window_h;
             win.rgb = read_window_rgb();
         }
-        interp_present(g_present_rect);
+        const bool deferred = interp_present(g_present_rect, r.stamp_ns);
         // The overlay (settings, frame rate) goes over the picture, after the screenshot and the diagnostic capture so
         // that those show the game alone. It restores the GL state it touches; the renderer's own state is
         // re-established by the next draw (the shadow was invalidated above).
@@ -3621,15 +3711,16 @@ void copy_efb(const CopyRequest& r, const State& s) {
             g_fps_frames = 0;
             g_fps_since = std::chrono::steady_clock::now();
         }
-        {
-            std::lock_guard<std::mutex> overlay_lock(g_overlay_mutex);
-            overlay_glue::draw(g_window_w, g_window_h, g_fps);
+        if (!deferred) {  // (with the frame interpolation the pictures, shown by interp_poll, replace it)
+            {
+                std::lock_guard<std::mutex> overlay_lock(g_overlay_mutex);
+                overlay_glue::draw(g_window_w, g_window_h, g_fps);
+            }
+            apply_swap_interval();
+            SDL_GL_SwapWindow(g_window);
+            if (bench::g_timing) bench::frames::swapped();
+            SDL_GetWindowSizeInPixels(g_window, &g_window_w, &g_window_h);
         }
-        apply_swap_interval();
-        SDL_GL_SwapWindow(g_window);
-        g_interp.last_swap = std::chrono::steady_clock::now();
-        if (bench::g_timing) bench::frames::swapped();
-        SDL_GetWindowSizeInPixels(g_window, &g_window_w, &g_window_h);
     }
     if (!r.to_xfb && !copy_efb_to_memory(s, s.bp[0x52])) {
         uint32_t dest, bytes;  // written now: the store guard's hold on the destination ends

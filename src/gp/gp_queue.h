@@ -22,6 +22,7 @@ struct Hooks {
     void (*acquire)();                     // the consumer thread starts: make the GL context current
     void (*release)();                     // it ends
     void (*idle)();                        // now and then while there is nothing to do
+    int (*poll)();                         // before each record and on every pass of the idle loop: microseconds until it wants to run again, or -1 for never; must be cheap
 };
 
 bool start(const Hooks& hooks, size_t ring_bytes);
