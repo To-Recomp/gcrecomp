@@ -19,6 +19,7 @@
 
 #include "card_tools.h"
 #include "diag.h"
+#include "gp_internal.h"
 #include "runtime_features.h"
 #include "gcrecomp/audio/audio_sink.h"
 #include "gcrecomp/gp/bindings.h"
@@ -120,6 +121,11 @@ public:
     std::vector<std::string> list(const std::string& name) override {
         if (name == "audio.devices") return audio::list_playback_devices();
         if (name == "gamepads") return input::connected_gamepads();
+        if (name == "display.refresh_rates") {
+            std::vector<std::string> out;
+            for (int hz : renderer::display_refresh_rates()) out.push_back(std::to_string(hz) + " Hz");
+            return out;
+        }
         return {};
     }
 

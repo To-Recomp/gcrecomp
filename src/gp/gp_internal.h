@@ -155,6 +155,8 @@ uint32_t xform_constants(const State& s, uint32_t base_pos_mtx, const uint32_t b
 void xform_palette(const State& s, float* d);
 
 namespace renderer {
+// The refresh rates (Hz, 90 and above) the display of the window can show at its current size, ascending: what the overlay offers for the frame interpolation.
+std::vector<int> display_refresh_rates();
 bool init(int window_w, int window_h, const char* screenshot_dir, int max_screenshots);
 void shutdown();
 // Room for the vertices of the next draw(): count * `stride` floats (kVertexFloats unless the renderer asked for compact vertices), which the parser fills and passes as DrawCall::vertices.

@@ -55,7 +55,7 @@ uint32_t xform_constants(const State& s, uint32_t base_pos_mtx, const uint32_t b
     }
     d[24] = s.xf_float(0x1020) * wide, d[25] = s.xf_float(0x1021) * wide, d[26] = s.xf_float(0x1022), d[27] = s.xf_float(0x1023);
     d[28] = s.xf_float(0x1024), d[29] = s.xf_float(0x1025), d[30] = s.xf_float(0x101F), d[31] = s.xf_float(0x101C);  // projection, far, z range
-    d[32] = s.xf[0x1026] != 0 ? 1.0f : 0.0f, d[33] = float(ntexgens), d[34] = 16777215.0f, d[35] = float(palette_index);
+    d[32] = s.xf[0x1026] == 0 ? 0.0f : wide < 1.0f ? 2.0f + wide : 1.0f, d[33] = float(ntexgens), d[34] = 16777215.0f, d[35] = float(palette_index);
     for (uint32_t i = 0; i < ntexgens; ++i) {
         const uint32_t info = s.xf[0x1040 + i];
         float* g = d + 36 + 16 * i;
@@ -1361,7 +1361,11 @@ private:
         if (!g_graphics) return;
         if (g_remove_depth_blur.load(std::memory_order_relaxed) && is_depth_blur_pass(prim, count)) return;
         float wide = g_projection_x_scale.load(std::memory_order_relaxed);  // widen_view: the x scale of the projection, 1 = the game's own
-        if (wide != 1.0f && keeps_full_width(count, l, data)) wide = 1.0f;
+        if (wide != 1.0f) {
+            // A perspective scene in a part of the picture (the minimap, a portrait) is not widened: only the one over the whole picture shows more at the sides.
+            if (g_state.xf[0x1026] == 0 && 2.0f * std::fabs(g_state.xf_float(0x101A)) < 600.0f) wide = 1.0f;
+            else if (keeps_full_width(count, l, data)) wide = 1.0f;
+        }
         static uint32_t parse_sample_counter = 0;
         bench::ScopedNs timer(g_render_stats.parse_ns, (++parse_sample_counter & (bench::ScopedNs::kSample - 1)) == 0);  // one draw in eight, counted eight times
 

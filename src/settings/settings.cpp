@@ -115,7 +115,7 @@ Values sanitized(Values v) {
     const auto finite_or = [](float x, float fallback) { return std::isfinite(x) ? x : fallback; };
     if (v.graphics.anisotropy != 1 && v.graphics.anisotropy != 2 && v.graphics.anisotropy != 4 && v.graphics.anisotropy != 8 && v.graphics.anisotropy != 16) v.graphics.anisotropy = 1;
     if (v.graphics.internal_scale < 1 || v.graphics.internal_scale > 4) v.graphics.internal_scale = 1;
-    if (v.graphics.frame_interpolation < 1 || v.graphics.frame_interpolation > 4) v.graphics.frame_interpolation = 1;
+    if (v.graphics.target_hz < 0 || v.graphics.target_hz > 1000) v.graphics.target_hz = 0;
     v.graphics.sharpen = std::clamp(finite_or(v.graphics.sharpen, 0.0f), 0.0f, 1.0f);
     v.speed.fast = std::clamp(finite_or(v.speed.fast, Values{}.speed.fast), 1.0f, 16.0f);
     v.speed.slow = std::clamp(finite_or(v.speed.slow, Values{}.speed.slow), 0.05f, 1.0f);
@@ -159,6 +159,12 @@ bool Store::load(Values& out) const {
             if (const auto a = doc.get_string("graphics", "texture_filter"); !a || !parse_texture_filter(*a, v.graphics.texture_filter))
                 std::fprintf(stderr, "[settings] settings.toml: graphics/texture_filter is not game, linear or nearest: using the default\n");
         }
+        if (doc.raw("graphics", "refresh_target")) {
+            // "120 Hz" (what the overlay writes), "120": the number a refresh rate starts with; "" or anything else is off.
+            const auto r = doc.get_string("graphics", "refresh_target");
+            if (!r) std::fprintf(stderr, "[settings] settings.toml: graphics/refresh_target is not a text such as \"120 Hz\": using the default\n");
+            else v.graphics.target_hz = int(std::strtol(r->c_str(), nullptr, 10));
+        }
         if (doc.raw("graphics", "scaling")) {
             if (const auto a = doc.get_string("graphics", "scaling"); !a || !parse_scaling(*a, v.graphics.scaling))
                 std::fprintf(stderr, "[settings] settings.toml: graphics/scaling is not smooth, sharp, sharp_bilinear or bicubic: using the default\n");
@@ -173,9 +179,7 @@ bool Store::load(Values& out) const {
                 std::fprintf(stderr, "[settings] settings.toml: graphics/anti_aliasing is not off or fxaa: using the default\n");
         }
         {
-            double scale = v.graphics.internal_scale, sharpen = v.graphics.sharpen, interpolation = v.graphics.frame_interpolation;
-            read_key(doc, "settings.toml", "graphics", "frame_interpolation", [](auto& d, auto& t, auto k) { return d.get_number(t, k); }, interpolation);
-            v.graphics.frame_interpolation = int(interpolation);
+            double scale = v.graphics.internal_scale, sharpen = v.graphics.sharpen;
             read_key(doc, "settings.toml", "graphics", "internal_scale", [](auto& d, auto& t, auto k) { return d.get_number(t, k); }, scale);
             read_key(doc, "settings.toml", "graphics", "sharpen", [](auto& d, auto& t, auto k) { return d.get_number(t, k); }, sharpen);
             v.graphics.internal_scale = int(scale);
