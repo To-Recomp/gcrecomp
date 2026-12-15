@@ -882,12 +882,12 @@ private:
     float xlast_[kXformHeaderMaxVec4 * 4];
     uint32_t xlast_n_ = 0, xgen_ = 0, xgen_pserial_ = 0;
     bool xgen_pm_ = false;
-    float xgen_wide_ = 1.0f;  // the x scale of the projection the cached header was built with (a full-width 2D quad is not narrowed, see full_width_quad)
+    float xgen_wide_ = 1.0f;  // the x scale of the projection the cached header was built with (a 2D backdrop is not narrowed, see keeps_full_width)
     bool xlast_valid_ = false;
     bool pal_dirty_ = true;
     bool xhdr_stale_ = true;  // a write to what the header is made of since it was built (xf_written, cp_write)  // the XF matrix memory changed since the last palette sent with a draw (GCRECOMP_GPU_XFORM)
     uint32_t light_gen_ = 0;  // counts the rebuilds of light_ (what the GL side was sent)
-    uint32_t last_copy_dest_ = 0;  // the destination of the last EFB copy to a texture (0: none yet), for is_depth_blur_pass
+    uint32_t recent_copies_[4] = {};  // the destinations of the last EFB copies to a texture, newest first (0: none): the pictures of the scene the game draws back
     uint32_t mat_words_[2] = {};
     float mat_cache_[2][4] = {};
     bool mat_valid_ = false;
@@ -1169,7 +1169,10 @@ private:
         r.to_xfb = (value >> 14) & 1;
         if (!r.to_xfb) {
             uint32_t dest, bytes;
-            last_copy_dest_ = renderer::copy_destination(s, value, &dest, &bytes) ? dest : 0;
+            if (renderer::copy_destination(s, value, &dest, &bytes) && dest != recent_copies_[0]) {
+                for (int i = 3; i > 0; --i) recent_copies_[i] = recent_copies_[i - 1];
+                recent_copies_[0] = dest;
+            }
         }
         if (!r.to_xfb && g_two_stage && sguard::enabled()) {
             uint32_t dest, bytes;  // the store guard (gp_guard.h): the guest must not store there before the GL thread has written the copy
@@ -1308,25 +1311,37 @@ private:
     // a depth is drawn again, offset and blended: the blur behind the characters. The world map draws its copy back with the depth test off.
     bool is_depth_blur_pass(Primitive prim, uint32_t count) const {
         const State& s = g_state;
-        if (prim != kQuads || count != 4 || last_copy_dest_ == 0 || s.xf[0x1026] == 0) return false;
+        if (prim != kQuads || count != 4 || s.xf[0x1026] == 0) return false;
         const uint32_t z = s.bp[0x40];
         if ((z & 1) == 0 || (z & 0x10) != 0 || ((z >> 1) & 7) == 7) return false;  // the depth test on, not always passing, and no depth write
-        return ((s.bp[0x94] & 0x1FFFFF) << 5) == last_copy_dest_;                   // map 0 is the last copy
+        return is_scene_copy(0);                                                    // map 0 is a copy of the scene
     }
 
-    // widen_view narrows the 2D layers to a 4:3 picture in the middle of a wide window. A quad that covers the game's whole 640 pixels and is a backdrop (a
-    // fade or a tint, which have no texture, or the picture of the scene the game copied earlier: the background of the save menu) is not narrowed, so it
-    // fills the window instead of leaving black sides. Movies, textured too, are not backdrops of that kind and stay 4:3.
-    bool is_full_width_quad(Primitive prim, uint32_t count, const Layout& l, const uint8_t* data) const {
+    // Whether texture map `m` holds a copy of the scene the game made (EFB to texture) a little while ago.
+    bool is_scene_copy(uint32_t m) const {
         const State& s = g_state;
-        if (prim != kQuads || count != 4 || s.xf[0x1026] == 0 || l.pos == kNone || l.pmidx || l.pos_dec == nullptr) return false;
-        if ((s.bp[0] & 0xF) != 0 && ((s.bp[0x94] & 0x1FFFFF) << 5) != last_copy_dest_) return false;  // textured: only the copy of a scene
+        const uint32_t addr = (s.bp[(m < 4 ? 0x94u : 0xB0u) + m] & 0x1FFFFF) << 5;
+        for (uint32_t c : recent_copies_)
+            if (c != 0 && c == addr) return true;
+        return false;
+    }
+
+    // widen_view narrows the 2D layers to a 4:3 picture in the middle of a wide window. What the game draws over the whole picture as a backdrop is not
+    // narrowed, so it fills the window instead of leaving the scene's sides uncovered: any draw textured with a copy of the scene (the save menu's
+    // background, the shards and the ripples of the battle transitions, the results screen), and an untextured one that reaches the picture's left or right
+    // edge (a fade, a tint, the lines of a gradient veil). Movies and other pictures, textured with something else, stay 4:3.
+    bool keeps_full_width(uint32_t count, const Layout& l, const uint8_t* data) const {
+        const State& s = g_state;
+        if (s.xf[0x1026] == 0 || l.pos == kNone || l.pmidx || l.pos_dec == nullptr) return false;
+        const uint32_t tref = s.bp[0x28];
+        if ((tref & 0x40) != 0) return is_scene_copy(tref & 7);  // stage 0 reads a texture
+        if (count > 64) return false;
         const uint32_t base_pos_mtx = s.matidx_a & 0x3F;
         uint32_t skip = 0;
         for (int i = 0; i < 8; ++i) skip += l.texmidx[i] ? 1u : 0u;
         const float a = s.xf_float(0x1020), b = s.xf_float(0x1021);  // orthographic: x_ndc = a * x + b
         float lo = 1e30f, hi = -1e30f;
-        for (uint32_t v = 0; v < 4; ++v) {
+        for (uint32_t v = 0; v < count; ++v) {
             const uint8_t* p = data + size_t(v) * l.size + skip;
             if (l.pos == kIndex8) p = g_mem.gp_ptr(s.array_base[0]) + size_t(*p) * s.array_stride[0];
             else if (l.pos == kIndex16) p = g_mem.gp_ptr(s.array_base[0]) + size_t(be16(p)) * s.array_stride[0];
@@ -1336,7 +1351,7 @@ private:
             const float ndc = a * x + b;
             lo = std::min(lo, ndc), hi = std::max(hi, ndc);
         }
-        return lo <= -0.99f && hi >= 0.99f;
+        return lo <= -0.99f || hi >= 0.99f;
     }
 
     void draw(Primitive prim, uint32_t count, const Layout& l, const uint8_t* data) {
@@ -1346,7 +1361,7 @@ private:
         if (!g_graphics) return;
         if (g_remove_depth_blur.load(std::memory_order_relaxed) && is_depth_blur_pass(prim, count)) return;
         float wide = g_projection_x_scale.load(std::memory_order_relaxed);  // widen_view: the x scale of the projection, 1 = the game's own
-        if (wide != 1.0f && is_full_width_quad(prim, count, l, data)) wide = 1.0f;
+        if (wide != 1.0f && keeps_full_width(count, l, data)) wide = 1.0f;
         static uint32_t parse_sample_counter = 0;
         bench::ScopedNs timer(g_render_stats.parse_ns, (++parse_sample_counter & (bench::ScopedNs::kSample - 1)) == 0);  // one draw in eight, counted eight times
 
