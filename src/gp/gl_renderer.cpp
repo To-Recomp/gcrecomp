@@ -3369,6 +3369,9 @@ static int interp_factor() {
     return want;
 }
 
+static const char* const dump_dir = std::getenv("GCRECOMP_INTERP_DUMP");  // GCRECOMP_INTERP_DUMP=dir (docs/DEBUGGING.md): the pictures made, and the real ones, as PPM files
+static const long dump_after = std::getenv("GCRECOMP_INTERP_DUMP_AFTER") ? std::atol(std::getenv("GCRECOMP_INTERP_DUMP_AFTER")) : 0;
+
 // Called with the real picture drawn in the window's back buffer. Shows the pictures between the previous frame and this one, then draws this one again
 // (the caller shows it: overlay and swap), and keeps it as the previous frame for the next call.
 static void interp_present(const PresentRect& rect) {
@@ -3457,6 +3460,19 @@ static void interp_present(const PresentRect& rect) {
         glBindFramebuffer(GL_READ_FRAMEBUFFER, I.pic_fbo[cur]);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
         glBlitFramebuffer(0, 0, rect.w, rect.h, rect.x, rect.y, rect.x + rect.w, rect.y + rect.h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        if (dump_dir && *dump_dir && long(g_presented) >= dump_after) {  // the real picture too, to compare the ones between with
+            static int real_dumped = 0;
+            if (real_dumped < 60) {
+                const std::vector<uint8_t> px = read_window_rgb();
+                char path[512];
+                std::snprintf(path, sizeof path, "%s/real_%03d.ppm", dump_dir, real_dumped++);
+                if (FILE* f = std::fopen(path, "wb")) {
+                    std::fprintf(f, "P6\n%d %d\n255\n", g_window_w, g_window_h);
+                    std::fwrite(px.data(), 1, px.size(), f);
+                    std::fclose(f);
+                }
+            }
+        }
     } else if (n >= 2) {
         // The first frame after the option was switched on (or the size changed): it only becomes the older picture. Its reduced copy is made on the next call.
         interp_pass_state();
