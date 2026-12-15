@@ -45,7 +45,7 @@ float State::xf_float(uint32_t addr) const {
     return f;
 }
 
-uint32_t xform_constants(const State& s, uint32_t base_pos_mtx, const uint32_t base_tex_mtx[8], int palette_index, float* d) {
+uint32_t xform_constants(const State& s, uint32_t base_pos_mtx, const uint32_t base_tex_mtx[8], int palette_index, float wide, float* d) {
     const uint32_t ntexgens = std::min<uint32_t>(s.bp[0x00] & 0xF, 8);
     const bool own = palette_index < 0;
     for (uint32_t k = 0; k < 12; ++k) d[k] = own ? s.xf_float(base_pos_mtx * 4 + k) : 0.0f;
@@ -53,7 +53,6 @@ uint32_t xform_constants(const State& s, uint32_t base_pos_mtx, const uint32_t b
         for (uint32_t c = 0; c < 3; ++c) d[12 + r * 4 + c] = own ? s.xf_float(0x400 + (base_pos_mtx & 31) * 3 + r * 3 + c) : 0.0f;
         d[12 + r * 4 + 3] = 0.0f;
     }
-    const float wide = g_projection_x_scale.load(std::memory_order_relaxed);  // 3D and 2D layers alike: see widen_view
     d[24] = s.xf_float(0x1020) * wide, d[25] = s.xf_float(0x1021) * wide, d[26] = s.xf_float(0x1022), d[27] = s.xf_float(0x1023);
     d[28] = s.xf_float(0x1024), d[29] = s.xf_float(0x1025), d[30] = s.xf_float(0x101F), d[31] = s.xf_float(0x101C);  // projection, far, z range
     d[32] = s.xf[0x1026] != 0 ? 1.0f : 0.0f, d[33] = float(ntexgens), d[34] = 16777215.0f, d[35] = float(palette_index);
@@ -883,6 +882,7 @@ private:
     float xlast_[kXformHeaderMaxVec4 * 4];
     uint32_t xlast_n_ = 0, xgen_ = 0, xgen_pserial_ = 0;
     bool xgen_pm_ = false;
+    float xgen_wide_ = 1.0f;  // the x scale of the projection the cached header was built with (a full-width 2D quad is not narrowed, see full_width_quad)
     bool xlast_valid_ = false;
     bool pal_dirty_ = true;
     bool xhdr_stale_ = true;  // a write to what the header is made of since it was built (xf_written, cp_write)  // the XF matrix memory changed since the last palette sent with a draw (GCRECOMP_GPU_XFORM)
@@ -1314,12 +1314,39 @@ private:
         return ((s.bp[0x94] & 0x1FFFFF) << 5) == last_copy_dest_;                   // map 0 is the last copy
     }
 
+    // widen_view narrows the 2D layers to a 4:3 picture in the middle of a wide window. A quad that covers the game's whole 640 pixels and is a backdrop (a
+    // fade or a tint, which have no texture, or the picture of the scene the game copied earlier: the background of the save menu) is not narrowed, so it
+    // fills the window instead of leaving black sides. Movies, textured too, are not backdrops of that kind and stay 4:3.
+    bool is_full_width_quad(Primitive prim, uint32_t count, const Layout& l, const uint8_t* data) const {
+        const State& s = g_state;
+        if (prim != kQuads || count != 4 || s.xf[0x1026] == 0 || l.pos == kNone || l.pmidx || l.pos_dec == nullptr) return false;
+        if ((s.bp[0] & 0xF) != 0 && ((s.bp[0x94] & 0x1FFFFF) << 5) != last_copy_dest_) return false;  // textured: only the copy of a scene
+        const uint32_t base_pos_mtx = s.matidx_a & 0x3F;
+        uint32_t skip = 0;
+        for (int i = 0; i < 8; ++i) skip += l.texmidx[i] ? 1u : 0u;
+        const float a = s.xf_float(0x1020), b = s.xf_float(0x1021);  // orthographic: x_ndc = a * x + b
+        float lo = 1e30f, hi = -1e30f;
+        for (uint32_t v = 0; v < 4; ++v) {
+            const uint8_t* p = data + size_t(v) * l.size + skip;
+            if (l.pos == kIndex8) p = g_mem.gp_ptr(s.array_base[0]) + size_t(*p) * s.array_stride[0];
+            else if (l.pos == kIndex16) p = g_mem.gp_ptr(s.array_base[0]) + size_t(be16(p)) * s.array_stride[0];
+            float pos[3];
+            l.pos_dec(p, l.pos_scale, pos);
+            const float x = pos[0] * s.xf_float(base_pos_mtx * 4) + pos[1] * s.xf_float(base_pos_mtx * 4 + 1) + pos[2] * s.xf_float(base_pos_mtx * 4 + 2) + s.xf_float(base_pos_mtx * 4 + 3);
+            const float ndc = a * x + b;
+            lo = std::min(lo, ndc), hi = std::max(hi, ndc);
+        }
+        return lo <= -0.99f && hi >= 0.99f;
+    }
+
     void draw(Primitive prim, uint32_t count, const Layout& l, const uint8_t* data) {
         if (count == 0) return;
         ++g_stats.draws;
         g_stats.vertices += count;
         if (!g_graphics) return;
         if (g_remove_depth_blur.load(std::memory_order_relaxed) && is_depth_blur_pass(prim, count)) return;
+        float wide = g_projection_x_scale.load(std::memory_order_relaxed);  // widen_view: the x scale of the projection, 1 = the game's own
+        if (wide != 1.0f && is_full_width_quad(prim, count, l, data)) wide = 1.0f;
         static uint32_t parse_sample_counter = 0;
         bench::ScopedNs timer(g_render_stats.parse_ns, (++parse_sample_counter & (bench::ScopedNs::kSample - 1)) == 0);  // one draw in eight, counted eight times
 
@@ -1388,10 +1415,10 @@ private:
             }
             // The header is a function of the register state (s.gen counts every BP / XF write) and of the palette: while those are those of the
             // last draw's, so is the header, and it is not built.
-            const bool unchanged = xlast_valid_ && !xhdr_stale_ && xgen_ == s.gen && xgen_pm_ == xpm && (!xpm || xgen_pserial_ == g_pserial);
+            const bool unchanged = xlast_valid_ && !xhdr_stale_ && xgen_ == s.gen && xgen_wide_ == wide && xgen_pm_ == xpm && (!xpm || xgen_pserial_ == g_pserial);
             if (!unchanged) {
-                const uint32_t hdr = xform_constants(s, base_pos_mtx, base_tex_mtx, xpm ? xform_palette_index(g_pserial) : -1, xhdr_);
-                xgen_ = s.gen, xgen_pm_ = xpm, xgen_pserial_ = g_pserial;
+                const uint32_t hdr = xform_constants(s, base_pos_mtx, base_tex_mtx, xpm ? xform_palette_index(g_pserial) : -1, wide, xhdr_);
+                xgen_ = s.gen, xgen_wide_ = wide, xgen_pm_ = xpm, xgen_pserial_ = g_pserial;
                 xhdr_stale_ = false;
                 if (!xlast_valid_ || xlast_n_ != hdr || std::memcmp(xlast_, xhdr_, size_t(hdr) * 16) != 0) {
                     std::memcpy(xlast_, xhdr_, size_t(hdr) * 16);
@@ -1413,7 +1440,6 @@ private:
 
         // Projection (XF 0x1020..0x1026).
         const bool ortho = s.xf[0x1026] != 0;
-        const float wide = g_projection_x_scale.load(std::memory_order_relaxed);
         const float p0 = s.xf_float(0x1020) * wide, p1 = s.xf_float(0x1021) * wide, p2 = s.xf_float(0x1022),
                     p3 = s.xf_float(0x1023), p4 = s.xf_float(0x1024), p5 = s.xf_float(0x1025);
         // Viewport depth mapping (XF 0x101C zRange, 0x101F far).

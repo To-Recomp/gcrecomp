@@ -150,7 +150,7 @@ void feed(const uint8_t* data, size_t n);
 // normal matrix, [6] p0..p3, [7] p4, p5, the far depth and the depth range of the viewport, [8] orthographic, the number of texgens, 16777215, and
 // where the palette is (`palette_index`, -1 for a draw without matrix indices, whose position and normal matrices are then in [0..5]; with indices they are
 // zero, so that draws of one object send one header); then per texgen 4 vec4s: row and projective, and the 3 rows of its matrix. Returns the vec4s written.
-uint32_t xform_constants(const State& s, uint32_t base_pos_mtx, const uint32_t base_tex_mtx[8], int palette_index, float* d);
+uint32_t xform_constants(const State& s, uint32_t base_pos_mtx, const uint32_t base_tex_mtx[8], int palette_index, float wide, float* d);
 // The matrix palette (kXformPaletteVec4 vec4s): XF words 0..263 and the normal matrices from 0x400.
 void xform_palette(const State& s, float* d);
 
