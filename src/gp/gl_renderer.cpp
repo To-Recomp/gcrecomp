@@ -128,6 +128,7 @@ std::atomic<settings::AntiAliasing> g_anti_aliasing{settings::AntiAliasing::Off}
 std::atomic<float> g_sharpen{0.0f};
 std::atomic<bool> g_movie_deinterlace{true};
 std::atomic<bool> g_movie_upscale{false};
+std::atomic<int> g_frame_interpolation{1};
 float g_max_anisotropy = 1.0f;  // what the driver offers (GL_EXT_texture_filter_anisotropic); 1: none
 std::atomic<settings::Aspect> g_aspect{settings::Aspect::Stretch};  // without settings (tests, tools) the picture fills the window, as it always did
 bool g_overlay_was_visible = false;
@@ -3173,6 +3174,303 @@ static bool copy_efb_to_memory(const State& s, uint32_t copy_cmd) {
 
 static void apply_swap_interval();
 
+// ---- Frame interpolation (docs/FEATURES.md, "Frame interpolation") ----
+// With `frame_interpolation = n` the picture the game made for a retrace is not shown at once: n - 1 pictures made from it and the one before are shown
+// first, spaced by 1/n of the frame, then the real one. A picture in between comes from a motion search on the finished pictures (the window's, after the
+// post pass): the pictures are reduced to a quarter of their size, each block of 3 x 3 texels of the new one is looked for in the old one within 3 texels
+// (a motion vector per texel of the reduced picture), and the picture at fraction t is drawn from both frames, each moved by its part of the vector. Where the
+// two disagree after the move (something that appears, a cut) the nearer frame is shown unchanged: no ghosts. It costs one frame of latency.
+const char* kInterpDownFragmentShader = R"(#version 330 core
+uniform sampler2D u_pic;
+out vec4 o_color;
+void main() {
+    vec2 inv = 1.0 / vec2(textureSize(u_pic, 0));
+    vec2 c = floor(gl_FragCoord.xy) * 4.0 + 2.0;  // the 4 x 4 block of the picture this texel stands for, by four bilinear taps of 2 x 2
+    o_color = 0.25 * (texture(u_pic, (c + vec2(-1.0, -1.0)) * inv) + texture(u_pic, (c + vec2(1.0, -1.0)) * inv) +
+                      texture(u_pic, (c + vec2(-1.0, 1.0)) * inv) + texture(u_pic, (c + vec2(1.0, 1.0)) * inv));
+}
+)";
+
+const char* kInterpSearchFragmentShader = R"(#version 330 core
+uniform sampler2D u_new;   // the reduced newer picture
+uniform sampler2D u_old;   // the reduced older one
+out vec4 o_color;
+const int R = 3;
+void main() {
+    ivec2 size = textureSize(u_new, 0);
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    float best = 1e9;
+    ivec2 bd = ivec2(0);
+    for (int dy = -R; dy <= R; ++dy) {
+        for (int dx = -R; dx <= R; ++dx) {
+            float sad = 0.0;
+            for (int by = -1; by <= 1; ++by) {
+                for (int bx = -1; bx <= 1; ++bx) {
+                    ivec2 q = clamp(p + ivec2(bx, by), ivec2(0), size - 1);
+                    ivec2 o = clamp(q - ivec2(dx, dy), ivec2(0), size - 1);
+                    vec3 a = texelFetch(u_new, q, 0).rgb, b = texelFetch(u_old, o, 0).rgb;
+                    sad += abs(a.r - b.r) + abs(a.g - b.g) + abs(a.b - b.b);
+                }
+            }
+            sad += 0.02 * float(abs(dx) + abs(dy));  // a still picture stays still
+            if (sad < best) { best = sad; bd = ivec2(dx, dy); }
+        }
+    }
+    o_color = vec4(vec2(bd + R) / float(2 * R), clamp(best / 27.0 * 4.0, 0.0, 1.0), 1.0);
+}
+)";
+
+const char* kInterpMixFragmentShader = R"(#version 330 core
+uniform sampler2D u_old;   // the older full picture
+uniform sampler2D u_new;   // the newer one
+uniform sampler2D u_mv;    // the motion vectors, one per 4 x 4 texels
+uniform vec4 u_params;     // x: t, the fraction between the two; z, w: where the picture's corner is in the output
+out vec4 o_color;
+const int R = 3;
+vec2 motion(ivec2 t, ivec2 msize) {
+    return (texelFetch(u_mv, clamp(t, ivec2(0), msize - 1), 0).rg * float(2 * R)) - float(R);
+}
+void main() {
+    ivec2 psize = textureSize(u_new, 0), msize = textureSize(u_mv, 0);
+    vec2 uv = (gl_FragCoord.xy - u_params.zw) / vec2(psize);
+    // The vector at this point, from the four nearest texels of the reduced picture (bilinear), in texels of the reduced picture.
+    vec2 lp = (gl_FragCoord.xy - u_params.zw) / 4.0 - 0.5;
+    ivec2 i0 = ivec2(floor(lp));
+    vec2 f = lp - vec2(i0);
+    vec2 d = mix(mix(motion(i0, msize), motion(i0 + ivec2(1, 0), msize), f.x), mix(motion(i0 + ivec2(0, 1), msize), motion(i0 + ivec2(1, 1), msize), f.x), f.y);
+    vec2 duv = d * 4.0 / vec2(psize);
+    float t = u_params.x;
+    vec3 a = texture(u_old, uv - duv * t).rgb;
+    vec3 b = texture(u_new, uv + duv * (1.0 - t)).rgb;
+    float err = dot(abs(a - b), vec3(1.0 / 3.0));
+    vec3 plain = t < 0.5 ? texture(u_old, uv).rgb : texture(u_new, uv).rgb;
+    o_color = vec4(mix(mix(a, b, t), plain, smoothstep(0.06, 0.2, err)), 1.0);
+}
+)";
+
+struct Interp {
+    GLuint down = 0, search = 0, mix = 0;
+    GLuint pic[2] = {}, pic_fbo[2] = {}, low[2] = {}, low_fbo[2] = {}, mv = 0, mv_fbo = 0;
+    int w = 0, h = 0, lw = 0, lh = 0;
+    int newest = 0;       // which of the two pictures is the newer
+    bool have_old = false;  // the older picture holds the frame before
+    bool tried = false, usable = false;
+    GLint down_pic = -1, mix_params = -1;
+    std::chrono::steady_clock::time_point last_real{}, last_swap{};
+    double period = 1.0 / 60.0;  // seconds between two frames of the game (smoothed)
+} g_interp;
+
+static void interp_texture(GLuint tex, int w, int h) {
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+}
+
+static bool interp_init() {
+    Interp& I = g_interp;
+    if (I.tried) return I.usable;
+    I.tried = true;
+    const GLuint vs = compile(GL_VERTEX_SHADER, kPresentVertexShader);
+    auto build = [&](const char* source) -> GLuint {
+        const GLuint fs = compile(GL_FRAGMENT_SHADER, source);
+        if (!vs || !fs) return 0;
+        const GLuint prog = glCreateProgram();
+        glAttachShader(prog, vs);
+        glAttachShader(prog, fs);
+        glLinkProgram(prog);
+        GLint ok = 0;
+        glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+        return ok ? prog : 0;
+    };
+    I.down = build(kInterpDownFragmentShader);
+    I.search = build(kInterpSearchFragmentShader);
+    I.mix = build(kInterpMixFragmentShader);
+    if (!I.down || !I.search || !I.mix || !g_present_vao) {
+        std::fprintf(stderr, "[GL] the frame interpolation passes did not build: the option does nothing\n");
+        glUseProgram(g_active);
+        return false;
+    }
+    glUseProgram(I.down);
+    glUniform1i(glGetUniformLocation(I.down, "u_pic"), 0);
+    glUseProgram(I.search);
+    glUniform1i(glGetUniformLocation(I.search, "u_new"), 0);
+    glUniform1i(glGetUniformLocation(I.search, "u_old"), 1);
+    glUseProgram(I.mix);
+    glUniform1i(glGetUniformLocation(I.mix, "u_old"), 0);
+    glUniform1i(glGetUniformLocation(I.mix, "u_new"), 1);
+    glUniform1i(glGetUniformLocation(I.mix, "u_mv"), 2);
+    I.mix_params = glGetUniformLocation(I.mix, "u_params");
+    glUseProgram(g_active);
+    glGenTextures(2, I.pic);
+    glGenTextures(2, I.low);
+    glGenTextures(1, &I.mv);
+    glGenFramebuffers(2, I.pic_fbo);
+    glGenFramebuffers(2, I.low_fbo);
+    glGenFramebuffers(1, &I.mv_fbo);
+    I.usable = true;
+    return true;
+}
+
+// (Re)creates the pictures for a rectangle of w x h; false when the GPU cannot make them.
+static bool interp_size(int w, int h) {
+    Interp& I = g_interp;
+    if (I.w == w && I.h == h) return true;
+    const int lw = (w + 3) / 4, lh = (h + 3) / 4;
+    for (int i = 0; i < 2; ++i) {
+        interp_texture(I.pic[i], w, h);
+        interp_texture(I.low[i], lw, lh);
+    }
+    interp_texture(I.mv, lw, lh);
+    const GLuint targets[5][2] = {{I.pic_fbo[0], I.pic[0]}, {I.pic_fbo[1], I.pic[1]}, {I.low_fbo[0], I.low[0]}, {I.low_fbo[1], I.low[1]}, {I.mv_fbo, I.mv}};
+    bool ok = true;
+    for (const auto& t : targets) {
+        glBindFramebuffer(GL_FRAMEBUFFER, t[0]);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t[1], 0);
+        ok = ok && glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    I.w = w, I.h = h, I.lw = lw, I.lh = lh;
+    I.have_old = false;  // the older picture is of another size
+    if (!ok) {
+        std::fprintf(stderr, "[GL] the frame interpolation targets do not fit this GPU: the option does nothing\n");
+        I.w = I.h = 0;
+    }
+    return ok;
+}
+
+static void interp_pass_state() {
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_COLOR_LOGIC_OP);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glBindVertexArray(g_present_vao);
+}
+
+static void interp_bind(int unit, GLuint tex) {
+    glActiveTexture(GL_TEXTURE0 + unit);
+    glBindTexture(GL_TEXTURE_2D, tex);
+}
+
+// How many pictures to show per frame of the game: the option, held down by what the display can show (with V-Sync on, a swap waits for the refresh, so
+// the pictures must fit in the frame) and off while the game is fast-forwarded or slowed.
+static int interp_factor() {
+    const int want = g_frame_interpolation.load();
+    if (want < 2 || g_free_running.load() || g_present_rect.w < 16 || g_present_rect.h < 16) return 1;
+    if (g_have_swap != 0) {
+        const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(g_window));
+        if (mode && mode->refresh_rate > 1.0f) return std::clamp(int(mode->refresh_rate * g_interp.period + 0.1), 1, want);
+    }
+    return want;
+}
+
+// Called with the real picture drawn in the window's back buffer. Shows the pictures between the previous frame and this one, then draws this one again
+// (the caller shows it: overlay and swap), and keeps it as the previous frame for the next call.
+static void interp_present(const PresentRect& rect) {
+    Interp& I = g_interp;
+    const auto now = std::chrono::steady_clock::now();
+    if (I.last_real.time_since_epoch().count() != 0) {
+        const double gap = std::chrono::duration<double>(now - I.last_real).count();
+        if (gap > 0.004 && gap < 0.1) I.period += (gap - I.period) * 0.1;
+    }
+    I.last_real = now;
+    const int n = interp_factor();
+    if (n < 2 && !I.have_old) return;  // nothing is kept while the option is off
+    // What the renderer remembers about the units, the framebuffer and the program is no longer true once this has touched them.
+    const auto restore = [&] {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        for (int u = 0; u < 3; ++u) g_bound[u] = ~0u;
+        g_active_unit = -1;
+        glUseProgram(g_active);
+        glBindVertexArray(g_vao_layout[g_layout]);
+        glViewport(rect.x, rect.y, rect.w, rect.h);
+    };
+    if (!interp_init() || !interp_size(rect.w, rect.h)) {
+        restore();
+        return;
+    }
+    const int cur = I.have_old ? 1 - I.newest : 0;  // the picture slot for this frame
+    // The real picture, copied from the back buffer.
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    glReadBuffer(GL_BACK);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, I.pic_fbo[cur]);
+    glBlitFramebuffer(rect.x, rect.y, rect.x + rect.w, rect.y + rect.h, 0, 0, rect.w, rect.h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    if (n >= 2 && I.have_old) {
+        const int old = I.newest;
+        interp_pass_state();
+        // The reduced pictures and the motion between them.
+        glBindFramebuffer(GL_FRAMEBUFFER, I.low_fbo[cur]);
+        glViewport(0, 0, I.lw, I.lh);
+        glUseProgram(I.down);
+        interp_bind(0, I.pic[cur]);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glBindFramebuffer(GL_FRAMEBUFFER, I.mv_fbo);
+        glViewport(0, 0, I.lw, I.lh);
+        glUseProgram(I.search);
+        interp_bind(0, I.low[cur]);
+        interp_bind(1, I.low[old]);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        for (int j = 1; j < n; ++j) {
+            // With V-Sync off nothing paces the swaps: wait for this picture's turn.
+            if (g_have_swap == 0) {
+                const auto due = I.last_swap + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(I.period / n));
+                if (due > std::chrono::steady_clock::now()) std::this_thread::sleep_until(due);
+            }
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glViewport(rect.x, rect.y, rect.w, rect.h);
+            glUseProgram(I.mix);
+            interp_bind(0, I.pic[old]);
+            interp_bind(1, I.pic[cur]);
+            interp_bind(2, I.mv);
+            glUniform4f(I.mix_params, float(j) / float(n), 0.0f, float(rect.x), float(rect.y));
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            if (dump_dir && *dump_dir && long(g_presented) >= dump_after) {
+                static int dumped = 0;
+                if (dumped < 60) {
+                    const std::vector<uint8_t> px = read_window_rgb();
+                    char path[512];
+                    std::snprintf(path, sizeof path, "%s/interp_%03d_%d.ppm", dump_dir, dumped++, j);
+                    if (FILE* f = std::fopen(path, "wb")) {
+                        std::fprintf(f, "P6\n%d %d\n255\n", g_window_w, g_window_h);
+                        std::fwrite(px.data(), 1, px.size(), f);
+                        std::fclose(f);
+                    }
+                }
+            }
+            {
+                std::lock_guard<std::mutex> overlay_lock(g_overlay_mutex);
+                glActiveTexture(GL_TEXTURE0);
+                overlay_glue::draw(g_window_w, g_window_h, g_fps);
+            }
+            SDL_GL_SwapWindow(g_window);
+            I.last_swap = std::chrono::steady_clock::now();
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glClearColor(0, 0, 0, 1);
+            glClear(GL_COLOR_BUFFER_BIT);
+        }
+        // The real picture again: it is the one the caller shows.
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, I.pic_fbo[cur]);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        glBlitFramebuffer(0, 0, rect.w, rect.h, rect.x, rect.y, rect.x + rect.w, rect.y + rect.h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    } else if (n >= 2) {
+        // The first frame after the option was switched on (or the size changed): it only becomes the older picture. Its reduced copy is made on the next call.
+        interp_pass_state();
+        glBindFramebuffer(GL_FRAMEBUFFER, I.low_fbo[cur]);
+        glViewport(0, 0, I.lw, I.lh);
+        glUseProgram(I.down);
+        interp_bind(0, I.pic[cur]);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+    }
+    I.newest = cur;
+    I.have_old = n >= 2;
+    restore();
+}
+
 void copy_efb(const CopyRequest& r, const State& s) {
     flush_batch();  // the copy reads what the queued draws make
     if (r.diag) diag_capture_efb(r, s);
@@ -3270,6 +3568,7 @@ void copy_efb(const CopyRequest& r, const State& s) {
             win.h = g_window_h;
             win.rgb = read_window_rgb();
         }
+        interp_present(g_present_rect);
         // The overlay (settings, frame rate) goes over the picture, after the screenshot and the diagnostic capture so
         // that those show the game alone. It restores the GL state it touches; the renderer's own state is
         // re-established by the next draw (the shadow was invalidated above).
@@ -3285,6 +3584,7 @@ void copy_efb(const CopyRequest& r, const State& s) {
         }
         apply_swap_interval();
         SDL_GL_SwapWindow(g_window);
+        g_interp.last_swap = std::chrono::steady_clock::now();
         if (bench::g_timing) bench::frames::swapped();
         SDL_GetWindowSizeInPixels(g_window, &g_window_w, &g_window_h);
     }
@@ -3334,6 +3634,7 @@ static void apply_settings() {
     g_remove_depth_blur = v.graphics.remove_depth_blur;
     g_movie_deinterlace = v.graphics.movie_deinterlace;
     g_movie_upscale = v.graphics.movie_upscale;
+    g_frame_interpolation = v.graphics.frame_interpolation;
     g_integer_scale = v.graphics.integer_scale;
     input::set_stick_deadzone(v.input.stick_deadzone);
     audio::AudioSink* sink = ai_hle_sink();
