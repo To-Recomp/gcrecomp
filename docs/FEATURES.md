@@ -75,6 +75,23 @@ The card image is the file the game's CARD calls work on. The page (`card_tools.
 
 The imports, the restore and the backup run once, just before the game first opens the card (`set_card_prepare_hook`), never under it.
 
+## Graphics
+
+`[graphics]` in `settings.toml` (docs/SETTINGS.md); the overlay's Video page has them all, and a change applies at once.
+
+- **Textures**: `texture_filter` replaces every texture's filter (nearest, linear), `anisotropy` asks the driver for x2..x16. The game draws most of its
+  2D at the picture's own size and has few mipmaps, so both change little on their own: the blur of a small picture comes from the last step, `scaling`.
+- **Scaling** of the finished picture: `smooth` (bilinear), `sharp` (nearest: pixels), `sharp_bilinear`, `bicubic`. `integer_scale` keeps whole multiples.
+- **Internal resolution** (`internal_scale` 1..4): the EFB texture and depth buffer are that many times larger; viewport and scissor follow. The game
+  only reads the EFB back through copies (to texture memory, to the diagnostics): they take the central sample of each native pixel (`read_efb_region`,
+  the copy shader's `u_scale`), so they are what the game would get at 1x. Effects the game builds from such a copy (blur, reflections) stay native-size.
+  The size changes at a frame boundary, the EFB being cleared. The copy filter (`GP_COPY_FILTER`, a debugging option) is for 1x only.
+- **Anti-aliasing** (`anti_aliasing = "fxaa"`) and **sharpening** (`sharpen`): one last pass over the finished picture, through a texture of its size.
+- **Widen the view** (`widen_view`, with a wide `aspect`): the perspective projections' x scale is multiplied by 4:3 over the aspect's shape
+  (`g_projection_x_scale`, read where the parser transforms vertices), so the 4:3 picture stretched to the window shows the scene's sides instead of
+  distorting it. Orthographic (2D) layers are not touched, so the menus and the HUD stay stretched; the game's own culling is unchanged, so objects
+  at the new edges can appear suddenly.
+
 ## Play time, restart, bug report
 
 - `[play] seconds`: the time played; the Help page shows it and the overlay writes it once a minute (so up to a minute can be lost).

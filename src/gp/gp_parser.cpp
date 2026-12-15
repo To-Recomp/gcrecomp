@@ -53,7 +53,8 @@ uint32_t xform_constants(const State& s, uint32_t base_pos_mtx, const uint32_t b
         for (uint32_t c = 0; c < 3; ++c) d[12 + r * 4 + c] = own ? s.xf_float(0x400 + (base_pos_mtx & 31) * 3 + r * 3 + c) : 0.0f;
         d[12 + r * 4 + 3] = 0.0f;
     }
-    d[24] = s.xf_float(0x1020), d[25] = s.xf_float(0x1021), d[26] = s.xf_float(0x1022), d[27] = s.xf_float(0x1023);
+    const float wide = s.xf[0x1026] != 0 ? 1.0f : g_projection_x_scale.load(std::memory_order_relaxed);  // perspective only: the 2D layers keep their shape
+    d[24] = s.xf_float(0x1020) * wide, d[25] = s.xf_float(0x1021) * wide, d[26] = s.xf_float(0x1022), d[27] = s.xf_float(0x1023);
     d[28] = s.xf_float(0x1024), d[29] = s.xf_float(0x1025), d[30] = s.xf_float(0x101F), d[31] = s.xf_float(0x101C);  // projection, far, z range
     d[32] = s.xf[0x1026] != 0 ? 1.0f : 0.0f, d[33] = float(ntexgens), d[34] = 16777215.0f, d[35] = float(palette_index);
     for (uint32_t i = 0; i < ntexgens; ++i) {
@@ -73,6 +74,7 @@ void xform_palette(const State& s, float* d) {
 Stats g_stats;
 RenderStats g_render_stats;
 State g_state;
+std::atomic<float> g_projection_x_scale{1.0f};
 std::atomic<uint64_t> g_frames{0};
 std::atomic<long> g_trace_request{-1};  // request_trace_frame(): the frame to trace, overrides GP_TRACE_FRAME
 bool g_graphics = false;
@@ -1392,9 +1394,10 @@ private:
         stress_point();
 
         // Projection (XF 0x1020..0x1026).
-        const float p0 = s.xf_float(0x1020), p1 = s.xf_float(0x1021), p2 = s.xf_float(0x1022),
-                    p3 = s.xf_float(0x1023), p4 = s.xf_float(0x1024), p5 = s.xf_float(0x1025);
         const bool ortho = s.xf[0x1026] != 0;
+        const float wide = ortho ? 1.0f : g_projection_x_scale.load(std::memory_order_relaxed);
+        const float p0 = s.xf_float(0x1020) * wide, p1 = s.xf_float(0x1021) * wide, p2 = s.xf_float(0x1022),
+                    p3 = s.xf_float(0x1023), p4 = s.xf_float(0x1024), p5 = s.xf_float(0x1025);
         // Viewport depth mapping (XF 0x101C zRange, 0x101F far).
         const float z_range = s.xf_float(0x101C), far_z = s.xf_float(0x101F);
 

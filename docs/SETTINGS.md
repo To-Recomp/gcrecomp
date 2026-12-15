@@ -25,8 +25,12 @@ The runtime applies these keys live (the settings overlay and the launcher write
 | `[video]` | `stats` | `"off"` \| `"fps"` \| `"detailed"` | `"off"` | frame rate, or frame rate with frame time and 1 % low (drawn by the overlay) |
 | `[graphics]` | `texture_filter` | `"game"` \| `"linear"` \| `"nearest"` | `"game"` | `game`: each texture as the game asks; `linear` / `nearest`: one filter for all of them |
 | `[graphics]` | `anisotropy` | `1`, `2`, `4`, `8`, `16` | `1` | anisotropic filtering; used when the driver offers it (`[GL] anisotropic filtering` in the log); another value reads as `1` |
-| `[graphics]` | `scaling` | `"smooth"` \| `"sharp"` | `"smooth"` | how the finished picture is scaled to the window: bilinear, or nearest-neighbour (hard pixel edges) |
+| `[graphics]` | `scaling` | `"smooth"` \| `"sharp"` \| `"sharp_bilinear"` \| `"bicubic"` | `"smooth"` | how the finished picture is scaled to the window: bilinear; nearest-neighbour (hard pixel edges, not the same as sharpening); bilinear that keeps the texels whole except for a one-pixel ramp; Catmull-Rom bicubic |
 | `[graphics]` | `integer_scale` | bool | `false` | the picture is drawn at the largest whole multiple of its size that fits its box, centred (a smaller window keeps the box) |
+| `[graphics]` | `internal_scale` | `1`..`4` | `1` | the game is drawn at this many times its own 640x528 (a frame boundary applies it). What the game reads back (EFB copies to memory) stays native: the central sample of each native pixel |
+| `[graphics]` | `anti_aliasing` | `"off"` \| `"fxaa"` | `"off"` | FXAA over the finished picture |
+| `[graphics]` | `sharpen` | float 0..1 | `0` | contrast-adaptive sharpening (AMD CAS' formula) of the finished picture; 0 = off |
+| `[graphics]` | `widen_view` | bool | `false` | with `aspect = "wide16x9"` or `"wide21x9"`: every perspective projection is narrowed by the 4:3-to-window ratio, so the 3D scenes show more at the sides; 2D layers stay stretched |
 | `[audio]` | `volume` | float 0..1 | `1.0` | the perceived volume: the gain is its square |
 | `[audio]` | `device` | string | `""` | playback device name; empty = the system's default |
 

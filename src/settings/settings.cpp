@@ -70,11 +70,30 @@ bool parse_texture_filter(const std::string& s, TextureFilter& out) {
     return true;
 }
 
-const char* scaling_name(Scaling s) { return s == Scaling::Sharp ? "sharp" : "smooth"; }
+const char* scaling_name(Scaling s) {
+    switch (s) {
+        case Scaling::Sharp: return "sharp";
+        case Scaling::SharpBilinear: return "sharp_bilinear";
+        case Scaling::Bicubic: return "bicubic";
+        case Scaling::Smooth: break;
+    }
+    return "smooth";
+}
 
 bool parse_scaling(const std::string& s, Scaling& out) {
     if (s == "smooth") out = Scaling::Smooth;
     else if (s == "sharp") out = Scaling::Sharp;
+    else if (s == "sharp_bilinear") out = Scaling::SharpBilinear;
+    else if (s == "bicubic") out = Scaling::Bicubic;
+    else return false;
+    return true;
+}
+
+const char* anti_aliasing_name(AntiAliasing a) { return a == AntiAliasing::Fxaa ? "fxaa" : "off"; }
+
+bool parse_anti_aliasing(const std::string& s, AntiAliasing& out) {
+    if (s == "off") out = AntiAliasing::Off;
+    else if (s == "fxaa") out = AntiAliasing::Fxaa;
     else return false;
     return true;
 }
@@ -95,6 +114,8 @@ Values sanitized(Values v) {
     v.input.stick_deadzone = std::clamp(v.input.stick_deadzone, 0.0f, 0.5f);
     const auto finite_or = [](float x, float fallback) { return std::isfinite(x) ? x : fallback; };
     if (v.graphics.anisotropy != 1 && v.graphics.anisotropy != 2 && v.graphics.anisotropy != 4 && v.graphics.anisotropy != 8 && v.graphics.anisotropy != 16) v.graphics.anisotropy = 1;
+    if (v.graphics.internal_scale < 1 || v.graphics.internal_scale > 4) v.graphics.internal_scale = 1;
+    v.graphics.sharpen = std::clamp(finite_or(v.graphics.sharpen, 0.0f), 0.0f, 1.0f);
     v.speed.fast = std::clamp(finite_or(v.speed.fast, Values{}.speed.fast), 1.0f, 16.0f);
     v.speed.slow = std::clamp(finite_or(v.speed.slow, Values{}.speed.slow), 0.05f, 1.0f);
     if (!std::isfinite(v.play.seconds) || v.play.seconds < 0) v.play.seconds = 0;
@@ -139,13 +160,25 @@ bool Store::load(Values& out) const {
         }
         if (doc.raw("graphics", "scaling")) {
             if (const auto a = doc.get_string("graphics", "scaling"); !a || !parse_scaling(*a, v.graphics.scaling))
-                std::fprintf(stderr, "[settings] settings.toml: graphics/scaling is not smooth or sharp: using the default\n");
+                std::fprintf(stderr, "[settings] settings.toml: graphics/scaling is not smooth, sharp, sharp_bilinear or bicubic: using the default\n");
         }
         {
             double aniso = v.graphics.anisotropy;
             read_key(doc, "settings.toml", "graphics", "anisotropy", [](auto& d, auto& t, auto k) { return d.get_number(t, k); }, aniso);
             v.graphics.anisotropy = int(aniso);
         }
+        if (doc.raw("graphics", "anti_aliasing")) {
+            if (const auto a = doc.get_string("graphics", "anti_aliasing"); !a || !parse_anti_aliasing(*a, v.graphics.anti_aliasing))
+                std::fprintf(stderr, "[settings] settings.toml: graphics/anti_aliasing is not off or fxaa: using the default\n");
+        }
+        {
+            double scale = v.graphics.internal_scale, sharpen = v.graphics.sharpen;
+            read_key(doc, "settings.toml", "graphics", "internal_scale", [](auto& d, auto& t, auto k) { return d.get_number(t, k); }, scale);
+            read_key(doc, "settings.toml", "graphics", "sharpen", [](auto& d, auto& t, auto k) { return d.get_number(t, k); }, sharpen);
+            v.graphics.internal_scale = int(scale);
+            v.graphics.sharpen = float(sharpen);
+        }
+        read_key(doc, "settings.toml", "graphics", "widen_view", [](auto& d, auto& t, auto k) { return d.get_bool(t, k); }, v.graphics.widen_view);
         read_key(doc, "settings.toml", "graphics", "integer_scale", [](auto& d, auto& t, auto k) { return d.get_bool(t, k); }, v.graphics.integer_scale);
         double volume = v.audio.volume;
         read_key(doc, "settings.toml", "audio", "volume", [](auto& d, auto& t, auto k) { return d.get_number(t, k); }, volume);

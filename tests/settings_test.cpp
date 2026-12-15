@@ -93,15 +93,21 @@ static void test_store() {
     CHECK(none_v.capture.screenshot_key == "F12" && none_v.capture.video_key == "F11" && none_v.capture.ffmpeg == "ffmpeg" && none_v.capture.video_crf == 23);
     CHECK(none_v.memory_card.copies == 5 && none_v.cheats.enabled.empty());
     // The graphics options: defaults, the file's values, and a bad value falls back to the default of that key only.
-    CHECK(none_v.graphics.texture_filter == TextureFilter::Game && none_v.graphics.anisotropy == 1 && none_v.graphics.scaling == Scaling::Smooth && !none_v.graphics.integer_scale);
+    CHECK(none_v.graphics.texture_filter == TextureFilter::Game && none_v.graphics.anisotropy == 1 && none_v.graphics.scaling == Scaling::Smooth && !none_v.graphics.integer_scale &&
+          none_v.graphics.internal_scale == 1 && none_v.graphics.anti_aliasing == AntiAliasing::Off && none_v.graphics.sharpen == 0.0f && !none_v.graphics.widen_view);
     TempDir gfx;
-    spit(gfx.path / "settings.toml", "[graphics]\ntexture_filter = \"nearest\"\nanisotropy = 8\nscaling = \"sharp\"\ninteger_scale = true\n");
+    spit(gfx.path / "settings.toml", "[graphics]\ntexture_filter = \"nearest\"\nanisotropy = 8\nscaling = \"sharp\"\ninteger_scale = true\ninternal_scale = 3\nanti_aliasing = \"fxaa\"\nsharpen = 0.5\nwiden_view = true\n");
     const Values gv = Store(gfx.path.string()).values();
     CHECK(gv.graphics.texture_filter == TextureFilter::Nearest && gv.graphics.anisotropy == 8 && gv.graphics.scaling == Scaling::Sharp && gv.graphics.integer_scale);
+    CHECK(gv.graphics.internal_scale == 3 && gv.graphics.anti_aliasing == AntiAliasing::Fxaa && gv.graphics.sharpen == 0.5f && gv.graphics.widen_view);
     TempDir gfx_bad;
-    spit(gfx_bad.path / "settings.toml", "[graphics]\ntexture_filter = \"blurry\"\nanisotropy = 3\nscaling = \"sharp\"\n");
+    spit(gfx_bad.path / "settings.toml", "[graphics]\ntexture_filter = \"blurry\"\nanisotropy = 3\nscaling = \"sharp\"\ninternal_scale = 9\nsharpen = 4\nanti_aliasing = \"smaa\"\n");
     const Values gb = Store(gfx_bad.path.string()).values();
     CHECK(gb.graphics.texture_filter == TextureFilter::Game && gb.graphics.anisotropy == 1 && gb.graphics.scaling == Scaling::Sharp);
+    CHECK(gb.graphics.internal_scale == 1 && gb.graphics.sharpen == 1.0f && gb.graphics.anti_aliasing == AntiAliasing::Off);  // out of range: the default scale, the clamped sharpening, the default AA
+    TempDir gfx_scal;
+    spit(gfx_scal.path / "settings.toml", "[graphics]\nscaling = \"bicubic\"\n");
+    CHECK(Store(gfx_scal.path.string()).values().graphics.scaling == Scaling::Bicubic);
     TempDir feat;
     spit(feat.path / "settings.toml",
          "[speed]\nfast = 4\nslow = 0.25\naudio = false\nfast_key = \"Left Shift|X\"\n[capture]\nscreenshot_key = \"P\"\nvideo_dir = \"/v\"\nffmpeg = \"/opt/ffmpeg\"\nvideo_crf = 18\n"
