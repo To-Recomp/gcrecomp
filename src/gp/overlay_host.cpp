@@ -166,9 +166,9 @@ public:
             if (u.busiest >= 0.0) add(T("Busiest thread", "Thread le plus chargé"), u.busiest_name + " " + pct(u.busiest), float(std::min(u.busiest, 1.0)));
         }
         if (u.rss_bytes > 0) add("RAM", gigabytes(double(u.rss_bytes) / (1024.0 * 1024.0 * 1024.0)));
-        if (r.vram_total_mb > 0) {
-            const double used = double(r.vram_total_mb - r.vram_free_mb);
-            add("VRAM", gigabytes(used / 1024.0) + " / " + gigabytes(double(r.vram_total_mb) / 1024.0), float(used / double(r.vram_total_mb)));
+        if (r.vram_total_mb > 0 && r.vram_free_mb >= 0) {
+            const double used = std::max(0.0, double(r.vram_total_mb - r.vram_free_mb));
+            add("VRAM", gigabytes(used / 1024.0) + " / " + gigabytes(double(r.vram_total_mb) / 1024.0), float(std::min(used / double(r.vram_total_mb), 1.0)));
         } else if (r.vram_free_mb >= 0) {
             add("VRAM", gigabytes(double(r.vram_free_mb) / 1024.0) + T(" free", " libres"));
         }
