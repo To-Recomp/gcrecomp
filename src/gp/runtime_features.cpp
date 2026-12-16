@@ -10,6 +10,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#if defined(__linux__)
+#include <pthread.h>
+#endif
 #include <ctime>
 #include <deque>
 #include <filesystem>
@@ -52,7 +55,12 @@ public:
         std::lock_guard<std::mutex> lock(m_);
         if (thread_.joinable()) return;
         stopping_ = false;
-        thread_ = std::thread([this] { run(); });
+        thread_ = std::thread([this] {
+#if defined(__linux__)
+            pthread_setname_np(pthread_self(), "gp-features");
+#endif
+            run();
+        });
     }
     // `droppable` tasks (video frames) are refused when the queue is long: a slow encoder loses frames, it never holds the game up.
     bool post(std::function<void()> task, bool droppable = false) {

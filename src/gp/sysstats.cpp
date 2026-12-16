@@ -121,8 +121,9 @@ Usage sample() {
             if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
             std::string tcomm;
             uint64_t tut = 0, tst = 0;
-            if (parse_stat_line(read_first_line(std::string("/proc/self/task/") + e->d_name + "/stat"), tcomm, tut, tst))
-                cur.threads[std::atol(e->d_name)] = {double(tut + tst) * tick, tcomm};
+            if (!parse_stat_line(read_first_line(std::string("/proc/self/task/") + e->d_name + "/stat"), tcomm, tut, tst)) continue;
+            const long tid = std::atol(e->d_name);
+            cur.threads[tid] = {double(tut + tst) * tick, tid == long(getpid()) ? std::string("main") : tcomm};  // the main thread carries the program's name, which says nothing
         }
         closedir(d);
     }
