@@ -3441,28 +3441,36 @@ Snapshot stats_snapshot() {
     out.textures = g_textures.size();
     out.interp_rate = interp_rate();
     out.target_hz = g_target_hz.load();
-    // Video memory: NVIDIA's (total and available, in KB) or AMD's (free, in KB) extension, when the driver has one.
-    static int vram_ext = -1;  // 0 none, 1 NVX_gpu_memory_info, 2 ATI_meminfo
+    // Video memory, in KB: the dedicated memory's size from NVX_gpu_memory_info (NVIDIA's driver, and Mesa's), and what is free of it from AMD's ATI_meminfo when
+    // the driver has it (Mesa: the device memory only) or else from NVX's "current available" (on NVIDIA's driver; Mesa counts the system memory the card can use
+    // in it, which would make the figure meaningless). The figures are those of the whole card, not of this program alone.
+    static int vram_ext = -1;  // bit 0: NVX_gpu_memory_info, bit 1: ATI_meminfo
     if (vram_ext < 0) {
         vram_ext = 0;
         GLint n = 0;
         glGetIntegerv(GL_NUM_EXTENSIONS, &n);
         for (GLint i = 0; i < n; ++i) {
             const char* e = reinterpret_cast<const char*>(glGetStringi(GL_EXTENSIONS, GLuint(i)));
-            if (e && !std::strcmp(e, "GL_NVX_gpu_memory_info")) vram_ext = 1;
-            else if (e && !std::strcmp(e, "GL_ATI_meminfo") && vram_ext == 0) vram_ext = 2;
+            if (e && !std::strcmp(e, "GL_NVX_gpu_memory_info")) vram_ext |= 1;
+            else if (e && !std::strcmp(e, "GL_ATI_meminfo")) vram_ext |= 2;
         }
     }
-    if (vram_ext == 1) {
-        GLint total = 0, avail = 0;
-        glGetIntegerv(0x9048 /* GPU_MEMORY_INFO_TOTAL_AVAILABLE_MEMORY_NVX */, &total);
-        glGetIntegerv(0x9049 /* GPU_MEMORY_INFO_CURRENT_AVAILABLE_VIDMEM_NVX */, &avail);
-        if (total > 0) out.vram_total_mb = total / 1024, out.vram_free_mb = avail / 1024;
-    } else if (vram_ext == 2) {
+    GLint total = 0, free_kb = -1;
+    if (vram_ext & 1) {
+        glGetIntegerv(0x9047 /* GPU_MEMORY_INFO_DEDICATED_VIDMEM_NVX */, &total);
+        if (!(vram_ext & 2)) {
+            GLint avail = 0;
+            glGetIntegerv(0x9049 /* GPU_MEMORY_INFO_CURRENT_AVAILABLE_VIDMEM_NVX */, &avail);
+            free_kb = avail;
+        }
+    }
+    if (vram_ext & 2) {
         GLint v[4] = {};
         glGetIntegerv(0x87FC /* TEXTURE_FREE_MEMORY_ATI */, v);
-        if (v[0] > 0) out.vram_free_mb = v[0] / 1024;
+        if (v[0] > 0) free_kb = v[0];
     }
+    if (total > 0) out.vram_total_mb = total / 1024;
+    if (free_kb >= 0) out.vram_free_mb = free_kb / 1024;
     while (glGetError() != GL_NO_ERROR) {}  // a driver that lies about an extension must not leave an error for the renderer's own checks
     return out;
 }
