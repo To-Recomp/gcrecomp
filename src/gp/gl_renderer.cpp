@@ -130,6 +130,7 @@ std::atomic<float> g_sharpen{0.0f};
 std::atomic<bool> g_movie_deinterlace{true};
 std::atomic<bool> g_movie_upscale{false};
 std::atomic<int> g_target_hz{0};
+std::atomic<bool> g_gpu_stats{false};  // the detailed statistics are shown: the GPU time of each game frame is measured (a timer query)
 float g_max_anisotropy = 1.0f;  // what the driver offers (GL_EXT_texture_filter_anisotropic); 1: none
 std::atomic<settings::Aspect> g_aspect{settings::Aspect::Stretch};  // without settings (tests, tools) the picture fills the window, as it always did
 bool g_overlay_was_visible = false;
@@ -2882,7 +2883,7 @@ void draw(const DrawCall& call, const State& s) {
     // GP_SKIP_DRAW=1: the draws are parsed and decoded but not given to GL (isolates the cost of the renderer and the GPU).
     static const bool skip_draw = std::getenv("GP_SKIP_DRAW") != nullptr;
     if (skip_draw) return;
-    if (bench::g_timing && !g_frame_gl_first_ns) {
+    if ((bench::g_timing || g_gpu_stats.load(std::memory_order_relaxed)) && !g_frame_gl_first_ns) {
         g_frame_gl_first_ns = bench::now_ns();
         g_gpu_timer.begin();
     }
@@ -3416,6 +3417,56 @@ static double interp_rate() {
     return n < 1.5 ? 1.0 : n;
 }
 
+// The figures the overlay's detailed statistics show, from the GL thread (the overlay is drawn there). Rates are measured between two calls.
+Snapshot stats_snapshot() {
+    Snapshot out;
+    static auto last = std::chrono::steady_clock::now();
+    static uint64_t last_frames = g_presented, last_draws = g_render_stats.gl_draws, last_gpu_ns = g_render_stats.gpu_ns, last_gpu_frames = g_render_stats.gpu_frames;
+    static Snapshot kept;  // what the previous call measured, kept when the two calls are too close for a rate
+    const auto now = std::chrono::steady_clock::now();
+    const double wall = std::chrono::duration<double>(now - last).count();
+    if (wall >= 0.2) {
+        const uint64_t frames = g_presented - last_frames;
+        kept.game_fps = double(frames) / wall;
+        kept.draws_per_frame = frames ? double(g_render_stats.gl_draws - last_draws) / double(frames) : -1.0;
+        const uint64_t gpu_frames = g_render_stats.gpu_frames - last_gpu_frames;
+        const uint64_t gpu_ns = g_render_stats.gpu_ns - last_gpu_ns;
+        kept.gpu_ms_per_frame = gpu_frames ? double(gpu_ns) * 1e-6 / double(gpu_frames) : -1.0;
+        kept.gpu_busy = gpu_frames ? std::min(double(gpu_ns) * 1e-9 / wall, 1.0) : -1.0;
+        last = now, last_frames = g_presented, last_draws = g_render_stats.gl_draws, last_gpu_ns = g_render_stats.gpu_ns, last_gpu_frames = g_render_stats.gpu_frames;
+    }
+    out = kept;
+    out.internal_w = kEfbWidth * g_scale, out.internal_h = kEfbHeight * g_scale;
+    out.window_w = g_present_rect.w, out.window_h = g_present_rect.h;
+    out.textures = g_textures.size();
+    out.interp_rate = interp_rate();
+    out.target_hz = g_target_hz.load();
+    // Video memory: NVIDIA's (total and available, in KB) or AMD's (free, in KB) extension, when the driver has one.
+    static int vram_ext = -1;  // 0 none, 1 NVX_gpu_memory_info, 2 ATI_meminfo
+    if (vram_ext < 0) {
+        vram_ext = 0;
+        GLint n = 0;
+        glGetIntegerv(GL_NUM_EXTENSIONS, &n);
+        for (GLint i = 0; i < n; ++i) {
+            const char* e = reinterpret_cast<const char*>(glGetStringi(GL_EXTENSIONS, GLuint(i)));
+            if (e && !std::strcmp(e, "GL_NVX_gpu_memory_info")) vram_ext = 1;
+            else if (e && !std::strcmp(e, "GL_ATI_meminfo") && vram_ext == 0) vram_ext = 2;
+        }
+    }
+    if (vram_ext == 1) {
+        GLint total = 0, avail = 0;
+        glGetIntegerv(0x9048 /* GPU_MEMORY_INFO_TOTAL_AVAILABLE_MEMORY_NVX */, &total);
+        glGetIntegerv(0x9049 /* GPU_MEMORY_INFO_CURRENT_AVAILABLE_VIDMEM_NVX */, &avail);
+        if (total > 0) out.vram_total_mb = total / 1024, out.vram_free_mb = avail / 1024;
+    } else if (vram_ext == 2) {
+        GLint v[4] = {};
+        glGetIntegerv(0x87FC /* TEXTURE_FREE_MEMORY_ATI */, v);
+        if (v[0] > 0) out.vram_free_mb = v[0] / 1024;
+    }
+    while (glGetError() != GL_NO_ERROR) {}  // a driver that lies about an extension must not leave an error for the renderer's own checks
+    return out;
+}
+
 static const char* const dump_dir = std::getenv("GCRECOMP_INTERP_DUMP");  // GCRECOMP_INTERP_DUMP=dir (docs/DEBUGGING.md): the pictures made, as PPM files
 static const long dump_after = std::getenv("GCRECOMP_INTERP_DUMP_AFTER") ? std::atol(std::getenv("GCRECOMP_INTERP_DUMP_AFTER")) : 0;
 
@@ -3618,6 +3669,11 @@ void copy_efb(const CopyRequest& r, const State& s) {
             g_gpu_timer.end();
             g_gpu_timer.poll();
         }
+        else if (g_gpu_stats.load(std::memory_order_relaxed)) {
+            g_frame_gl_first_ns = 0;
+            g_gpu_timer.end();
+            g_gpu_timer.poll();
+        }
         // Blit the copied EFB region to the window and present.
         bench::ScopedNs timer(g_render_stats.swap_ns);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, g_fbo);
@@ -3753,6 +3809,7 @@ static void apply_settings() {
     g_movie_deinterlace = v.graphics.movie_deinterlace;
     g_movie_upscale = v.graphics.movie_upscale;
     g_target_hz = v.graphics.target_hz;
+    g_gpu_stats = v.video.stats == settings::Stats::Detailed;
     g_integer_scale = v.graphics.integer_scale;
     input::set_stick_deadzone(v.input.stick_deadzone);
     audio::AudioSink* sink = ai_hle_sink();
