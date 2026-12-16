@@ -1886,7 +1886,7 @@ void write_screenshot() {
         return v ? std::max(1, std::atoi(v)) : 1;
     }();
     const std::vector<std::string> requested = input::take_shot_requests();
-    const bool periodic = presented++ % every == 0 && g_shot_dir && !(g_shot_max && g_shot_count >= g_shot_max);
+    const bool periodic = presented++ % every == 0 && g_shot_dir && g_shot_max >= 0 && !(g_shot_max > 0 && g_shot_count >= g_shot_max);
     const bool sig = input::wants_signature();
     const bool capture = features::wants_frame();  // a screenshot or a recording of the player's (features.h)
     if (!periodic && requested.empty() && !sig && !capture) {

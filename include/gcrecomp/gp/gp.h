@@ -20,7 +20,8 @@ struct Config {
     int window_height = 960;
     // When set, every presented frame is also written as <dir>/frame_NNNN.ppm (for tests).
     const char* screenshot_dir = nullptr;
-    // Stop writing screenshots after this many frames (0 = unlimited).
+    // Stop writing screenshots after this many frames (0 = unlimited; negative = none of the periodic ones: only the shots a script asks for, and the diagnostic
+    // bundles, are written). A frame is 3 to 4 MB, so a program for players must not leave this at 0.
     int max_screenshots = 0;
     // TOML file with the keyboard mapping (see src/gp/input.h); null or missing = defaults.
     const char* input_config = nullptr;
