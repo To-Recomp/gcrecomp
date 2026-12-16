@@ -134,9 +134,19 @@ float g_max_anisotropy = 1.0f;  // what the driver offers (GL_EXT_texture_filter
 std::atomic<settings::Aspect> g_aspect{settings::Aspect::Stretch};  // without settings (tests, tools) the picture fills the window, as it always did
 bool g_overlay_was_visible = false;
 std::chrono::steady_clock::time_point g_last_reload = std::chrono::steady_clock::now();
-double g_fps = 0.0;  // presented frames per second, measured over half a second
+double g_fps = 0.0;  // pictures presented per second (the interpolated ones included), measured over half a second
 int g_fps_frames = 0;
 std::chrono::steady_clock::time_point g_fps_since = std::chrono::steady_clock::now();
+
+// The frame rate shown is the pictures put on the screen a second, those the frame interpolation makes included (not the game's own frames).
+static void count_presented_picture() {
+    ++g_fps_frames;
+    if (const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_fps_since).count(); dt >= 0.5) {
+        g_fps = g_fps_frames / dt;
+        g_fps_frames = 0;
+        g_fps_since = std::chrono::steady_clock::now();
+    }
+}
 
 // Where the picture goes in the window: the largest box of the chosen shape that fits, centred, or all of the window.
 struct PresentRect {
@@ -3438,6 +3448,7 @@ static void interp_show(const Interp::Pending& p) {
             }
         }
     }
+    count_presented_picture();
     {
         std::lock_guard<std::mutex> overlay_lock(g_overlay_mutex);
         glActiveTexture(GL_TEXTURE0);
@@ -3683,13 +3694,8 @@ void copy_efb(const CopyRequest& r, const State& s) {
         // The overlay (settings, frame rate) goes over the picture, after the screenshot and the diagnostic capture so
         // that those show the game alone. It restores the GL state it touches; the renderer's own state is
         // re-established by the next draw (the shadow was invalidated above).
-        ++g_fps_frames;
-        if (const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_fps_since).count(); dt >= 0.5) {
-            g_fps = g_fps_frames / dt;
-            g_fps_frames = 0;
-            g_fps_since = std::chrono::steady_clock::now();
-        }
         if (!deferred) {  // (with the frame interpolation the pictures, shown by interp_poll, replace it)
+            count_presented_picture();
             {
                 std::lock_guard<std::mutex> overlay_lock(g_overlay_mutex);
                 overlay_glue::draw(g_window_w, g_window_h, g_fps);
