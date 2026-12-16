@@ -633,6 +633,12 @@ void spawn_self() {
     const ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
     if (n <= 0) return;
     exe[n] = 0;
+    {
+        // A program rebuilt while it runs reads " (deleted)" after its path; the file now there is the new build, which is what a restart should start.
+        static const char kDeleted[] = " (deleted)";
+        const size_t len = size_t(n), suffix = sizeof kDeleted - 1;
+        if (len > suffix && std::strcmp(exe + len - suffix, kDeleted) == 0) exe[len - suffix] = 0;
+    }
     std::ifstream in("/proc/self/cmdline", std::ios::binary);
     const std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     std::vector<std::string> args;
