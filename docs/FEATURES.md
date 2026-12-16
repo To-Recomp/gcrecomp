@@ -109,7 +109,7 @@ The imports, the restore and the backup run once, just before the game first ope
   (Catmull-Rom) before it is uploaded, so the window's scaling starts from a sharper picture; it costs about 10 ms of one core per picture.
 
 - **Frame interpolation** (`refresh_target = "144 Hz"`, empty = off): the game draws about 60 pictures a second; on a faster display the renderer fills the display's
-  refresh rate. The overlay's list is the refresh rates the display can show at its current size (90 Hz and above); a pictures-per-frame multiplier is not
+  refresh rate. The overlay's list is the usual refresh rates from 90 to 360 Hz (90, 100, 120, 144, 165, 180, 200, 240, 280, 300, 360; fixed, since SDL under Wayland reports only the desktop's current rate); a pictures-per-frame multiplier is not
   chosen, it follows: rate / the game's measured rate (144 / 60 = 2.4: two or three pictures per frame of the game, in turn; a game that drops to 45 fps gets 3.2).
   The finished window picture (after the scaling and post passes, before the overlay) of the frame and of the one before are reduced to a quarter of their size; for
   each texel a motion vector is searched by block matching (3 x 3 texels, within 3 texels, so about 12 pixels, with a small bias to stay still); each picture is drawn
