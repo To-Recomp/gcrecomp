@@ -184,6 +184,7 @@ if(GCRECOMP_BUILD_RUNTIME)
             src/gp/movie_filter.cpp
             src/gp/ffmpeg_cmd.cpp
             src/gp/runtime_features.cpp
+            src/gp/sysstats.cpp
             src/settings/settings.cpp
             src/settings/toml_edit.cpp
         )
@@ -457,6 +458,9 @@ if(GCRECOMP_BUILD_TESTS)
     target_include_directories(card_tools_test PRIVATE src/os)
     add_test(NAME card_tools COMMAND card_tools_test)
     # The pure parts of the player features (docs/FEATURES.md): no window, no game.
+    add_executable(sysstats_test tests/sysstats_test.cpp src/gp/sysstats.cpp)
+    target_include_directories(sysstats_test PRIVATE src/gp)
+    add_test(NAME sysstats COMMAND sysstats_test)
     add_executable(png_test tests/png_test.cpp src/gp/png.cpp)
     target_include_directories(png_test PRIVATE src/gp)
     add_test(NAME png COMMAND png_test)

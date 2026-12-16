@@ -139,3 +139,9 @@ The imports, the restore and the backup run once, just before the game first ope
 Quick saves and rewind (the runtime has no way to save its whole state: guest threads, host handles), mods, and the game's own
 language and native cheats (those belong to the game project). The overlay's design has pages for them; they appear when a runtime
 supplies them through `Host::sections`.
+
+- **Detailed statistics** (`[video] stats = "detailed"`): next to the overlay's frame rate, frame time, graph of the last frames and lowest frame rates, a card of the
+  runtime's figures: the size of the picture drawn and the part of the window it fills; the graphics card's time (a timer query around the game's frames, only while
+  the card is shown) and its share of the time; the processor use of the process and of the machine, and the busiest thread (Linux: `/proc`; Windows: no thread);
+  the memory of the process; the video memory (NVIDIA: used and total; AMD: free; other drivers: not shown); the draw calls and the textures kept; the interpolation
+  factor. A figure that cannot be measured is left out.

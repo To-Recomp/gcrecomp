@@ -9,6 +9,7 @@
 
 #include <SDL3/SDL.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -21,6 +22,7 @@
 #include "diag.h"
 #include "gp_internal.h"
 #include "runtime_features.h"
+#include "sysstats.h"
 #include "gcrecomp/audio/audio_sink.h"
 #include "gcrecomp/gp/bindings.h"
 #include "torecomp/overlay/overlay.h"
@@ -143,6 +145,39 @@ public:
     bool take_toggle_request() override { return input::take_overlay_request(); }
     void quit() override { quit_ = true; }
 
+    // The figures of the detailed statistics: the renderer's (the graphics card's time, the draws, the textures, the video memory) and the process's (the processor,
+    // the memory). What cannot be measured here is left out.
+    bool stats(ov::HostStats& out) override {
+        const renderer::Snapshot r = renderer::stats_snapshot();
+        const sysstats::Usage u = sysstats::sample();
+        out.game_fps = r.game_fps;
+        char buf[96];
+        if (r.internal_w > 0 && r.window_w > 0) {
+            std::snprintf(buf, sizeof buf, "%dx%d > %dx%d", r.internal_w, r.internal_h, r.window_w, r.window_h);
+            out.render = buf;
+        }
+        const auto add = [&](std::string label, std::string value, float fraction = -1.0f) { out.rows.push_back({std::move(label), std::move(value), fraction}); };
+        if (r.gpu_busy >= 0.0) add("GPU", pct(r.gpu_busy) + " · " + num(r.gpu_ms_per_frame, 1) + " ms", float(r.gpu_busy));
+        if (u.valid) {
+            const double whole = u.process / double(u.cores);
+            std::string v = pct(whole);
+            if (u.machine >= 0.0) v += " · PC " + pct(u.machine);
+            add("CPU", v, float(whole));
+            if (u.busiest >= 0.0) add(T("Busiest thread", "Thread le plus chargé"), u.busiest_name + " " + pct(u.busiest), float(std::min(u.busiest, 1.0)));
+        }
+        if (u.rss_bytes > 0) add("RAM", gigabytes(double(u.rss_bytes) / (1024.0 * 1024.0 * 1024.0)));
+        if (r.vram_total_mb > 0) {
+            const double used = double(r.vram_total_mb - r.vram_free_mb);
+            add("VRAM", gigabytes(used / 1024.0) + " / " + gigabytes(double(r.vram_total_mb) / 1024.0), float(used / double(r.vram_total_mb)));
+        } else if (r.vram_free_mb >= 0) {
+            add("VRAM", gigabytes(double(r.vram_free_mb) / 1024.0) + T(" free", " libres"));
+        }
+        if (r.draws_per_frame >= 0.0) add(T("Draw calls", "Appels de dessin"), num(r.draws_per_frame, 0) + T(" / frame", " / image"));
+        if (r.textures > 0) add(T("Textures kept", "Textures gardées"), std::to_string(r.textures));
+        if (r.interp_rate > 1.001) add(T("Interpolation", "Interpolation"), "x" + num(r.interp_rate, 1) + " (" + std::to_string(r.target_hz) + " Hz)");
+        return true;
+    }
+
     // Once a minute the play time goes to settings.toml, where the Help page and the next run read it.
     void tick() {
         const auto now = std::chrono::steady_clock::now();
@@ -164,6 +199,16 @@ private:
     }
     // The runtime's own rows are in the overlay's language: English or French.
     std::string T(const char* en, const char* french) const { return fr() ? french : en; }
+    // A figure with `decimals` decimals (a comma in French), a share ("34 %" in French, "34%" otherwise), a size in gigabytes (Go in French).
+    std::string num(double v, int decimals) const {
+        char buf[48];
+        std::snprintf(buf, sizeof buf, "%.*f", decimals, v);
+        std::string s = buf;
+        if (fr()) std::replace(s.begin(), s.end(), '.', ',');
+        return s;
+    }
+    std::string pct(double fraction) const { return num(fraction * 100.0, 0) + (fr() ? " %" : "%"); }
+    std::string gigabytes(double gb) const { return num(gb, 1) + (fr() ? " Go" : " GB"); }
 
     Row info(std::string id, std::string label, std::string value, std::string help = {}) const {
         Row r;

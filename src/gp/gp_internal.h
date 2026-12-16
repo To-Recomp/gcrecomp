@@ -158,6 +158,21 @@ void xform_palette(const State& s, float* d);
 namespace renderer {
 // The refresh rates (Hz) the overlay offers for the frame interpolation: the usual ones from 90 to 360, a fixed list.
 std::vector<int> display_refresh_rates();
+// What the overlay's detailed statistics show of the renderer. A figure that cannot be measured is negative (a size or a count, zero).
+struct Snapshot {
+    double game_fps = 0.0;          // the game's own frames a second
+    int internal_w = 0, internal_h = 0;  // what is drawn
+    int window_w = 0, window_h = 0;      // the part of the window the picture fills
+    double gpu_busy = -1.0;         // the share of the time the graphics card spent on the game's frames (0..1)
+    double gpu_ms_per_frame = -1.0; // its time for one of the game's frames
+    double draws_per_frame = -1.0;  // draw calls given to GL for one of the game's frames
+    size_t textures = 0;            // the textures kept
+    double interp_rate = 1.0;       // pictures shown for one of the game's frames (1 = no interpolation)
+    int target_hz = 0;
+    int64_t vram_total_mb = -1, vram_free_mb = -1;
+};
+// From the GL thread only.
+Snapshot stats_snapshot();
 // The GL thread's timed work (the pictures the frame interpolation shows between the game's frames): called before each record and while idle; returns the microseconds until it is next due, or -1.
 int interp_poll();
 bool init(int window_w, int window_h, const char* screenshot_dir, int max_screenshots);
