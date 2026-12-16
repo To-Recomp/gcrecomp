@@ -3384,24 +3384,9 @@ static void interp_bind(int unit, GLuint tex) {
     glBindTexture(GL_TEXTURE_2D, tex);
 }
 
-// The refresh rates (Hz) the display the window is on can show at its current size: the ones the overlay offers for the interpolation. Above 90 Hz only (below
-// that there is nothing to add to the game's 60), the current one included.
-std::vector<int> display_refresh_rates() {
-    std::vector<int> rates;
-    if (!g_window) return rates;
-    const SDL_DisplayID display = SDL_GetDisplayForWindow(g_window);
-    const SDL_DisplayMode* now = SDL_GetCurrentDisplayMode(display);
-    int count = 0;
-    SDL_DisplayMode** modes = SDL_GetFullscreenDisplayModes(display, &count);
-    for (int i = 0; modes && i < count; ++i)
-        if (!now || (modes[i]->w == now->w && modes[i]->h == now->h)) rates.push_back(int(modes[i]->refresh_rate + 0.5f));
-    SDL_free(modes);
-    if (now) rates.push_back(int(now->refresh_rate + 0.5f));
-    std::sort(rates.begin(), rates.end());
-    rates.erase(std::unique(rates.begin(), rates.end()), rates.end());
-    rates.erase(std::remove_if(rates.begin(), rates.end(), [](int hz) { return hz < 90; }), rates.end());
-    return rates;
-}
+// The refresh rates (Hz) the overlay offers for the interpolation: the usual ones of gaming displays from 90 up to 360. A fixed list: the display's own modes are not
+// reliable (SDL reports only the desktop's current rate under Wayland). With V-Sync on the pictures are held to the display's current rate (see interp_hz).
+std::vector<int> display_refresh_rates() { return {90, 100, 120, 144, 165, 180, 200, 240, 280, 300, 360}; }
 
 // The rate (Hz) the pictures are shown at: the target, held to the display's current refresh rate with V-Sync on (a swap then waits for the refresh).
 static double interp_hz() {
@@ -3520,14 +3505,7 @@ static bool interp_present(const PresentRect& rect, int64_t stamp_ns) {
             if (!listed) {
                 listed = true;
                 const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(g_window));
-                std::fprintf(stderr, "[interp] display now %dx%d at %.2f Hz; offered:", mode ? mode->w : 0, mode ? mode->h : 0, mode ? mode->refresh_rate : 0.0f);
-                for (int hz : display_refresh_rates()) std::fprintf(stderr, " %d", hz);
-                int count = 0;
-                SDL_DisplayMode** modes = SDL_GetFullscreenDisplayModes(SDL_GetDisplayForWindow(g_window), &count);
-                std::fprintf(stderr, "; all modes:");
-                for (int i = 0; modes && i < count; ++i) std::fprintf(stderr, " %dx%d@%.2f", modes[i]->w, modes[i]->h, modes[i]->refresh_rate);
-                std::fprintf(stderr, "\n");
-                SDL_free(modes);
+                std::fprintf(stderr, "[interp] display now %dx%d at %.2f Hz", mode ? mode->w : 0, mode ? mode->h : 0, mode ? mode->refresh_rate : 0.0f);
             }
             ++frames, behinds += behind ? 1 : 0, lag_sum += lag, period_sum += I.period;
             if (now - since >= std::chrono::seconds(1)) {

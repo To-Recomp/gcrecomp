@@ -156,7 +156,7 @@ uint32_t xform_constants(const State& s, uint32_t base_pos_mtx, const uint32_t b
 void xform_palette(const State& s, float* d);
 
 namespace renderer {
-// The refresh rates (Hz, 90 and above) the display of the window can show at its current size, ascending: what the overlay offers for the frame interpolation.
+// The refresh rates (Hz) the overlay offers for the frame interpolation: the usual ones from 90 to 360, a fixed list.
 std::vector<int> display_refresh_rates();
 // The GL thread's timed work (the pictures the frame interpolation shows between the game's frames): called before each record and while idle; returns the microseconds until it is next due, or -1.
 int interp_poll();
