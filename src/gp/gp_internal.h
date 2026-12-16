@@ -95,6 +95,9 @@ struct DrawCall {
     bool xform = false, has_nrm = false, has_pm = false, new_palette = false;
     uint32_t ns = 0, xvec4 = 0, xsent = 0, hserial = 0, pserial = 0;
     const float* xdata = nullptr;
+    // widen_view: the x scale a 2D layer was narrowed by (1 = it was not, or it is a 3D scene). The game's scissor box is in the pixels of its own picture, so for a narrowed
+    // layer it is narrowed too, about the centre: the world map's minimap is clipped by one.
+    float narrow = 1.0f;
     // Which vertex array the draw needs: the texcoord sets (0..8), +9 when the shader lights it, 18 + (matrix index ? 18 : 0) + (normal ? 9 : 0) + sets
     // for a transformed one (54 in all).
     int layout() const { return xform ? 18 + (has_pm ? 18 : 0) + (has_nrm ? 9 : 0) + int(ns) : int(ntex()) + (gpu_light ? 9 : 0); }

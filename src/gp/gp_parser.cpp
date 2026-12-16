@@ -412,7 +412,7 @@ struct TlutRec {
 };
 struct DrawRec {
     queue::Header h;
-    uint32_t prim, count, pad[8];  // stride, flags, header vec4s sent, texcoord sets, header serial, palette serial
+    uint32_t prim, count, pad[8];  // stride, flags, header vec4s sent, texcoord sets, header serial, palette serial, narrowing (a float's bits)
     // the constants (header, palette) and then count * stride floats follow
 };
 struct CopyRec {
@@ -538,6 +538,7 @@ void sink_draw(const DrawCall& call) {
     r->pad[3] = call.ns;
     r->pad[4] = call.hserial;
     r->pad[5] = call.pserial;
+    std::memcpy(&r->pad[6], &call.narrow, sizeof(float));
     queue::commit(size);
 }
 
@@ -632,6 +633,7 @@ void gl_thread_handle(const queue::Header* h) {
             call.xsent = r->pad[2];
             call.hserial = r->pad[4];
             call.pserial = r->pad[5];
+            std::memcpy(&call.narrow, &r->pad[6], sizeof(float));
             call.xvec4 = call.xsent + (call.new_palette ? uint32_t(kXformPaletteVec4) : 0u);
             call.ns = r->pad[3];
             call.xdata = reinterpret_cast<const float*>(r + 1);
@@ -1864,6 +1866,7 @@ private:
         call.stride = stride;
         call.gpu_light = gpu_lit;
         call.xform = xform;
+        call.narrow = s.xf[0x1026] != 0 ? wide : 1.0f;
         call.has_nrm = xform && lit;
         call.has_pm = xpm;
         call.new_palette = xpal;

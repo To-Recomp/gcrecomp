@@ -1421,6 +1421,7 @@ struct UniformShadow {
 // else that changes this state (EFB copies, the early-Z replay) must reset it: invalidate_shadow(). -1 / false: unknown.
 struct Shadow {
     int scissor_on = -1;
+    float scissor_narrow = 1.0f;  // the narrowing the applied scissor was made with
     bool scissor_valid = false, viewport_valid = false, blend_func_valid = false, blend_eq_valid = false, logic_valid = false;
     GLint scissor[4] = {}, viewport[4] = {};
     int cull = -1;  // 0: culling off, else the GL face mode
@@ -1535,10 +1536,40 @@ bool same(const GLint (&a)[N], const GLint (&b)[N]) {
 
 void apply_register_state(const State& s);
 
+// The game's scissor box, narrowed about the centre of its 640 pixels like the layer it clips (DrawCall::narrow).
+float g_cur_narrow = 1.0f;
+void apply_scissor(const State& s) {
+    const uint32_t tl = s.bp[0x20], br = s.bp[0x21];
+    int sx = int((tl >> 12) & 0x7FF) - 342, sy = int(tl & 0x7FF) - 342;
+    int sx2 = int((br >> 12) & 0x7FF) - 342, sy2 = int(br & 0x7FF) - 342;
+    if (g_cur_narrow != 1.0f) {
+        const float c = float(kEfbWidth) / 2.0f;
+        sx = int(std::floor(c + (float(sx) - c) * g_cur_narrow));
+        sx2 = int(std::ceil(c + (float(sx2 + 1) - c) * g_cur_narrow)) - 1;
+    }
+    const int sw = sx2 - sx + 1, sh = sy2 - sy + 1;
+    if (g_sh.scissor_on != 1) {
+        flush_batch(kWhyState);
+        glEnable(GL_SCISSOR_TEST);
+        g_sh.scissor_on = 1;
+    }
+    if (sw > 0 && sh > 0) {
+        const GLint sc[4] = {sx * g_scale, (kEfbHeight - (sy + sh)) * g_scale, sw * g_scale, sh * g_scale};
+        if (!g_sh.scissor_valid || !same(g_sh.scissor, sc)) {
+            flush_batch(kWhyState);
+            glScissor(sc[0], sc[1], sc[2], sc[3]);
+            std::memcpy(g_sh.scissor, sc, sizeof sc);
+            g_sh.scissor_valid = true;
+        }
+    }
+}
+
 void apply_state(const State& s) {
     // GP_APPLY_ALWAYS=1: translate the register state for every draw (to compare pictures with and without the skip).
     static const bool always = std::getenv("GP_APPLY_ALWAYS") != nullptr;
     if (always || s.gen != g_applied_gen) apply_register_state(s);
+    else if (g_sh.scissor_narrow != g_cur_narrow) apply_scissor(s);  // the same registers, another layer's narrowing
+    g_sh.scissor_narrow = g_cur_narrow;
     // Textures: bind the maps the stages use; the others get the white texture. (The samplers u_tex0..7 are set to
     // their units once, in init.)
     for (int m = 0; m < 8; ++m) {
@@ -1581,24 +1612,7 @@ void apply_register_state(const State& s) {
         }
     }
 
-    const uint32_t tl = s.bp[0x20], br = s.bp[0x21];
-    const int sx = int((tl >> 12) & 0x7FF) - 342, sy = int(tl & 0x7FF) - 342;
-    const int sx2 = int((br >> 12) & 0x7FF) - 342, sy2 = int(br & 0x7FF) - 342;
-    const int sw = sx2 - sx + 1, sh = sy2 - sy + 1;
-    if (g_sh.scissor_on != 1) {
-        flush_batch(kWhyState);
-        glEnable(GL_SCISSOR_TEST);
-        g_sh.scissor_on = 1;
-    }
-    if (sw > 0 && sh > 0) {
-        const GLint sc[4] = {sx * g_scale, (kEfbHeight - (sy + sh)) * g_scale, sw * g_scale, sh * g_scale};
-        if (!g_sh.scissor_valid || !same(g_sh.scissor, sc)) {
-            flush_batch(kWhyState);
-            glScissor(sc[0], sc[1], sc[2], sc[3]);
-            std::memcpy(g_sh.scissor, sc, sizeof sc);
-            g_sh.scissor_valid = true;
-        }
-    }
+    apply_scissor(s);
 
     // GP_CULL=none: debugging aid, disables face culling.
     static const bool no_cull = std::getenv("GP_CULL") && !std::strcmp(std::getenv("GP_CULL"), "none");
@@ -2880,6 +2894,7 @@ float* vertex_storage(Primitive primitive, uint32_t count, uint32_t stride, int 
 }
 
 void draw(const DrawCall& call, const State& s) {
+    g_cur_narrow = call.narrow;
     // GP_SKIP_DRAW=1: the draws are parsed and decoded but not given to GL (isolates the cost of the renderer and the GPU).
     static const bool skip_draw = std::getenv("GP_SKIP_DRAW") != nullptr;
     if (skip_draw) return;
