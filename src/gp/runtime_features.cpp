@@ -193,6 +193,7 @@ public:
     void write32(uint32_t a, uint32_t v) override { g_mem.write32(a, v); }
 };
 
+std::vector<Config::BuiltinCheats> g_builtin_cheats;  // Config::builtin_cheats
 std::string g_disc_id;  // Config::game_id, for games that never copy the disc header to the start of RAM
 
 std::string read_game_id() {
@@ -219,22 +220,39 @@ void rescan_cheats_locked(State& s, const std::string& folder, const std::string
     s.cheat_set.scanned = now;
     s.cheat_set.codes.clear();
     if (id.empty()) return;
-    std::error_code ec;
+    // The player's files of the game: `ID.ini` (6 characters) and `ID4.ini`.
     std::vector<fs::path> files;
-    for (const auto& entry : fs::directory_iterator(folder, ec)) {
-        const std::string stem = lower(entry.path().stem().string());
-        if (lower(entry.path().extension().string()) == ".ini" && (stem == lower(id) || stem == lower(id.substr(0, 4)))) files.push_back(entry.path());
+    {
+        std::error_code ec;
+        for (const auto& entry : fs::directory_iterator(folder, ec)) {
+            const std::string stem = lower(entry.path().stem().string());
+            if (lower(entry.path().extension().string()) == ".ini" && (stem == lower(id) || stem == lower(id.substr(0, 4)))) files.push_back(entry.path());
+        }
+        std::sort(files.begin(), files.end());
     }
-    std::sort(files.begin(), files.end());
+    // The texts that come with the game for this id.
+    std::vector<std::string> builtin_texts;
+    for (const Config::BuiltinCheats& b : g_builtin_cheats) {
+        const std::string key = lower(b.game_id ? b.game_id : "");
+        if (!key.empty() && b.ini && (key == lower(id) || key == lower(id.substr(0, 4)))) builtin_texts.emplace_back(b.ini);
+    }
     static std::string said;  // the id and folder last reported: once per change, not once per scan
     const std::string where = id + "@" + folder;
     const bool report = said != where;
     said = where;
-    if (report) std::fprintf(stderr, "[features] game id %s; cheats folder %s: %zu file(s) for it\n", id.c_str(), folder.c_str(), files.size());
+    if (report) std::fprintf(stderr, "[features] game id %s; cheats folder %s: %zu file(s) for it; built in: %zu text(s)\n", id.c_str(), folder.c_str(), files.size(), builtin_texts.size());
+    std::set<std::string> names;  // a code of the player's with the name of a built-in one is ignored: the built-in one wins
+    const auto add = [&](const std::string& text, bool builtin) {
+        for (gecko::Code& c : gecko::parse_ini(text).codes) {
+            if (!names.insert(c.name).second) continue;
+            c.builtin = builtin;
+            s.cheat_set.codes.push_back(std::move(c));
+        }
+    };
+    for (const std::string& text : builtin_texts) add(text, true);
     for (const fs::path& f : files) {
         std::ifstream in(f, std::ios::binary);
-        const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-        for (gecko::Code& c : gecko::parse_ini(text).codes) s.cheat_set.codes.push_back(std::move(c));
+        add(std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()), false);
     }
 }
 
@@ -592,6 +610,9 @@ std::string video_encoder() {
 }
 
 void set_game_id(const char* id) { g_disc_id = id ? id : ""; }
+void set_builtin_cheats(const Config::BuiltinCheats* list, size_t count) {
+    g_builtin_cheats.assign(list, list ? list + count : list);
+}
 
 std::vector<Cheat> cheats() {
     State& s = S();
@@ -605,6 +626,7 @@ std::vector<Cheat> cheats() {
         Cheat k;
         k.name = c.name, k.author = c.author, k.note = c.note, k.supported = c.supported, k.why_not = c.why_not, k.bad_type = c.bad_type;
         k.enabled = on.count(c.name) != 0;
+        k.builtin = c.builtin;
         out.push_back(std::move(k));
     }
     return out;

@@ -35,6 +35,7 @@ struct Code {
     bool supported = true;
     std::string why_not;   // when !supported: why, in English, for logs
     std::string bad_type;  // when !supported because of a line type that is not run: its two hex digits ("C2"); empty if the code is cut short
+    bool builtin = false;  // read from the cheats that come with the game, not from the player's folder
 };
 
 struct File {

@@ -87,7 +87,7 @@ The imports, the restore and the backup run once, just before the game first ope
   the copy shader's `u_scale`), so they are what the game would get at 1x. Effects the game builds from such a copy (blur, reflections) stay native-size.
   The size changes at a frame boundary, the EFB being cleared. The copy filter (`GP_COPY_FILTER`, a debugging option) is for 1x only.
 - **Anti-aliasing** (`anti_aliasing = "fxaa"`) and **sharpening** (`sharpen`): one last pass over the finished picture, through a texture of its size.
-- **Widen the view** (`widen_view`, with a wide `aspect`): the x scale of every projection is multiplied by 4:3 over the aspect's shape
+- **Widescreen picture shapes** (`aspect = "widescreen16x9"` or `"widescreen21x9"`, experimental; they replaced the `widen_view` key): the x scale of every projection is multiplied by 4:3 over the aspect's shape
   (`g_projection_x_scale`, read where the parser transforms vertices), so the 4:3 picture stretched to the window shows the scene's sides instead of
   distorting it. The 2D layers (HUD, menus, movies) get the same narrowing: they are drawn as a 4:3 picture in the middle, not stretched. The
   exceptions are the backdrops (`keeps_full_width`), which are not narrowed and fill the window: every draw textured with a copy of the scene the game made

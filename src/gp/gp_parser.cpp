@@ -1329,7 +1329,7 @@ private:
         return false;
     }
 
-    // widen_view narrows the 2D layers to a 4:3 picture in the middle of a wide window. What the game draws over the whole picture as a backdrop is not
+    // The widescreen picture shapes narrow the 2D layers to a 4:3 picture in the middle of a wide window. What the game draws over the whole picture as a backdrop is not
     // narrowed, so it fills the window instead of leaving the scene's sides uncovered: any draw textured with a copy of the scene (the save menu's
     // background, the shards and the ripples of the battle transitions, the results screen), and an untextured one that reaches the picture's left or right
     // edge (a fade, a tint, the lines of a gradient veil). Movies and other pictures, textured with something else, stay 4:3.
@@ -1363,7 +1363,7 @@ private:
         g_stats.vertices += count;
         if (!g_graphics) return;
         if (g_remove_depth_blur.load(std::memory_order_relaxed) && is_depth_blur_pass(prim, count)) return;
-        float wide = g_projection_x_scale.load(std::memory_order_relaxed);  // widen_view: the x scale of the projection, 1 = the game's own
+        float wide = g_projection_x_scale.load(std::memory_order_relaxed);  // widescreen: the x scale of the projection, 1 = the game's own
         if (wide != 1.0f) {
             // A perspective scene in a part of the picture (the minimap, a portrait) is not widened: only the one over the whole picture shows more at the sides.
             if (g_state.xf[0x1026] == 0 && 2.0f * std::fabs(g_state.xf_float(0x101A)) < 600.0f) wide = 1.0f;

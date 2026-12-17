@@ -94,12 +94,12 @@ static void test_store() {
     CHECK(none_v.memory_card.copies == 5 && none_v.cheats.enabled.empty());
     // The graphics options: defaults, the file's values, and a bad value falls back to the default of that key only.
     CHECK(none_v.graphics.texture_filter == TextureFilter::Game && none_v.graphics.anisotropy == 1 && none_v.graphics.scaling == Scaling::Smooth && !none_v.graphics.integer_scale &&
-          none_v.graphics.internal_scale == 1 && none_v.graphics.anti_aliasing == AntiAliasing::Off && none_v.graphics.sharpen == 0.0f && !none_v.graphics.widen_view && !none_v.graphics.remove_depth_blur && none_v.graphics.movie_deinterlace && !none_v.graphics.movie_upscale && none_v.graphics.target_hz == 0);
+          none_v.graphics.internal_scale == 1 && none_v.graphics.anti_aliasing == AntiAliasing::Off && none_v.graphics.sharpen == 0.0f && !none_v.graphics.remove_depth_blur && none_v.graphics.movie_deinterlace && !none_v.graphics.movie_upscale && none_v.graphics.target_hz == 0);
     TempDir gfx;
-    spit(gfx.path / "settings.toml", "[graphics]\ntexture_filter = \"nearest\"\nanisotropy = 8\nscaling = \"sharp\"\ninteger_scale = true\ninternal_scale = 3\nanti_aliasing = \"fxaa\"\nsharpen = 0.5\nwiden_view = true\nremove_depth_blur = true\nmovie_deinterlace = false\nmovie_upscale = true\nrefresh_target = \"144 Hz\"\n");
+    spit(gfx.path / "settings.toml", "[graphics]\ntexture_filter = \"nearest\"\nanisotropy = 8\nscaling = \"sharp\"\ninteger_scale = true\ninternal_scale = 3\nanti_aliasing = \"fxaa\"\nsharpen = 0.5\nremove_depth_blur = true\nmovie_deinterlace = false\nmovie_upscale = true\nrefresh_target = \"144 Hz\"\n");
     const Values gv = Store(gfx.path.string()).values();
     CHECK(gv.graphics.texture_filter == TextureFilter::Nearest && gv.graphics.anisotropy == 8 && gv.graphics.scaling == Scaling::Sharp && gv.graphics.integer_scale);
-    CHECK(gv.graphics.internal_scale == 3 && gv.graphics.anti_aliasing == AntiAliasing::Fxaa && gv.graphics.sharpen == 0.5f && gv.graphics.widen_view && gv.graphics.remove_depth_blur && !gv.graphics.movie_deinterlace && gv.graphics.movie_upscale && gv.graphics.target_hz == 144);
+    CHECK(gv.graphics.internal_scale == 3 && gv.graphics.anti_aliasing == AntiAliasing::Fxaa && gv.graphics.sharpen == 0.5f && gv.graphics.remove_depth_blur && !gv.graphics.movie_deinterlace && gv.graphics.movie_upscale && gv.graphics.target_hz == 144);
     TempDir gfx_bad;
     spit(gfx_bad.path / "settings.toml", "[graphics]\ntexture_filter = \"blurry\"\nanisotropy = 3\nscaling = \"sharp\"\ninternal_scale = 9\nrefresh_target = \"fast\"\nsharpen = 4\nanti_aliasing = \"smaa\"\n");
     const Values gb = Store(gfx_bad.path.string()).values();
@@ -127,6 +127,11 @@ static void test_store() {
     spit(bad.path / "input.toml", "glyphs = \"Sega\"\nstick_deadzone = 0.9\n");
     Store b(bad.path.string());
     CHECK(b.values().video.aspect == Aspect::Fit && !b.values().video.vsync);
+    // The widescreen shapes read back by name, and widen the 3D scenes; the stretched ones do not.
+    spit(bad.path / "settings.toml", "[video]\naspect = \"widescreen21x9\"\n");
+    Store wide(bad.path.string());
+    CHECK(wide.values().video.aspect == Aspect::Widescreen21x9 && aspect_widens(Aspect::Widescreen21x9) && !aspect_widens(Aspect::Wide21x9));
+    CHECK(aspect_shape(Aspect::Widescreen16x9) == aspect_shape(Aspect::Wide16x9) && std::string(aspect_name(Aspect::Widescreen16x9)) == "widescreen16x9");
     CHECK(b.values().audio.volume == 1.0f);          // out of range: clamped
     CHECK(b.values().input.glyphs == "GameCube");    // unknown family: default
     CHECK(b.values().input.stick_deadzone == 0.5f);  // clamped

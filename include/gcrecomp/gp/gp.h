@@ -35,6 +35,14 @@ struct Config {
     // The disc's game id (6 characters, e.g. "GQSFAF"): the cheats are looked up by it. Needed only when the game does not
     // copy the disc header to the start of RAM; null or empty otherwise.
     const char* game_id = nullptr;
+    // The cheats that come with the game: INI texts (Dolphin's format) by game id, 4 or 6 characters (`game_id` of an entry matches the disc's id or its first 4).
+    // Their codes are listed first, marked built in, and cannot be deleted. Null / 0: none.
+    struct BuiltinCheats {
+        const char* game_id;
+        const char* ini;
+    };
+    const BuiltinCheats* builtin_cheats = nullptr;
+    size_t builtin_cheat_count = 0;
 };
 
 // Creates the window and GL context and installs the write-gather pipe sink. Returns false when no

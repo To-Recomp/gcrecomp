@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "gcrecomp/gp/gp.h"
 #include "gcrecomp/settings.h"
 
 union SDL_Event;
@@ -23,6 +24,8 @@ namespace gcrecomp::gp::features {
 void start(settings::Store& store);
 // The disc's 6-character game id (`GQSFAF`), used when the game has not put it at the start of RAM. Null clears it.
 void set_game_id(const char* id);
+// The cheats that come with the game (gp::Config::builtin_cheats); the texts must outlive the program.
+void set_builtin_cheats(const Config::BuiltinCheats* list, size_t count);
 // Stops a recording, finishes the queued writes and joins the worker.
 void stop();
 
@@ -63,6 +66,7 @@ struct Cheat {
     std::string why_not;
     std::string bad_type;  // see gecko::Code
     bool enabled = false;
+    bool builtin = false;  // comes with the game: it cannot be deleted
 };
 // The codes of the INI file of the running game in the cheats folder (`GAMEID.ini`, the 6-character id or its first 4), with
 // whether each is on. Re-reads the folder when it is stale.

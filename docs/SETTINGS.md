@@ -21,7 +21,7 @@ The runtime applies these keys live (the settings overlay and the launcher write
 | --- | --- | --- | --- | --- |
 | `[video]` | `fullscreen` | bool | `false` | full screen or a window (`RECOMPLAUNCHER_MODE=bigpicture` forces full screen for one run, not saved) |
 | `[video]` | `vsync` | bool | `true` | wait for the screen's refresh (never during a `GCRECOMP_BENCH` run) |
-| `[video]` | `aspect` | `"fit"` \| `"stretch"` \| `"wide16x9"` \| `"wide21x9"` | `"fit"` | `fit`: 4:3 with bars; `stretch`: fills the window; the others stretch the 4:3 picture into the largest box of that shape |
+| `[video]` | `aspect` | `"fit"` \| `"stretch"` \| `"wide16x9"` \| `"wide21x9"` \| `"widescreen16x9"` \| `"widescreen21x9"` | `"fit"` | `fit`: 4:3 with bars; `stretch`: fills the window; `wide16x9` / `wide21x9` stretch the 4:3 picture into the largest box of that shape; `widescreen16x9` / `widescreen21x9` (experimental) use that box too, but every projection is narrowed by the 4:3-to-box ratio: the 3D scenes show more at the sides, the 2D layers (HUD, menus) are drawn as a 4:3 picture in the middle instead of stretched, their full-width backdrops (fades, the save menu's background) still fill the window |
 | `[video]` | `stats` | `"off"` \| `"fps"` \| `"detailed"` | `"off"` | frame rate, or frame rate with frame time and 1 % low (drawn by the overlay) |
 | `[graphics]` | `texture_filter` | `"game"` \| `"linear"` \| `"nearest"` | `"game"` | `game`: each texture as the game asks; `linear` / `nearest`: one filter for all of them |
 | `[graphics]` | `anisotropy` | `1`, `2`, `4`, `8`, `16` | `1` | anisotropic filtering; used when the driver offers it (`[GL] anisotropic filtering` in the log); another value reads as `1` |
@@ -34,7 +34,6 @@ The runtime applies these keys live (the settings overlay and the launcher write
 | `[graphics]` | `movie_deinterlace` | bool | `true` | the combed moving edges of the movies (an interlaced source) are rebuilt (docs/FEATURES.md, "Movies") |
 | `[graphics]` | `movie_upscale` | bool | `false` | each movie picture is enlarged to twice its size with Catmull-Rom before it is drawn |
 | `[graphics]` | `remove_depth_blur` | bool | `false` | field maps (not the world map): the game's depth-of-field pass, which blurs the scene behind the characters, is not drawn (docs/FEATURES.md) |
-| `[graphics]` | `widen_view` | bool | `false` | with `aspect = "wide16x9"` or `"wide21x9"`: every projection is narrowed by the 4:3-to-window ratio: the 3D scenes show more at the sides, the 2D layers (HUD, menus) are drawn as a 4:3 picture in the middle instead of stretched, their full-width backdrops (fades, the save menu's background) still fill the window |
 | `[audio]` | `volume` | float 0..1 | `1.0` | the perceived volume: the gain is its square |
 | `[audio]` | `device` | string | `""` | playback device name; empty = the system's default |
 

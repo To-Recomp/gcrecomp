@@ -38,6 +38,7 @@ bool init(const Config& config) {
             if (const char* env = std::getenv("RECOMPLAUNCHER_DATA")) data_dir = env;
         g_settings = std::make_unique<settings::Store>(data_dir);
         features::set_game_id(config.game_id);
+        features::set_builtin_cheats(config.builtin_cheats, config.builtin_cheat_count);
         const std::string input_path = g_settings->input_path();
         input::init(config.input_config ? config.input_config : input_path.c_str());
         renderer::attach_settings(*g_settings, config.manifest);
