@@ -220,6 +220,14 @@ static void test_gamepad_remap() {
     CHECK(p.stick_x == 127 && p.stick_y == 0 && p.buttons == 0);
     s.left_x = -32768;  // both directions of one axis: they cancel
     CHECK(gamepad_to_pad(s, m, kStickDeadZone).stick_x == 0);
+    // A back paddle drives whatever control it is bound to, and only that one.
+    m.inputs[kCtlY] = {kGpLeftPaddle2};  // PL on an 8BitDo Ultimate 2
+    s = {};
+    s.left_paddle2 = true;
+    CHECK(gamepad_to_pad(s, m, kStickDeadZone).buttons == kY);
+    s = {};
+    s.right_paddle2 = true;  // PR is a different input
+    CHECK(gamepad_to_pad(s, m, kStickDeadZone).buttons == 0);
     // Unbound control: nothing happens.
     m.inputs[kCtlStart].clear();
     s = {};
@@ -239,6 +247,11 @@ static void test_gamepad_remap() {
     CHECK(parse_gamepad_input("Cross", in) && in == kGpA);
     CHECK(parse_gamepad_input("Triangle", in) && in == kGpY);
     CHECK(parse_gamepad_input("D-pad Left", in) && in == kGpDpadLeft);
+    // The 8BitDo labels read as the paddles SDL reports for them (checked on a real Ultimate 2 in DInput mode).
+    CHECK(parse_gamepad_input("R4", in) && in == kGpRightPaddle1);
+    CHECK(parse_gamepad_input("L4", in) && in == kGpLeftPaddle1);
+    CHECK(parse_gamepad_input("PR", in) && in == kGpRightPaddle2);
+    CHECK(parse_gamepad_input("PL", in) && in == kGpLeftPaddle2);
     CHECK(!parse_gamepad_input("a", in) && !parse_gamepad_input("", in));
     for (int i = 0; i < kGpCount; ++i) {  // every name reads back to its input
         GamepadInput back;

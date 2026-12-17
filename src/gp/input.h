@@ -37,6 +37,8 @@ struct GamepadSnapshot {
     bool start = false, left_shoulder = false, right_shoulder = false;
     bool back = false, guide = false, left_stick_click = false, right_stick_click = false;
     bool dpad_up = false, dpad_down = false, dpad_left = false, dpad_right = false;
+    // The back paddles of controllers that have them, as SDL names them (an 8BitDo Ultimate 2 in DInput mode: R4, L4, PR, PL).
+    bool right_paddle1 = false, left_paddle1 = false, right_paddle2 = false, left_paddle2 = false;
     int16_t left_x = 0, left_y = 0, right_x = 0, right_y = 0;
     int16_t left_trigger = 0, right_trigger = 0;
 };
@@ -74,6 +76,7 @@ enum GamepadInput : uint8_t {
     kGpDpadUp, kGpDpadDown, kGpDpadLeft, kGpDpadRight,
     kGpLeftStickUp, kGpLeftStickDown, kGpLeftStickLeft, kGpLeftStickRight,
     kGpRightStickUp, kGpRightStickDown, kGpRightStickLeft, kGpRightStickRight,
+    kGpRightPaddle1, kGpLeftPaddle1, kGpRightPaddle2, kGpLeftPaddle2,
     kGpCount,
 };
 const char* gamepad_input_name(GamepadInput in);
