@@ -228,6 +228,20 @@ static void test_gamepad_remap() {
     s = {};
     s.right_paddle2 = true;  // PR is a different input
     CHECK(gamepad_to_pad(s, m, kStickDeadZone).buttons == 0);
+    // A button SDL's mapping has no gamepad name for is reached as "Joystick Button N"; the extra gamepad buttons have names of their own.
+    GamepadInput raw5;
+    CHECK(parse_gamepad_input("Joystick Button 5", raw5) && raw5 == GamepadInput(kGpJoyFirst + 5));
+    CHECK(!parse_gamepad_input("Joystick Button 32", raw5));  // only the first kJoystickButtons
+    m.inputs[kCtlY] = {raw5};
+    s = {};
+    s.raw_buttons = 1u << 5;
+    CHECK(gamepad_to_pad(s, m, kStickDeadZone).buttons == kY);
+    s.raw_buttons = 1u << 4;  // another raw button
+    CHECK(gamepad_to_pad(s, m, kStickDeadZone).buttons == 0);
+    m.inputs[kCtlY] = {kGpMisc1};
+    s = {};
+    s.misc1 = true;
+    CHECK(gamepad_to_pad(s, m, kStickDeadZone).buttons == kY);
     // Unbound control: nothing happens.
     m.inputs[kCtlStart].clear();
     s = {};
