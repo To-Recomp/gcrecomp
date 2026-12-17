@@ -51,8 +51,101 @@ int data_lines(const Line& l, std::string& why, std::string* bad_type = nullptr)
 
 }  // namespace
 
+namespace {
+// A number written 0x1F or 1234.
+bool parse_number(const std::string& s, uint32_t& out) {
+    if (s.empty()) return false;
+    char* end = nullptr;
+    const unsigned long long v = std::strtoull(s.c_str(), &end, 0);
+    if (end == s.c_str() || *end != '\0' || v > 0xFFFFFFFFull) return false;
+    out = uint32_t(v);
+    return true;
+}
+
+// `NAME ref=0x... cell=0x... expect=OFFSET:WIDTH:LO-HI ...` (what follows `#@anchor`).
+bool parse_anchor(const std::string& rest, Anchor& a, std::string& why) {
+    size_t pos = 0;
+    bool have_ref = false, have_cell = false;
+    bool first = true;
+    while (pos < rest.size()) {
+        while (pos < rest.size() && std::isspace(static_cast<unsigned char>(rest[pos]))) ++pos;
+        const size_t end = rest.find_first_of(" \t", pos);
+        const std::string tok = rest.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
+        pos = end == std::string::npos ? rest.size() : end;
+        if (tok.empty()) break;
+        if (first) {
+            a.name = tok;
+            first = false;
+            continue;
+        }
+        const size_t eq = tok.find('=');
+        const std::string key = tok.substr(0, eq), val = eq == std::string::npos ? "" : tok.substr(eq + 1);
+        if (key == "ref" && parse_number(val, a.ref)) {
+            have_ref = true;
+        } else if (key == "cell" && parse_number(val, a.cell)) {
+            have_cell = true;
+        } else if (key == "expect") {
+            const size_t c1 = val.find(':'), c2 = c1 == std::string::npos ? c1 : val.find(':', c1 + 1);
+            const size_t dash = c2 == std::string::npos ? c2 : val.find('-', c2 + 1);
+            Anchor::Expect e;
+            uint32_t width = 0;
+            if (dash == std::string::npos || !parse_number(val.substr(0, c1), e.offset) || !parse_number(val.substr(c1 + 1, c2 - c1 - 1), width) ||
+                !parse_number(val.substr(c2 + 1, dash - c2 - 1), e.lo) || !parse_number(val.substr(dash + 1), e.hi) || (width != 1 && width != 2 && width != 4) ||
+                e.lo > e.hi) {
+                why = "the anchor's expect=" + val + " is not OFFSET:WIDTH:LO-HI (width 1, 2 or 4)";
+                return false;
+            }
+            e.width = int(width);
+            a.expect.push_back(e);
+        } else {
+            why = "the anchor line has \"" + tok + "\", which it does not know";
+            return false;
+        }
+    }
+    if (a.name.empty() || !have_ref || !have_cell) {
+        why = "the anchor line needs a name, ref= and cell=";
+        return false;
+    }
+    if (a.ref < 0x80000000u || a.ref % 0x20 != 0 || a.cell <= 0x20 || a.cell % 0x20 != 0 || a.ref + a.length() > 0x81800000u) {
+        why = "the anchor's ref= must be a 32-byte aligned address in the 24 MB of RAM, and cell= a multiple of 32 above 32";
+        return false;
+    }
+    for (const Anchor::Expect& e : a.expect)
+        if (e.offset + uint32_t(e.width) > a.length()) {
+            why = "an expect= of the anchor lies outside the structure";
+            return false;
+        }
+    return true;
+}
+
+// The first and last byte a line writes or reads (the line after it, for the serial write, in `next`); false for a line with no address.
+bool line_extent(const Line& l, const Line* next, uint32_t& first, uint32_t& last) {
+    const uint32_t type = l.first >> 24 & 0xFE;
+    first = address_of(l.first);
+    switch (type) {
+        case 0x00: last = first + (l.second >> 8); return true;
+        case 0x02: last = first + 2 * (l.second >> 16) + 1; return true;
+        case 0x04: last = first + 3; return true;
+        case 0x06: last = first + (l.second ? l.second - 1 : 0); return true;
+        case 0x08: {
+            if (!next) return false;
+            const uint32_t size = next->first >> 28, step = next->first >> 12 & 0xFFFF, count = (next->first & 0xFFF) + 1;
+            last = first + (count - 1) * step + (size == 0 ? 0u : size == 1 ? 1u : 3u);
+            return true;
+        }
+        default: break;
+    }
+    if (type >= 0x20 && type <= 0x2E) {
+        last = first + (type < 0x28 ? 3u : 1u);
+        return true;
+    }
+    return false;
+}
+}  // namespace
+
 File parse_ini(const std::string& text) {
     File file;
+    std::string anchor_error;  // the first `#@anchor` line that cannot be read: it stops every code of the file
     enum class Section { Other, Gecko, Enabled } section = Section::Other;
     size_t pos = 0;
     while (pos <= text.size()) {
@@ -61,6 +154,13 @@ File parse_ini(const std::string& text) {
         const std::string line = trim(text.substr(pos, end - pos));
         pos = end + 1;
         if (line.empty()) continue;
+        if (line.compare(0, 8, "#@anchor") == 0 && (line.size() == 8 || std::isspace(static_cast<unsigned char>(line[8])))) {
+            Anchor a;
+            std::string why;
+            if (parse_anchor(line.substr(8), a, why)) file.anchors.push_back(std::move(a));
+            else if (anchor_error.empty()) anchor_error = why;
+            continue;
+        }
         if (line.front() == '[') {
             section = line == "[Gecko]" ? Section::Gecko : line == "[Gecko_Enabled]" ? Section::Enabled : Section::Other;
             continue;
@@ -91,6 +191,7 @@ File parse_ini(const std::string& text) {
         }
     }
     for (Code& c : file.codes) {
+        c.anchors = file.anchors;
         for (size_t i = 0; i < c.lines.size() && c.supported;) {
             std::string why, type;
             const int extra = data_lines(c.lines[i], why, &type);
@@ -99,12 +200,31 @@ File parse_ini(const std::string& text) {
                 c.why_not = extra < 0 ? why : "a line is missing at the end of the code";
                 c.bad_type = extra < 0 ? type : "";
             } else {
+                // In a file with anchors every address must lie inside one structure of it, so that it moves with the version.
+                uint32_t first = 0, last = 0;
+                if (!file.anchors.empty() && line_extent(c.lines[i], extra > 0 ? &c.lines[i + 1] : nullptr, first, last)) {
+                    bool inside = last >= first;
+                    if (inside) {
+                        inside = false;
+                        for (const Anchor& a : file.anchors) inside = inside || (first >= a.ref && last < a.ref + a.length());
+                    }
+                    if (!inside) {
+                        c.supported = false;
+                        char buf[96];
+                        std::snprintf(buf, sizeof buf, "the address 0x%08X is outside the structures this file declares (#@anchor)", first);
+                        c.why_not = buf;
+                    }
+                }
                 i += 1 + size_t(extra);
             }
         }
         if (c.lines.empty()) {
             c.supported = false;
             c.why_not = "the code has no line";
+        }
+        if (!anchor_error.empty() && c.supported) {
+            c.supported = false;
+            c.why_not = anchor_error;
         }
     }
     return file;
@@ -328,6 +448,40 @@ int run(const Code& code, Bus& bus) {
         i = next;
     }
     return writes;
+}
+
+namespace {
+constexpr uint32_t kRamBase = 0x80000000u, kRamEnd = 0x81800000u;  // MEM1: 24 MB
+
+bool expectations_hold(const Anchor& a, uint32_t at, Bus& bus) {
+    for (const Anchor::Expect& e : a.expect) {
+        const uint32_t v = e.width == 1 ? bus.read8(at + e.offset) : e.width == 2 ? bus.read16(at + e.offset) : bus.read32(at + e.offset);
+        if (v < e.lo || v > e.hi) return false;
+    }
+    return true;
+}
+
+// The OS heap's cell: next (or 0 at the end), previous, size with the header, then the payload 0x20 bytes after the header's start.
+bool header_matches(const Anchor& a, uint32_t payload, Bus& bus) {
+    const uint32_t header = payload - 0x20;
+    if (header < kRamBase || payload + a.length() > kRamEnd) return false;
+    const uint32_t next = bus.read32(header);
+    return bus.read32(header + 8) == a.cell && (next == header + a.cell || next == 0);
+}
+}  // namespace
+
+bool anchor_holds(const Anchor& a, uint32_t at, Bus& bus) { return header_matches(a, at, bus) && expectations_hold(a, at, bus); }
+
+uint32_t find_anchor(const Anchor& a, Bus& bus, int* matches) {
+    uint32_t found = 0;
+    int n = 0;
+    for (uint32_t header = kRamBase; header + a.cell <= kRamEnd; header += 0x20) {
+        if (bus.read32(header + 8) != a.cell) continue;
+        if (!anchor_holds(a, header + 0x20, bus)) continue;
+        if (n++ == 0) found = header + 0x20;
+    }
+    if (matches) *matches = n;
+    return n == 1 ? found : 0;
 }
 
 std::vector<std::string> split_names(const std::string& joined) {

@@ -48,13 +48,30 @@ window and checks the PNG and the MP4 with `ffprobe`.
 ## Cheats
 
 Dolphin-style game INI files in `cheats/` (or `[cheats] folder`): the runtime reads `GAMEID.ini` for the id the game wrote at
-0x80000000 (the 6 characters, or the first 4). The `[Gecko]` codes are listed on the Cheats page; the ones that are on
+0x80000000 (the 6 characters, the first 4, or the first 3: `GQSFAF.ini`, `GQSF.ini` or `GQS.ini`, the family of a game's releases). The `[Gecko]` codes are listed on the Cheats page; the ones that are on
 (`[cheats] enabled`, names joined by `|`, written by the page) are applied to guest memory once per retrace.
 
-**Built-in cheats.** A program can ship its own: `gp::Config::builtin_cheats` is a list of INI texts by game id (4 or 6 characters, matched like the
+**Built-in cheats.** A program can ship its own: `gp::Config::builtin_cheats` is a list of INI texts by game id (3, 4 or 6 characters, matched like the
 file name). Their codes come first on the page, marked "Built in", are turned on and off like the others (`[cheats] enabled`) and cannot be deleted; a code of
 the player's with the name of a built-in one is ignored. tos-recomp compiles `cheats/GAMEID.ini` of its repository into the program (CMake) for this. Only
 codes checked against the running game belong there: nothing is taken from other cheat collections.
+
+**Anchors: one file for every release.** A game that keeps its state in a structure it allocates on its heap has it at a different address in each release,
+while its size and layout stay the same. A cheat file says how to find it with a comment line (Dolphin reads it as a comment):
+
+```
+#@anchor save ref=0x805C0AC0 cell=0x1FA0 expect=0x0:4:0-9999999 expect=0x2CA:2:0-9999
+```
+
+`ref` is the address of the structure's first byte as the file's codes write it (one release's); `cell` is the size of the OS heap cell that holds it, header
+included (next, previous, size, then padding to 32 bytes); each `expect=OFFSET:WIDTH:LO-HI` is a value (1, 2 or 4 bytes, big-endian) that the structure must hold,
+so another cell of the same size is not taken for it. The runtime looks for that cell in the 24 MB of RAM (once, then it only checks the header and the values
+each frame; a missing one is looked for again once a second) and runs the codes of the file with the addresses inside `[ref, ref + cell - 32)` moved by the
+difference. Three rules keep it safe: **every address of a code in a file with an anchor must lie inside a declared structure** (the code is refused otherwise,
+so nothing can be written at a fixed address of one release); an anchor line the runtime cannot read refuses every code of its file; and when no cell fits, or
+more than one does, the codes do nothing and the log says which (`[features] anchor "save": ...`), the Cheats page showing them as unavailable. How to find the
+cell and its fields in a release you can run: record a scene (F9, `docs/BENCHMARK.md`), then `tools/gprec-ram.py FILE find 2 290,36` (the values you see on screen) and
+`tools/gprec-ram.py FILE dump ADDR LEN`; the heap cell is the 32 bytes before the structure.
 
 The Cheats page also edits the file: **Add a code** takes a name and the Gecko lines pasted on one line (pairs of 8 hex digits, any
 separator) and appends `$Name` and the lines to the `[Gecko]` section of `GAMEID.ini` (created when missing; a name is unique,
