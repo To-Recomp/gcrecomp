@@ -49,6 +49,7 @@ const char* const kGamepadInputNames[kGpCount] = {
     "D-pad Up", "D-pad Down", "D-pad Left", "D-pad Right",
     "Left Stick Up", "Left Stick Down", "Left Stick Left", "Left Stick Right",
     "Right Stick Up", "Right Stick Down", "Right Stick Left", "Right Stick Right",
+    "Right Paddle 1", "Left Paddle 1", "Right Paddle 2", "Left Paddle 2",
 };
 
 // Stick axes in SDL units: how far past the centre in one direction, 0..32767.
@@ -61,6 +62,8 @@ const char* gamepad_input_name(GamepadInput in) { return kGamepadInputNames[in];
 bool parse_gamepad_input(const std::string& name, GamepadInput& out) {
     static const struct { const char* alias; GamepadInput input; } kAliases[] = {
         {"Cross", kGpA}, {"Circle", kGpB}, {"Square", kGpX}, {"Triangle", kGpY},
+        // The labels of an 8BitDo Ultimate 2 (what SDL calls paddles 1 to 4 there): R4, L4, PR, PL.
+        {"R4", kGpRightPaddle1}, {"L4", kGpLeftPaddle1}, {"PR", kGpRightPaddle2}, {"PL", kGpLeftPaddle2},
     };
     for (int i = 0; i < kGpCount; ++i) {
         if (name == kGamepadInputNames[i]) {
@@ -105,6 +108,10 @@ int gamepad_value(GamepadInput in, const GamepadSnapshot& g) {
         case kGpRightStickDown: return axis_part(g.right_y);
         case kGpRightStickLeft: return axis_part(-int(g.right_x));
         case kGpRightStickRight: return axis_part(g.right_x);
+        case kGpRightPaddle1: return digital(g.right_paddle1);
+        case kGpLeftPaddle1: return digital(g.left_paddle1);
+        case kGpRightPaddle2: return digital(g.right_paddle2);
+        case kGpLeftPaddle2: return digital(g.left_paddle2);
         case kGpCount: break;
     }
     return 0;
@@ -487,6 +494,10 @@ GamepadSnapshot read_gamepad(SDL_Gamepad* g) {
     s.dpad_down = b(SDL_GAMEPAD_BUTTON_DPAD_DOWN);
     s.dpad_left = b(SDL_GAMEPAD_BUTTON_DPAD_LEFT);
     s.dpad_right = b(SDL_GAMEPAD_BUTTON_DPAD_RIGHT);
+    s.right_paddle1 = b(SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1);
+    s.left_paddle1 = b(SDL_GAMEPAD_BUTTON_LEFT_PADDLE1);
+    s.right_paddle2 = b(SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2);
+    s.left_paddle2 = b(SDL_GAMEPAD_BUTTON_LEFT_PADDLE2);
     s.left_x = a(SDL_GAMEPAD_AXIS_LEFTX);
     s.left_y = a(SDL_GAMEPAD_AXIS_LEFTY);
     s.right_x = a(SDL_GAMEPAD_AXIS_RIGHTX);
@@ -596,6 +607,23 @@ void shutdown() {
 }
 
 void handle_event(const SDL_Event& e) {
+    // GCRECOMP_INPUT_TRACE=1: every key, mouse button, joystick and gamepad button the window gets, to find what an unusual controller sends
+    // (an 8BitDo Ultimate 2 in DInput mode sends R4, L4, PR, PL as gamepad paddles 1 to 4; in XInput mode, nothing at all).
+    static const bool trace = std::getenv("GCRECOMP_INPUT_TRACE") != nullptr;
+    if (trace) {
+        switch (e.type) {
+            case SDL_EVENT_KEY_DOWN: std::fprintf(stderr, "[input-trace] key scancode %d (%s)%s\n", int(e.key.scancode), SDL_GetKeyName(e.key.key), e.key.repeat ? " repeat" : ""); break;
+            case SDL_EVENT_MOUSE_BUTTON_DOWN: std::fprintf(stderr, "[input-trace] mouse button %d\n", int(e.button.button)); break;
+            case SDL_EVENT_MOUSE_WHEEL: std::fprintf(stderr, "[input-trace] mouse wheel %.1f\n", double(e.wheel.y)); break;
+            case SDL_EVENT_JOYSTICK_BUTTON_DOWN: std::fprintf(stderr, "[input-trace] joystick button %d\n", int(e.jbutton.button)); break;
+            case SDL_EVENT_JOYSTICK_HAT_MOTION: std::fprintf(stderr, "[input-trace] joystick hat %d value %d\n", int(e.jhat.hat), int(e.jhat.value)); break;
+            case SDL_EVENT_GAMEPAD_BUTTON_DOWN: std::fprintf(stderr, "[input-trace] gamepad button %s\n", SDL_GetGamepadStringForButton(SDL_GamepadButton(e.gbutton.button))); break;
+            case SDL_EVENT_JOYSTICK_AXIS_MOTION:
+                if (e.jaxis.value > 20000 || e.jaxis.value < -20000) std::fprintf(stderr, "[input-trace] joystick axis %d value %d\n", int(e.jaxis.axis), int(e.jaxis.value));
+                break;
+            default: break;
+        }
+    }
     std::lock_guard<std::mutex> lock(g_mutex);
     if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && g_capture.active) {
         // The next key is the answer; Escape abandons it. F1 and F10 belong to the program and are not offered.
