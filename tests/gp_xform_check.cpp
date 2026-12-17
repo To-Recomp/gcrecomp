@@ -90,6 +90,29 @@ struct Tri {
     uint32_t mtx[3];
 };
 
+// The depth gradient of the triangle on the screen, in depth steps (of 2^24 - 1) per pixel, from the CPU's clip coordinates and the viewport of this
+// check (640x480 pixels). 0 when a vertex is behind the eye or the triangle is edge-on: those keep the basic tolerance.
+//
+// The rasteriser snaps a vertex to a 1/256 pixel grid, so when the two paths' clip coordinates differ by one float ulp a vertex can land one grid step
+// apart in one of them, which moves the depth at a pixel by the gradient times 1/256. On a flat triangle that is a step or two; on one that runs from
+// the near to the far plane across 300 pixels (about 34000 steps a pixel) it is over a hundred. The tolerance follows the gradient.
+static double depth_gradient(const Tri& t) {
+    double p[3][3];
+    for (int i = 0; i < 3; ++i) {
+        float c[4];
+        cpu_clip(t.pos[i], t.mtx[i], c);
+        if (c[3] <= 0.0f) return 0.0;
+        p[i][0] = double(c[0]) / c[3] * 320.0;
+        p[i][1] = double(c[1]) / c[3] * 240.0;
+        p[i][2] = (double(c[2]) / c[3] * 0.5 + 0.5) * 16777215.0;
+    }
+    const double ux = p[1][0] - p[0][0], uy = p[1][1] - p[0][1], uz = p[1][2] - p[0][2];
+    const double vx = p[2][0] - p[0][0], vy = p[2][1] - p[0][1], vz = p[2][2] - p[0][2];
+    const double nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+    if (std::fabs(nz) < 1e-9) return 0.0;
+    return std::hypot(nx / nz, ny / nz);
+}
+
 static void draw_cpu(const Tri& t) {
     float v[3 * 12] = {};
     for (int i = 0; i < 3; ++i) {
@@ -167,7 +190,7 @@ int main() {
     for (int mode = 0; mode < 3; ++mode) {  // 0: one matrix, 1: per-vertex indices (palette), 2: the same and the palette sent once
         const char* name = mode == 0 ? "one matrix" : mode == 1 ? "per-vertex matrix indices" : "per-vertex matrix indices, palette kept";
         uint64_t covered = 0, only_one = 0, lower = 0, equal = 0, higher = 0;  // GPU depth lower / equal / higher than the CPU's
-        uint32_t worst = 0;
+        uint32_t worst = 0, worst_over = 0;  // the largest difference, and the largest one past what the triangle's depth gradient allows
         int self_bad = 0;
         const int scenes = 120;
         for (int scene = 0; scene < scenes; ++scene) {
@@ -196,6 +219,7 @@ int main() {
             }
             if (mode == 0)
                 for (int i = 1; i < 3; ++i) t.mtx[i] = 0;
+            const uint32_t allowed = 4 + uint32_t(std::ceil(depth_gradient(t) / 128.0));  // 4 steps, and two 1/256 pixel steps of the gradient
             clear_efb();
             draw_cpu(t);
             const std::vector<uint32_t> a = present_depth();
@@ -219,10 +243,11 @@ int main() {
                 ++covered;
                 const int d = int(b[i]) - int(a[i]);
                 worst = std::max<uint32_t>(worst, uint32_t(std::abs(d)));
+                if (uint32_t(std::abs(d)) > allowed) worst_over = std::max<uint32_t>(worst_over, uint32_t(std::abs(d)) - allowed);
                 (d < 0 ? lower : d == 0 ? equal : higher)++;
             }
         }
-        const bool ok = worst <= 4 && self_bad == 0 && only_one * 2000 <= covered + 1;
+        const bool ok = worst_over == 0 && self_bad == 0 && only_one * 2000 <= covered + 1;
         std::printf("%s %-42s %llu pixels drawn by both, worst depth difference %u steps, shader lower/equal/higher: %.1f%% / %.1f%% / %.1f%%, covered by only one path: %llu, repeat differs in %d scenes\n",
                     ok ? "ok  " : "FAIL", name, (unsigned long long)covered, worst, 100.0 * lower / std::max<uint64_t>(covered, 1), 100.0 * equal / std::max<uint64_t>(covered, 1),
                     100.0 * higher / std::max<uint64_t>(covered, 1), (unsigned long long)only_one, self_bad);
