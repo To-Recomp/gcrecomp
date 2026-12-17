@@ -105,6 +105,64 @@ int main() {
         CHECK(add_code(fresh, "New", l, err) && parse_ini(fresh).codes.size() == 1 && fresh.rfind("[Gecko]", 0) == 0);
     }
     if (g_failures) return 1;
+    {  // Anchors: a structure the game allocates on its heap, at an address that depends on the version.
+        const char* header = "#@anchor save ref=0x805C0AC0 cell=0x1FA0 expect=0x0:4:0-9999999 expect=0x2CA:2:0-9999\n[Gecko]\n";
+        const File f = parse_ini(std::string(header) + "$Gald\n045C0AC0 0098967F\n$Elsewhere\n04000100 00000001\n");
+        CHECK(f.anchors.size() == 1 && f.anchors[0].name == "save" && f.anchors[0].ref == 0x805C0AC0u && f.anchors[0].cell == 0x1FA0u && f.anchors[0].expect.size() == 2);
+        CHECK(f.anchors[0].expect[1].offset == 0x2CA && f.anchors[0].expect[1].width == 2 && f.anchors[0].expect[1].hi == 9999);
+        CHECK(f.codes.size() == 2 && f.codes[0].supported && f.codes[0].anchors.size() == 1);
+        // In a file with anchors an address outside every structure would be the same absolute address in every version: refused.
+        CHECK(!f.codes[1].supported && f.codes[1].why_not.find("outside") != std::string::npos);
+        // The structure is 0x1F80 bytes (the cell without its header): a word that ends on its last byte is inside, one that ends past it is not.
+        CHECK(parse_ini(std::string(header) + "$A\n045C2A3C 00000001\n").codes[0].supported);
+        CHECK(!parse_ini(std::string(header) + "$A\n045C2A3D 00000001\n").codes[0].supported);
+        // An anchor line that cannot be read stops every code of its file, so that none is run at a fixed address.
+        CHECK(!parse_ini("#@anchor save ref=0x805C0AC0 cell=0x1F\n[Gecko]\n$A\n045C0AC0 00000001\n").codes[0].supported);
+        CHECK(!parse_ini("#@anchor save ref=0x805C0AC0 cell=0x1FA0 shape=1\n[Gecko]\n$A\n045C0AC0 00000001\n").codes[0].supported);
+        CHECK(!parse_ini("#@anchor save ref=0x805C0AC0 cell=0x1FA0 expect=0x2000:2:0-1\n[Gecko]\n$A\n045C0AC0 00000001\n").codes[0].supported);
+
+        // The same structure in another version: 0xA200 lower. Header: next, previous, size; then the payload.
+        const Anchor& a = f.anchors[0];
+        Ram m;
+        const uint32_t at = 0x805B6AC0;
+        const auto make_cell = [&](Ram& r, uint32_t payload, uint32_t gald, uint32_t hp) {
+            r.write32(payload - 0x20, payload - 0x20 + a.cell);
+            r.write32(payload - 0x20 + 8, a.cell);
+            r.write32(payload, gald);
+            r.write16(payload + 0x2CA, uint16_t(hp));
+        };
+        make_cell(m, at, 432, 290);
+        int matches = 0;
+        CHECK(find_anchor(a, m, &matches) == at && matches == 1 && anchor_holds(a, at, m));
+        // The cells of an earlier part of the heap, not the structure: another size, or values that cannot be the structure's.
+        Ram other = m;
+        other.write32(0x80300000 + 8, 0x1F60);
+        make_cell(other, 0x80400000, 123456789, 290);  // the right size, but the money is not a money
+        CHECK(find_anchor(a, other, &matches) == at && matches == 1);
+        // Two cells that both look like it: none is chosen.
+        Ram twice = m;
+        make_cell(twice, 0x80400000, 5, 7);
+        CHECK(find_anchor(a, twice, &matches) == 0 && matches == 2);
+        // None.
+        Ram empty;
+        CHECK(find_anchor(a, empty, &matches) == 0 && matches == 0);
+        // The cell is freed or reused: it is not the structure any more.
+        m.write32(at - 0x20 + 8, 0x40);
+        CHECK(!anchor_holds(a, at, m));
+        m.write32(at - 0x20 + 8, a.cell);
+        m.write16(at + 0x2CA, 10000);
+        CHECK(!anchor_holds(a, at, m));
+        m.write16(at + 0x2CA, 290);
+
+        // Running the code of the file against this version: the write lands in the structure, not at the file's address.
+        ShiftedBus shifted(m);
+        shifted.add(a.ref, a.length(), int64_t(at) - int64_t(a.ref));
+        CHECK(run(f.codes[0], shifted) == 1 && m.read32(at) == 0x98967F && m.read32(0x805C0AC0) == 0);
+        // An address outside the shifted range is left alone (the file's unanchored addresses, none here).
+        shifted.write32(0x80123456, 7);
+        CHECK(m.read32(0x80123456) == 7);
+    }
+    if (g_failures) return 1;
     std::printf("gecko_test: all passed\n");
     return 0;
 }

@@ -20,6 +20,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <map>
 #include <set>
 #include <thread>
 
@@ -137,6 +138,10 @@ struct State {
         std::string folder, id;
         Clock::time_point scanned{};
     } cheat_set;
+    // The anchors (gecko.h) the cheats of the running game need: where each was found (0: not yet), and when it was last looked for.
+    std::map<std::string, uint32_t> anchor_at;
+    std::map<std::string, Clock::time_point> anchor_tried;
+    std::set<std::string> logged_anchors;  // the anchors whose finding or missing was said
 
     std::atomic<bool> restart{false};
     double logged_speed = 1.0;            // the speed last said on stderr
@@ -211,6 +216,28 @@ std::string lower(std::string s) {
     return s;
 }
 
+// Where the structure of an anchor is in the running game, 0 while it is not found. A found one is checked again every time (a header and a few
+// values); a missing one is searched for at most once a second (the search reads the 24 MB). Call with s.m held.
+uint32_t resolve_anchor(State& s, const gecko::Anchor& a, gecko::Bus& bus) {
+    char key[96];
+    std::snprintf(key, sizeof key, "%s@%08X:%X", a.name.c_str(), a.ref, a.cell);
+    uint32_t& at = s.anchor_at[key];
+    if (at && gecko::anchor_holds(a, at, bus)) return at;
+    const auto now = Clock::now();
+    auto tried = s.anchor_tried.find(key);
+    if (tried != s.anchor_tried.end() && now - tried->second < std::chrono::seconds(1)) return at = 0;
+    s.anchor_tried[key] = now;
+    int matches = 0;
+    at = gecko::find_anchor(a, bus, &matches);
+    const std::string said = std::string(key) + (at ? "+" : matches ? "?" : "-");  // found, ambiguous or missing: each said once
+    if (s.logged_anchors.insert(said).second) {
+        if (at) std::fprintf(stderr, "[features] anchor \"%s\": the game's structure is at 0x%08X (the cheat file says 0x%08X)\n", a.name.c_str(), at, a.ref);
+        else if (matches) std::fprintf(stderr, "[features] anchor \"%s\": %d heap cells look like it, none is chosen; its cheats do nothing\n", a.name.c_str(), matches);
+        else std::fprintf(stderr, "[features] anchor \"%s\": no heap cell of 0x%X bytes with the expected values (yet); its cheats wait\n", a.name.c_str(), a.cell);
+    }
+    return at;
+}
+
 // Reads the folder again when it is not the one the codes came from, or the codes are older than two seconds. Call with s.m held.
 void rescan_cheats_locked(State& s, const std::string& folder, const std::string& id, bool force = false) {
     const auto now = Clock::now();
@@ -226,7 +253,7 @@ void rescan_cheats_locked(State& s, const std::string& folder, const std::string
         std::error_code ec;
         for (const auto& entry : fs::directory_iterator(folder, ec)) {
             const std::string stem = lower(entry.path().stem().string());
-            if (lower(entry.path().extension().string()) == ".ini" && (stem == lower(id) || stem == lower(id.substr(0, 4)))) files.push_back(entry.path());
+            if (lower(entry.path().extension().string()) == ".ini" && (stem == lower(id) || stem == lower(id.substr(0, 4)) || stem == lower(id.substr(0, 3)))) files.push_back(entry.path());
         }
         std::sort(files.begin(), files.end());
     }
@@ -234,7 +261,7 @@ void rescan_cheats_locked(State& s, const std::string& folder, const std::string
     std::vector<std::string> builtin_texts;
     for (const Config::BuiltinCheats& b : g_builtin_cheats) {
         const std::string key = lower(b.game_id ? b.game_id : "");
-        if (!key.empty() && b.ini && (key == lower(id) || key == lower(id.substr(0, 4)))) builtin_texts.emplace_back(b.ini);
+        if (!key.empty() && b.ini && (key == lower(id) || key == lower(id.substr(0, 4)) || key == lower(id.substr(0, 3)))) builtin_texts.emplace_back(b.ini);
     }
     static std::string said;  // the id and folder last reported: once per change, not once per scan
     const std::string where = id + "@" + folder;
@@ -434,7 +461,19 @@ Effects tick(const settings::Values& v, bool overlay_open) {
         GuestBus bus;
         for (const gecko::Code& code : s.cheat_set.codes)
             if (code.supported && on.count(code.name)) {
-                const int writes = gecko::run(code, bus);
+                // A code with anchors runs against the structures as they are in this version of the game, or not at all.
+                gecko::ShiftedBus shifted(bus);
+                bool ready = true;
+                for (const gecko::Anchor& a : code.anchors) {
+                    const uint32_t at = resolve_anchor(s, a, bus);
+                    if (!at) {
+                        ready = false;
+                        break;
+                    }
+                    shifted.add(a.ref, a.length(), int64_t(at) - int64_t(a.ref));
+                }
+                if (!ready) continue;
+                const int writes = gecko::run(code, shifted);
                 if (s.logged_cheats.insert(code.name).second) std::fprintf(stderr, "[features] cheat \"%s\" applied (%d write(s) this frame)\n", code.name.c_str(), writes);
             }
     }
@@ -622,9 +661,17 @@ std::vector<Cheat> cheats() {
     const auto names = gecko::split_names(s.values.cheats.enabled);
     const std::set<std::string> on(names.begin(), names.end());
     std::vector<Cheat> out;
+    GuestBus bus;
     for (const gecko::Code& c : s.cheat_set.codes) {
         Cheat k;
         k.name = c.name, k.author = c.author, k.note = c.note, k.supported = c.supported, k.why_not = c.why_not, k.bad_type = c.bad_type;
+        if (k.supported)
+            for (const gecko::Anchor& a : c.anchors)
+                if (!resolve_anchor(s, a, bus)) {
+                    k.supported = false;
+                    k.why_not = "The data this code changes was not found in this version of the game";
+                    break;
+                }
         k.enabled = on.count(c.name) != 0;
         k.builtin = c.builtin;
         out.push_back(std::move(k));
