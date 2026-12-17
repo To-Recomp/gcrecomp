@@ -452,6 +452,7 @@ std::string g_input_path;
 bool g_suspended = false;
 std::atomic<int> g_dead_zone{kStickDeadZone};
 bool g_overlay_request = false, g_overlay_button_down = false;
+std::vector<int> g_overlay_pad = {int(kGpGuide)};  // the inputs that open the overlay (set_overlay_pad)
 
 // A binding being captured for the overlay (begin_capture).
 struct Capture {
@@ -660,7 +661,8 @@ void update() {
     for (const Device& d : g_gamepads) {
         const GamepadSnapshot snapshot = read_gamepad(d.pad);
         place(d.id, gamepad_to_pad(snapshot, g_padmap, dead_zone));
-        overlay_button = overlay_button || snapshot.guide || (snapshot.back && snapshot.start);
+        overlay_button = overlay_button || (snapshot.back && snapshot.start);
+        for (const int in : g_overlay_pad) overlay_button = overlay_button || gamepad_value(GamepadInput(in), snapshot) >= 16000;
         if (g_capture.active && !g_capture.keyboard) {
             for (int i = 0; i < kGpCount; ++i) {
                 const int v = i == kGpGuide ? 0 : gamepad_value(GamepadInput(i), snapshot);
@@ -791,6 +793,11 @@ void set_suspended(bool suspended) {
 bool suspended() {
     std::lock_guard<std::mutex> lock(g_mutex);
     return g_suspended;
+}
+
+void set_overlay_pad(const std::vector<int>& inputs) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_overlay_pad = inputs;
 }
 
 void set_stick_deadzone(float fraction) { g_dead_zone = int(std::lround(std::clamp(fraction, 0.0f, 0.5f) * 32767.0f)); }

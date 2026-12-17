@@ -421,7 +421,7 @@ private:
             r.label = c.name;
             r.on = c.enabled;
             r.enabled = c.supported;
-            r.help = !c.supported ? (c.bad_type.empty() ? T("Not supported: the code is cut short", "Non pris en charge : le code est tronqué")
+            r.help = c.builtin && c.supported ? (T("Built in", "Intégré") + (c.note.empty() ? std::string() : " · " + c.note)) : !c.supported ? (c.bad_type.empty() ? T("Not supported: the code is cut short", "Non pris en charge : le code est tronqué")
                                                        : T("Not supported: code type ", "Non pris en charge : type de code ") + c.bad_type) : c.author.empty() ? c.note : (c.note.empty() ? c.author : c.author + " · " + c.note);
             codes.rows.push_back(std::move(r));
         }
@@ -450,10 +450,11 @@ private:
         if (!note_.empty()) add.rows.push_back(info("last", T("Last action", "Dernière action"), note_));
         out.push_back(std::move(add));
 
-        if (!cheats.empty()) {
+        if (std::any_of(cheats.begin(), cheats.end(), [](const features::Cheat& c) { return !c.builtin; })) {
             ov::HostSection del;
             del.title = T("Delete a code", "Supprimer un code");
             for (const features::Cheat& c : cheats) {
+                if (c.builtin) continue;  // the game's own codes are not the player's to delete
                 Row r = buttons("delete:" + c.name, c.name, {T("Delete", "Supprimer")});
                 r.confirm = true;  // the button turns red and asks again
                 del.rows.push_back(std::move(r));

@@ -156,13 +156,7 @@ struct PresentRect {
 PresentRect g_present_rect = {0, 0, 0, 0};
 
 PresentRect present_rect_for(settings::Aspect aspect, int window_w, int window_h) {
-    double shape = 0.0;  // width / height of the box; 0 = the whole window
-    switch (aspect) {
-        case settings::Aspect::Fit: shape = 4.0 / 3.0; break;
-        case settings::Aspect::Wide16x9: shape = 16.0 / 9.0; break;
-        case settings::Aspect::Wide21x9: shape = 21.0 / 9.0; break;
-        case settings::Aspect::Stretch: break;
-    }
+    const double shape = settings::aspect_shape(aspect);  // width / height of the box; 0 = the whole window
     if (shape == 0.0 || window_w <= 0 || window_h <= 0) return {0, 0, window_w, window_h};
     int w = window_w, h = int(std::lround(window_w / shape));
     if (h > window_h) {
@@ -176,8 +170,9 @@ PresentRect present_rect_for(settings::Aspect aspect, int window_w, int window_h
 PresentRect whole_multiple(const PresentRect& box, int w, int h, settings::Aspect aspect) {
     if (w <= 0 || h <= 0) return box;
     // A picture shown wider than its own shape (16:9) is a multiple of its width, stretched: the height step stays that of the box.
-    const double shape = aspect == settings::Aspect::Wide16x9 ? 16.0 / 9.0 : aspect == settings::Aspect::Wide21x9 ? 21.0 / 9.0 : double(w) / h;
-    const int step_w = aspect == settings::Aspect::Wide16x9 || aspect == settings::Aspect::Wide21x9 ? int(std::lround(h * shape)) : w;
+    const bool wide = aspect != settings::Aspect::Fit && aspect != settings::Aspect::Stretch;
+    const double shape = wide ? settings::aspect_shape(aspect) : double(w) / h;
+    const int step_w = wide ? int(std::lround(h * shape)) : w;
     const int n = std::min(box.w / step_w, box.h / h);
     if (n < 1) return box;
     const int nw = step_w * n, nh = h * n;
@@ -483,7 +478,7 @@ void main() {
         precise float depth = xdiv(P1.z + zgc * P1.w, F.z);
         precise float zc = (2.0 * depth - 1.0) * cw;
         gl_Position = vec4(cx, cy, zc, cw);
-        // widen_view: a narrowed 2D layer (F.x = 2 + the narrowing, see xform_constants) keeps the clipping of the guest's own picture: what lies outside its 640 pixels is cut.
+        // widescreen: a narrowed 2D layer (F.x = 2 + the narrowing, see xform_constants) keeps the clipping of the guest's own picture: what lies outside its 640 pixels is cut.
         float lim = F.x > 1.5 ? F.x - 2.0 : 1.0;
         gl_ClipDistance[0] = lim * cw - cx;
         gl_ClipDistance[1] = cx + lim * cw;
@@ -2216,7 +2211,7 @@ static bool init_window_and_gl(int window_w, int window_h, const char* screensho
         glUseProgram(g_active);
     }
 
-    glEnable(0x3000);  // GL_CLIP_DISTANCE0 and 1: every vertex shader writes them (the transformed 2D layers of widen_view use them)
+    glEnable(0x3000);  // GL_CLIP_DISTANCE0 and 1: every vertex shader writes them (the transformed 2D layers of the widescreen shapes use them)
     glEnable(0x3001);
     glGenVertexArrays(1, &g_vao);
     glGenBuffers(1, &g_vbo);
@@ -3822,12 +3817,9 @@ static void apply_settings() {
     g_scale_wanted = v.graphics.internal_scale;
     g_anti_aliasing = v.graphics.anti_aliasing;
     g_sharpen = v.graphics.sharpen;
-    // "Widen the view": a wide window shows more at the sides of the 3D scenes (the perspective projections are narrowed by 4:3 over the window's shape) instead of
-    // stretching the 4:3 picture.
-    g_projection_x_scale = !v.graphics.widen_view ? 1.0f
-                           : v.video.aspect == settings::Aspect::Wide16x9 ? (4.0f / 3.0f) / (16.0f / 9.0f)
-                           : v.video.aspect == settings::Aspect::Wide21x9 ? (4.0f / 3.0f) / (21.0f / 9.0f)
-                                                                         : 1.0f;
+    // The widescreen choices of the picture shape: a wide window shows more at the sides of the 3D scenes (the perspective projections are narrowed by 4:3 over
+    // the window's shape) instead of stretching the 4:3 picture.
+    g_projection_x_scale = settings::aspect_widens(v.video.aspect) ? (4.0f / 3.0f) / float(settings::aspect_shape(v.video.aspect)) : 1.0f;
     g_remove_depth_blur = v.graphics.remove_depth_blur;
     g_movie_deinterlace = v.graphics.movie_deinterlace;
     g_movie_upscale = v.graphics.movie_upscale;
@@ -3835,6 +3827,7 @@ static void apply_settings() {
     g_gpu_stats = v.video.stats == settings::Stats::Detailed;
     g_integer_scale = v.graphics.integer_scale;
     input::set_stick_deadzone(v.input.stick_deadzone);
+    input::set_overlay_pad(input::parse_pad_names(v.overlay.pad));
     audio::AudioSink* sink = ai_hle_sink();
     const bool muted = g_speed_muted.load();
     if (sink && (sink != g_audio_target || !g_applied_valid || v.audio != g_applied.audio || muted != g_applied_muted)) {

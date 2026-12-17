@@ -20,7 +20,22 @@ enum class Aspect : uint8_t {
     Stretch,   // fills the window
     Wide16x9,  // the 4:3 picture stretched into the largest 16:9 box that fits
     Wide21x9,  // the same for 21:9
+    Widescreen16x9,  // a 16:9 window: the 3D scenes show more at the sides, the 2D layers (HUD, menus) keep their 4:3 shape in the middle (experimental)
+    Widescreen21x9,  // the same for 21:9
 };
+// Whether the 3D scenes are widened rather than the picture stretched, and the shape of the box (width / height; 0 = the whole window; the 4:3 picture's own for Fit).
+inline bool aspect_widens(Aspect a) { return a == Aspect::Widescreen16x9 || a == Aspect::Widescreen21x9; }
+inline double aspect_shape(Aspect a) {
+    switch (a) {
+        case Aspect::Fit: return 4.0 / 3.0;
+        case Aspect::Wide16x9:
+        case Aspect::Widescreen16x9: return 16.0 / 9.0;
+        case Aspect::Wide21x9:
+        case Aspect::Widescreen21x9: return 21.0 / 9.0;
+        case Aspect::Stretch: return 0.0;
+    }
+    return 0.0;
+}
 
 enum class Stats : uint8_t { Off, Fps, Detailed };
 
@@ -47,7 +62,6 @@ struct Values {
         int internal_scale = 1;      // the game is drawn at 1..4 times its own 640x528 (the copies the game reads back stay native)
         AntiAliasing anti_aliasing = AntiAliasing::Off;  // a pass over the finished picture
         float sharpen = 0.0f;        // 0..1: contrast-adaptive sharpening of the finished picture; 0 = off
-        bool widen_view = false;     // with a wide aspect: the 3D scenes show more at the sides and the 2D layers keep their 4:3 shape, instead of everything being stretched
         int target_hz = 0;               // 0 = off; else the refresh rate (Hz) of the display the game is shown at: pictures made from two frames fill it up (settings.toml: refresh_target = "120 Hz")
         bool movie_deinterlace = true;  // the movies' combed moving edges are rebuilt (movie_filter.h)
         bool movie_upscale = false;     // the movies are enlarged to twice their size with a sharper filter than bilinear
@@ -90,6 +104,10 @@ struct Values {
         double seconds = 0;  // the play time so far (the overlay's Help page writes it once a minute)
         bool operator==(const Play&) const = default;
     } play;
+    struct Overlay {
+        std::string pad = "Guide";  // the gamepad inputs (names joined by `|`) that open the settings overlay; Back + Start always does
+        bool operator==(const Overlay&) const = default;
+    } overlay;
     struct Input {
         std::string glyphs = "GameCube";  // controller family drawn by the overlay: GameCube, Xbox, Nintendo, PlayStation
         float stick_deadzone = 0.125f;    // fraction of the stick's travel that reads as centred, 0..0.5
@@ -99,7 +117,7 @@ struct Values {
 };
 
 // Names used in the files.
-const char* aspect_name(Aspect a);                // "fit", "stretch", "wide16x9", "wide21x9"
+const char* aspect_name(Aspect a);                // "fit", "stretch", "wide16x9", "wide21x9", "widescreen16x9", "widescreen21x9"
 bool parse_aspect(const std::string& s, Aspect& out);
 const char* stats_name(Stats s);                  // "off", "fps", "detailed"
 bool parse_stats(const std::string& s, Stats& out);

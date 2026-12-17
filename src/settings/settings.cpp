@@ -36,12 +36,14 @@ const char* aspect_name(Aspect a) {
         case Aspect::Stretch: return "stretch";
         case Aspect::Wide16x9: return "wide16x9";
         case Aspect::Wide21x9: return "wide21x9";
+        case Aspect::Widescreen16x9: return "widescreen16x9";
+        case Aspect::Widescreen21x9: return "widescreen21x9";
     }
     return "fit";
 }
 
 bool parse_aspect(const std::string& s, Aspect& out) {
-    for (const Aspect a : {Aspect::Fit, Aspect::Stretch, Aspect::Wide16x9, Aspect::Wide21x9}) {
+    for (const Aspect a : {Aspect::Fit, Aspect::Stretch, Aspect::Wide16x9, Aspect::Wide21x9, Aspect::Widescreen16x9, Aspect::Widescreen21x9}) {
         if (s == aspect_name(a)) {
             out = a;
             return true;
@@ -149,7 +151,7 @@ bool Store::load(Values& out) const {
         read_key(doc, "settings.toml", "video", "vsync", [](auto& d, auto& t, auto k) { return d.get_bool(t, k); }, v.video.vsync);
         if (doc.raw("video", "aspect")) {
             if (const auto a = doc.get_string("video", "aspect"); !a || !parse_aspect(*a, v.video.aspect))
-                std::fprintf(stderr, "[settings] settings.toml: video/aspect is not fit, stretch, wide16x9 or wide21x9: using the default\n");
+                std::fprintf(stderr, "[settings] settings.toml: video/aspect is not fit, stretch, wide16x9, wide21x9, widescreen16x9 or widescreen21x9: using the default\n");
         }
         if (doc.raw("video", "stats")) {
             if (const auto a = doc.get_string("video", "stats"); !a || !parse_stats(*a, v.video.stats))
@@ -185,7 +187,6 @@ bool Store::load(Values& out) const {
             v.graphics.internal_scale = int(scale);
             v.graphics.sharpen = float(sharpen);
         }
-        read_key(doc, "settings.toml", "graphics", "widen_view", [](auto& d, auto& t, auto k) { return d.get_bool(t, k); }, v.graphics.widen_view);
         read_key(doc, "settings.toml", "graphics", "movie_deinterlace", [](auto& d, auto& t, auto k) { return d.get_bool(t, k); }, v.graphics.movie_deinterlace);
         read_key(doc, "settings.toml", "graphics", "movie_upscale", [](auto& d, auto& t, auto k) { return d.get_bool(t, k); }, v.graphics.movie_upscale);
         read_key(doc, "settings.toml", "graphics", "remove_depth_blur", [](auto& d, auto& t, auto k) { return d.get_bool(t, k); }, v.graphics.remove_depth_blur);
@@ -207,6 +208,7 @@ bool Store::load(Values& out) const {
         read_key(doc, "settings.toml", "speed", "audio", flag, v.speed.audio);
         read_key(doc, "settings.toml", "speed", "fast_key", str, v.speed.fast_key);
         read_key(doc, "settings.toml", "speed", "slow_key", str, v.speed.slow_key);
+        read_key(doc, "settings.toml", "overlay", "pad", str, v.overlay.pad);
         read_key(doc, "settings.toml", "speed", "fast_pad", str, v.speed.fast_pad);
         read_key(doc, "settings.toml", "speed", "slow_pad", str, v.speed.slow_pad);
         read_key(doc, "settings.toml", "capture", "screenshot_key", str, v.capture.screenshot_key);

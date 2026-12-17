@@ -30,6 +30,9 @@ bool suspended();
 // Dead zone of the gamepad sticks, a fraction of the travel (0..0.5). Applied immediately.
 void set_stick_deadzone(float fraction);
 
+// The gamepad inputs that open the settings overlay (`parse_pad_names` of `[overlay] pad`); Back + Start always does. Applied immediately.
+void set_overlay_pad(const std::vector<int>& inputs);
+
 // Names of the connected gamepads, in the order they were found.
 std::vector<std::string> connected_gamepads();
 
