@@ -10,7 +10,9 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <bitset>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -19,6 +21,7 @@
 #include <fstream>
 #include <mutex>
 #include <sstream>
+#include <string>
 
 namespace gcrecomp::gp::input {
 
@@ -44,12 +47,13 @@ uint8_t scale_trigger(int16_t sdl) {
 
 namespace {
 
-const char* const kGamepadInputNames[kGpCount] = {
+const char* const kGamepadInputNames[kGpJoyFirst] = {
     "A", "B", "X", "Y", "LB", "RB", "LT", "RT", "Start", "Back", "Guide", "L3", "R3",
     "D-pad Up", "D-pad Down", "D-pad Left", "D-pad Right",
     "Left Stick Up", "Left Stick Down", "Left Stick Left", "Left Stick Right",
     "Right Stick Up", "Right Stick Down", "Right Stick Left", "Right Stick Right",
     "Right Paddle 1", "Left Paddle 1", "Right Paddle 2", "Left Paddle 2",
+    "Misc 1", "Misc 2", "Misc 3", "Misc 4", "Misc 5", "Misc 6", "Touchpad",
 };
 
 // Stick axes in SDL units: how far past the centre in one direction, 0..32767.
@@ -57,7 +61,17 @@ int axis_part(int v) { return v > 0 ? std::min(v, 32767) : 0; }
 
 }  // namespace
 
-const char* gamepad_input_name(GamepadInput in) { return kGamepadInputNames[in]; }
+const char* gamepad_input_name(GamepadInput in) {
+    if (in >= kGpJoyFirst) {
+        static const std::array<std::string, kJoystickButtons> names = [] {
+            std::array<std::string, kJoystickButtons> n;
+            for (int i = 0; i < kJoystickButtons; ++i) n[size_t(i)] = "Joystick Button " + std::to_string(i);
+            return n;
+        }();
+        return names[size_t(in - kGpJoyFirst)].c_str();
+    }
+    return kGamepadInputNames[in];
+}
 
 bool parse_gamepad_input(const std::string& name, GamepadInput& out) {
     static const struct { const char* alias; GamepadInput input; } kAliases[] = {
@@ -66,7 +80,7 @@ bool parse_gamepad_input(const std::string& name, GamepadInput& out) {
         {"R4", kGpRightPaddle1}, {"L4", kGpLeftPaddle1}, {"PR", kGpRightPaddle2}, {"PL", kGpLeftPaddle2},
     };
     for (int i = 0; i < kGpCount; ++i) {
-        if (name == kGamepadInputNames[i]) {
+        if (name == gamepad_input_name(GamepadInput(i))) {
             out = GamepadInput(i);
             return true;
         }
@@ -82,6 +96,7 @@ bool parse_gamepad_input(const std::string& name, GamepadInput& out) {
 
 int gamepad_value(GamepadInput in, const GamepadSnapshot& g) {
     auto digital = [](bool b) { return b ? 32767 : 0; };
+    if (in >= kGpJoyFirst && in < kGpCount) return digital(((g.raw_buttons >> (in - kGpJoyFirst)) & 1u) != 0);
     switch (in) {
         case kGpA: return digital(g.south);
         case kGpB: return digital(g.east);
@@ -112,6 +127,14 @@ int gamepad_value(GamepadInput in, const GamepadSnapshot& g) {
         case kGpLeftPaddle1: return digital(g.left_paddle1);
         case kGpRightPaddle2: return digital(g.right_paddle2);
         case kGpLeftPaddle2: return digital(g.left_paddle2);
+        case kGpMisc1: return digital(g.misc1);
+        case kGpMisc2: return digital(g.misc2);
+        case kGpMisc3: return digital(g.misc3);
+        case kGpMisc4: return digital(g.misc4);
+        case kGpMisc5: return digital(g.misc5);
+        case kGpMisc6: return digital(g.misc6);
+        case kGpTouchpad: return digital(g.touchpad);
+        case kGpJoyFirst:
         case kGpCount: break;
     }
     return 0;
@@ -450,6 +473,7 @@ constexpr uint32_t kKeyboardDevice = 0xFFFFFFFFu;  // SDL joystick ids are small
 struct Device {
     SDL_JoystickID id;
     SDL_Gamepad* pad;
+    uint32_t unmapped_raw = 0;  // the raw joystick buttons SDL's mapping gives no gamepad button to (GamepadSnapshot::raw_buttons)
 };
 
 KeyMap g_keymap = default_keymap();
@@ -475,7 +499,26 @@ std::chrono::steady_clock::time_point g_start = std::chrono::steady_clock::now()
 int g_frame = 0;
 bool g_rumbling[4] = {};
 
-GamepadSnapshot read_gamepad(SDL_Gamepad* g) {
+// Which of the first kJoystickButtons raw buttons of the pad no mapping entry reads as a gamepad button. The buttons a mapping does use are
+// already reported under their gamepad names; the others (a generic pad's extra buttons) would otherwise never reach a binding.
+uint32_t unmapped_raw_buttons(SDL_Gamepad* pad) {
+    SDL_Joystick* js = SDL_GetGamepadJoystick(pad);
+    if (!js) return 0;
+    const int n = std::min(SDL_GetNumJoystickButtons(js), kJoystickButtons);
+    uint32_t mask = n >= 32 ? 0xFFFFFFFFu : (1u << n) - 1u;
+    int count = 0;
+    if (SDL_GamepadBinding** bindings = SDL_GetGamepadBindings(pad, &count)) {
+        for (int i = 0; i < count; ++i) {
+            const SDL_GamepadBinding& b = *bindings[i];
+            if (b.input_type == SDL_GAMEPAD_BINDTYPE_BUTTON && b.input.button >= 0 && b.input.button < kJoystickButtons) mask &= ~(1u << b.input.button);
+        }
+        SDL_free(bindings);
+    }
+    return mask;
+}
+
+GamepadSnapshot read_gamepad(const Device& d) {
+    SDL_Gamepad* g = d.pad;
     GamepadSnapshot s;
     auto b = [&](SDL_GamepadButton btn) { return SDL_GetGamepadButton(g, btn); };
     auto a = [&](SDL_GamepadAxis ax) { return SDL_GetGamepadAxis(g, ax); };
@@ -498,6 +541,18 @@ GamepadSnapshot read_gamepad(SDL_Gamepad* g) {
     s.left_paddle1 = b(SDL_GAMEPAD_BUTTON_LEFT_PADDLE1);
     s.right_paddle2 = b(SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2);
     s.left_paddle2 = b(SDL_GAMEPAD_BUTTON_LEFT_PADDLE2);
+    s.misc1 = b(SDL_GAMEPAD_BUTTON_MISC1);
+    s.misc2 = b(SDL_GAMEPAD_BUTTON_MISC2);
+    s.misc3 = b(SDL_GAMEPAD_BUTTON_MISC3);
+    s.misc4 = b(SDL_GAMEPAD_BUTTON_MISC4);
+    s.misc5 = b(SDL_GAMEPAD_BUTTON_MISC5);
+    s.misc6 = b(SDL_GAMEPAD_BUTTON_MISC6);
+    s.touchpad = b(SDL_GAMEPAD_BUTTON_TOUCHPAD);
+    if (d.unmapped_raw) {
+        SDL_Joystick* js = SDL_GetGamepadJoystick(g);
+        for (int n = 0; n < kJoystickButtons; ++n)
+            if (((d.unmapped_raw >> n) & 1u) != 0 && SDL_GetJoystickButton(js, n)) s.raw_buttons |= 1u << n;
+    }
     s.left_x = a(SDL_GAMEPAD_AXIS_LEFTX);
     s.left_y = a(SDL_GAMEPAD_AXIS_LEFTY);
     s.right_x = a(SDL_GAMEPAD_AXIS_RIGHTX);
@@ -511,8 +566,11 @@ void open_gamepad(SDL_JoystickID id) {
     for (const Device& d : g_gamepads)
         if (d.id == id) return;
     if (SDL_Gamepad* pad = SDL_OpenGamepad(id)) {
-        g_gamepads.push_back({id, pad});
-        std::fprintf(stderr, "[input] gamepad connected: %s\n", SDL_GetGamepadName(pad));
+        const uint32_t unmapped = unmapped_raw_buttons(pad);
+        g_gamepads.push_back({id, pad, unmapped});
+        SDL_Joystick* js = SDL_GetGamepadJoystick(pad);
+        std::fprintf(stderr, "[input] gamepad connected: %s (%d raw buttons, %d without a gamepad name)\n", SDL_GetGamepadName(pad),
+                     js ? SDL_GetNumJoystickButtons(js) : 0, int(std::bitset<32>(unmapped).count()));
     }
 }
 
@@ -687,7 +745,7 @@ void update() {
     int capture_value = 0;
     GamepadInput capture_input = kGpA;
     for (const Device& d : g_gamepads) {
-        const GamepadSnapshot snapshot = read_gamepad(d.pad);
+        const GamepadSnapshot snapshot = read_gamepad(d);
         place(d.id, gamepad_to_pad(snapshot, g_padmap, dead_zone));
         overlay_button = overlay_button || (snapshot.back && snapshot.start);
         for (const int in : g_overlay_pad) overlay_button = overlay_button || gamepad_value(GamepadInput(in), snapshot) >= 16000;
@@ -888,7 +946,7 @@ bool any_pad_input_down(const std::vector<int>& inputs) {
     if (inputs.empty()) return false;
     std::lock_guard<std::mutex> lock(g_mutex);
     for (const Device& d : g_gamepads) {
-        const GamepadSnapshot snapshot = read_gamepad(d.pad);
+        const GamepadSnapshot snapshot = read_gamepad(d);
         for (const int in : inputs)
             if (gamepad_value(GamepadInput(in), snapshot) >= 16384) return true;
     }

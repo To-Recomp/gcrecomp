@@ -39,6 +39,10 @@ struct GamepadSnapshot {
     bool dpad_up = false, dpad_down = false, dpad_left = false, dpad_right = false;
     // The back paddles of controllers that have them, as SDL names them (an 8BitDo Ultimate 2 in DInput mode: R4, L4, PR, PL).
     bool right_paddle1 = false, left_paddle1 = false, right_paddle2 = false, left_paddle2 = false;
+    bool misc1 = false, misc2 = false, misc3 = false, misc4 = false, misc5 = false, misc6 = false, touchpad = false;
+    // Raw joystick buttons (bit n = button n, the first kJoystickButtons) that SDL's mapping for this controller gives no
+    // gamepad button to, so a binding can still reach them.
+    uint32_t raw_buttons = 0;
     int16_t left_x = 0, left_y = 0, right_x = 0, right_y = 0;
     int16_t left_trigger = 0, right_trigger = 0;
 };
@@ -69,15 +73,21 @@ const char* control_name(Control c);
 
 // ---- Gamepad bindings -----------------------------------------------------------------------
 
+// How many raw joystick buttons of a controller a binding can reach (the ones SDL's mapping gives no gamepad button to).
+constexpr int kJoystickButtons = 32;
+
 // What a control can be bound to. Positions are named as on an Xbox pad (the launcher's vocabulary): A is the
-// south button, B east, X west, Y north. Sticks and the D-pad are four directions each.
+// south button, B east, X west, Y north. Sticks and the D-pad are four directions each; the back paddles, SDL's
+// misc buttons and the touchpad are the extra buttons a controller may have, and the last block is the raw buttons.
 enum GamepadInput : uint8_t {
     kGpA, kGpB, kGpX, kGpY, kGpLB, kGpRB, kGpLT, kGpRT, kGpStart, kGpBack, kGpGuide, kGpL3, kGpR3,
     kGpDpadUp, kGpDpadDown, kGpDpadLeft, kGpDpadRight,
     kGpLeftStickUp, kGpLeftStickDown, kGpLeftStickLeft, kGpLeftStickRight,
     kGpRightStickUp, kGpRightStickDown, kGpRightStickLeft, kGpRightStickRight,
     kGpRightPaddle1, kGpLeftPaddle1, kGpRightPaddle2, kGpLeftPaddle2,
-    kGpCount,
+    kGpMisc1, kGpMisc2, kGpMisc3, kGpMisc4, kGpMisc5, kGpMisc6, kGpTouchpad,
+    kGpJoyFirst,  // "Joystick Button 0"; the next kJoystickButtons - 1 values follow, one per raw button
+    kGpCount = kGpJoyFirst + kJoystickButtons,
 };
 const char* gamepad_input_name(GamepadInput in);
 // Accepts the names above and "Cross", "Circle", "Square", "Triangle" (A, B, X, Y).
