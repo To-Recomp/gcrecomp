@@ -51,6 +51,11 @@ Dolphin-style game INI files in `cheats/` (or `[cheats] folder`): the runtime re
 0x80000000 (the 6 characters, or the first 4). The `[Gecko]` codes are listed on the Cheats page; the ones that are on
 (`[cheats] enabled`, names joined by `|`, written by the page) are applied to guest memory once per retrace.
 
+**Built-in cheats.** A program can ship its own: `gp::Config::builtin_cheats` is a list of INI texts by game id (4 or 6 characters, matched like the
+file name). Their codes come first on the page, marked "Built in", are turned on and off like the others (`[cheats] enabled`) and cannot be deleted; a code of
+the player's with the name of a built-in one is ignored. tos-recomp compiles `cheats/GAMEID.ini` of its repository into the program (CMake) for this. Only
+codes checked against the running game belong there: nothing is taken from other cheat collections.
+
 The Cheats page also edits the file: **Add a code** takes a name and the Gecko lines pasted on one line (pairs of 8 hex digits, any
 separator) and appends `$Name` and the lines to the `[Gecko]` section of `GAMEID.ini` (created when missing; a name is unique,
 cannot have `|` or a line break); **Delete a code** (asks twice) removes it from the file and turns it off. The folder is shown with
