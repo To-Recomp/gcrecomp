@@ -1365,8 +1365,11 @@ private:
         if (g_remove_depth_blur.load(std::memory_order_relaxed) && is_depth_blur_pass(prim, count)) return;
         float wide = g_projection_x_scale.load(std::memory_order_relaxed);  // widescreen: the x scale of the projection, 1 = the game's own
         if (wide != 1.0f) {
-            // A perspective scene in a part of the picture (the minimap, a portrait) is not widened: only the one over the whole picture shows more at the sides.
-            if (g_state.xf[0x1026] == 0 && 2.0f * std::fabs(g_state.xf_float(0x101A)) < 600.0f) wide = 1.0f;
+            // A draw into a part of the picture (the minimap, a portrait) or into a render target the game copies to a texture is not widened, whether its
+            // projection is perspective or orthographic: only what covers the whole picture shows more at the sides. The world map's monsters render
+            // their shadow into a 400x400 viewport with an orthographic projection; narrowing that as a 2D layer squeezed the silhouette the ground then
+            // samples, and the shadow landed beside the monster.
+            if (2.0f * std::fabs(g_state.xf_float(0x101A)) < 600.0f) wide = 1.0f;
             else if (keeps_full_width(count, l, data)) wide = 1.0f;
         }
         static uint32_t parse_sample_counter = 0;
