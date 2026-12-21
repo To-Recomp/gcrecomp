@@ -1075,7 +1075,7 @@ private:
         else if (reg >= 0x70 && reg < 0x78) set(s.vat[0][reg - 0x70], false, reg - 0x70);
         else if (reg >= 0x80 && reg < 0x88) set(s.vat[1][reg - 0x80], false, reg - 0x80);
         else if (reg >= 0x90 && reg < 0x98) set(s.vat[2][reg - 0x90], false, reg - 0x90);
-        else if (reg >= 0xA0 && reg < 0xB0) s.array_base[reg - 0xA0] = value & 0x03FFFFFF;
+        else if (reg >= 0xA0 && reg < 0xB0) s.array_base[reg - 0xA0] = value & 0x1FFFFFFF;
         else if (reg >= 0xB0) s.array_stride[reg - 0xB0] = value & 0xFF;
     }
 
@@ -2042,16 +2042,16 @@ void wgp_write(uint32_t size, uint64_t value) {
 
     uint8_t* hw = g_mem.hw_regs;
     auto reg32 = [&](uint32_t addr) { return be32(hw + (addr - Memory::HW_REG_BASE)); };
-    const uint32_t pi_base = reg32(0xCC00300C) & 0x03FFFFFF;
-    const uint32_t gp_base = ((uint32_t(be16(hw + 0x22)) << 16) | be16(hw + 0x20)) & 0x03FFFFFF;
+    const uint32_t pi_base = reg32(0xCC00300C) & 0x1FFFFFFF;
+    const uint32_t gp_base = ((uint32_t(be16(hw + 0x22)) << 16) | be16(hw + 0x20)) & 0x1FFFFFFF;
     if (pi_base == 0 || gp_base == 0 || pi_base == gp_base) {
         feed(bytes, size);
         return;
     }
 
-    const uint32_t end = reg32(0xCC003010) & 0x03FFFFFF;
+    const uint32_t end = reg32(0xCC003010) & 0x1FFFFFFF;
     uint32_t wr = reg32(0xCC003014);
-    uint32_t phys = wr & 0x03FFFFFF;
+    uint32_t phys = wr & 0x1FFFFFFF;
     uint8_t* dst = g_mem.translate(0x80000000u | phys);
     std::memcpy(dst, bytes, size);
     g_mem.mark_written(0x80000000u | phys, uint32_t(size));
