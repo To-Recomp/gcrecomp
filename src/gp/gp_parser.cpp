@@ -1113,7 +1113,7 @@ private:
         }
         if (reg == 0x65) {
             // LOADTLUT1: copy `count` 32-byte lines from the address given by LOADTLUT0 into TLUT memory.
-            const uint32_t src = (s.bp[0x64] & 0x1FFFFF) << 5;
+            const uint32_t src = (s.bp[0x64] & 0xFFFFFF) << 5;  // 24 bits: the Wii has MEM2 above the 64 MB a GameCube field reaches
             const uint32_t offset = (value & 0x3FF) * 512;
             const uint32_t bytes = ((value >> 10) & 0x7FF) * 32;
             if (offset + bytes <= sizeof(s.tlut)) {
@@ -1323,7 +1323,7 @@ private:
     // Whether texture map `m` holds a copy of the scene the game made (EFB to texture) a little while ago.
     bool is_scene_copy(uint32_t m) const {
         const State& s = g_state;
-        const uint32_t addr = (s.bp[(m < 4 ? 0x94u : 0xB0u) + m] & 0x1FFFFF) << 5;
+        const uint32_t addr = (s.bp[(m < 4 ? 0x94u : 0xB0u) + m] & 0xFFFFFF) << 5;
         for (uint32_t c : recent_copies_)
             if (c != 0 && c == addr) return true;
         return false;
