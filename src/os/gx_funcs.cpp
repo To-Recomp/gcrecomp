@@ -33,6 +33,7 @@ struct Entry {
 
 const Entry kTable[] = {
     {"GXDrawDone", gx_draw_done},
+    {"GXWaitDrawDone", gx_draw_done},  // the Revolution SDK splits GXDrawDone into GXSetDrawDone and this: the GP has finished when the caller waits
     {nullptr, nullptr},
 };
 
