@@ -392,6 +392,7 @@ public:
                 } else if (fs::is_regular_file(p, ec)) {
                     clusters = uint32_t((fs::file_size(p, ec) + 0x3FFF) / 0x4000);
                 } else {
+                    if (std::getenv("GCRECOMP_IOS_TRACE")) std::fprintf(stderr, "[fs] GetUsage \"%s\": not found\n", p.string().c_str());
                     return kFsEnoent;
                 }
                 g_mem.write32(r.vec[r.in_count].addr, clusters);
@@ -480,6 +481,12 @@ bool install_boot_data(Memory* mem) {
 void register_default_devices(const std::string& game_dir, const std::string& nand_dir) {
     g_nand = nand_dir;
     std::filesystem::create_directories(g_nand);
+    // The directories of a console's NAND: the games measure the room they use (ISFS_GetUsage), and a missing one is a
+    // NAND error to them.
+    for (const char* d : {"meta", "ticket", "import", "tmp", "sys", "shared1", "shared2/sys", "shared2/title", "shared2/menu", "shared2/wc24",
+                          "title/00000001", "title/00010000", "title/00010001", "title/00010002", "title/00010003", "title/00010004",
+                          "title/00010005", "title/00010006", "title/00010007", "title/00010008"})
+        std::filesystem::create_directories(g_nand / d);
     const std::filesystem::path sysconf = g_nand / "shared2/sys/SYSCONF";
     if (!std::filesystem::exists(sysconf)) {
         // The region is the fourth character of the game id, read from sys/boot.bin below; a missing disc falls back to USA.
@@ -494,6 +501,10 @@ void register_default_devices(const std::string& game_dir, const std::string& na
     else {
         register_device("/dev/di", [] { return std::make_unique<DiDevice>(); });
         g_title_id = (uint64_t(0x00010000) << 32) | be32(disc().boot().data());
+        // The system creates the data directory of a title when it launches it: the game lists and opens its saves there.
+        char data_dir[64];
+        std::snprintf(data_dir, sizeof data_dir, "title/%08x/%08x/data", uint32_t(g_title_id >> 32), uint32_t(g_title_id));
+        std::filesystem::create_directories(g_nand / data_dir);
     }
     register_device("/dev/stm/immediate", [] { return std::make_unique<StmImmediate>(); });
     register_device("/dev/stm/eventhook", [] { return std::make_unique<StmEventHook>(); });
