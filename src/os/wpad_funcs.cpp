@@ -16,6 +16,12 @@ namespace {
 
 constexpr int32_t kWpadErrNoController = -1;
 
+}  // namespace
+
+uint16_t g_pad_inject = 0;
+
+namespace {
+
 void return_nothing(PPCContext*, Memory*) {}
 
 // Wii Remote 1 is the host's first pad: the GameCube pad state the window layer keeps (g_pad[0]) mapped onto a Wii Remote held
@@ -30,7 +36,7 @@ uint32_t remote_buttons(const PadState& p) {
                                                     {0x1000, kBtnPlus}, {0x0010, kBtnMinus}, {0x0040, kBtnHome}};
     uint32_t held = 0;
     for (const auto& m : map)
-        if (p.buttons & m.gc) held |= m.wii;
+        if ((p.buttons | g_pad_inject) & m.gc) held |= m.wii;
     return held;
 }
 

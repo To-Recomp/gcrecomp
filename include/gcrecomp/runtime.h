@@ -751,6 +751,8 @@ struct PadState {
     bool rumble = false;     // set by PADControlMotor, read by the window layer to drive the motor
 };
 extern PadState g_pad[4];
+// Buttons (PAD_BUTTON_* bits) a test harness holds on top of what the window layer reports: the window layer rewrites g_pad every frame.
+extern uint16_t g_pad_inject;
 extern FuncTable  g_func_table;
 
 // =============================================================================
