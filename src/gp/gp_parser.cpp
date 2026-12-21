@@ -2051,7 +2051,7 @@ void wgp_write(uint32_t size, uint64_t value) {
 
     const uint32_t end = reg32(0xCC003010) & 0x1FFFFFFF;
     uint32_t wr = reg32(0xCC003014);
-    uint32_t phys = wr & 0x1FFFFFFF;
+    uint32_t phys = wr & 0x1BFFFFFF;  // not bit 26: the wrap bit (MEM2 ends below 0x14000000)
     uint8_t* dst = g_mem.translate(0x80000000u | phys);
     std::memcpy(dst, bytes, size);
     g_mem.mark_written(0x80000000u | phys, uint32_t(size));
