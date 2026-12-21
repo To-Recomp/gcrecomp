@@ -1280,6 +1280,7 @@ namespace gcrecomp {
                         emit("}");
                     }
                     emit("CALL_INDIRECT(ctx->ctr, ctx, mem); // fallback: tail call");
+                    emit("return;");
                 } else {
                     emit("switch (ctx->ctr) {");
                     for (uint32_t addr : targets) {
@@ -1288,6 +1289,9 @@ namespace gcrecomp {
                     }
                     emit("    default: CALL_INDIRECT(ctx->ctr, ctx, mem); break; // fallback: tail call");
                     emit("}");
+                    // A bctr ends the function: without this, the tail call returned into the code laid out after it
+                    // (here the next function, fused into this one) and ran it as a continuation.
+                    emit("return;");
                 }
             }
             break;

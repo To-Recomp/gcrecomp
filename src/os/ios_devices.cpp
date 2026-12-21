@@ -140,7 +140,7 @@ public:
                 if (std::getenv("GCRECOMP_IOS_TRACE")) std::fprintf(stderr, "[di] read 0x%X bytes at 0x%llX into 0x%08X (out_len 0x%X)\n", size, (unsigned long long)off, r.out_ptr, r.out_len);
                 if (size > r.out_len) return kDiError;
                 std::vector<uint8_t> buf(size);
-                disc().read(off, buf.data(), size);
+                if (!std::getenv("GCRECOMP_DI_ZERO")) disc().read(off, buf.data(), size);
                 for (uint32_t i = 0; i < size; ++i) g_mem.write8(r.out_ptr + i, buf[i]);
                 g_mem.mark_written(r.out_ptr, size);
                 return kDiOk;
@@ -152,6 +152,7 @@ public:
                 // Inquiry (0x12), WaitForCoverClose (0x79), NotifyReset (0x7E), SetSpinupFlag (0x7F), Reset (0x8A), StopMotor
                 // (0xE3), audio configuration (0xE4), SetMaxRotation (0xDD) ...: the drive does what it is told, nothing
                 // comes back. The output buffer is cleared.
+                if (std::getenv("GCRECOMP_IOS_TRACE")) std::fprintf(stderr, "[di] command 0x%X in 0x%08X/%u out 0x%08X/%u arg %08X %08X\n", cmd, r.in_ptr, r.in_len, r.out_ptr, r.out_len, be32(in + 4), be32(in + 8));
                 for (uint32_t i = 0; i < r.out_len; ++i) g_mem.write8(r.out_ptr + i, 0);
                 return kDiOk;
         }
