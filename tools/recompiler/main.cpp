@@ -348,6 +348,7 @@ int main(int argc, char** argv) {
     // ---- Build CFG ----
     printf("\n[*] Building control flow graph...\n");
     CFG cfg;
+    cfg.split_tail_calls = true;
     cfg.scan_targets(dol);
 
     // Promote every symbol-map function entry to a CFG entry. Static

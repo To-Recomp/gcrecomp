@@ -43,6 +43,10 @@ bool looks_like_function_entry(uint32_t addr, const DOLFile& dol);
 struct CFG {
     std::map<uint32_t, Function> functions;
     std::set<uint32_t> call_targets;
+    // An unconditional `b` to the entry of another function is a tail call: it is not laid out as a block of the
+    // jumping function, and the emitter calls the target (so a native replacement of the target, OSWakeupThread for
+    // one, is reached instead of a copy of its body).
+    bool split_tail_calls = false;
 
     void build(const DOLFile& dol);
     void scan_targets(const DOLFile& dol);

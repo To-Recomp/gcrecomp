@@ -10,6 +10,7 @@
 //   bl func_80123456    ->  func_80123456(ctx, mem);
 // =============================================================================
 
+#include <algorithm>
 #include "gcrecomp/ppc_to_c.h"
 #include <cctype>
 #include "gcrecomp/symbol_map.h"
@@ -158,8 +159,13 @@ namespace gcrecomp {
             const auto it = rel->external_branch.find(insn.address);
             if (it != rel->external_branch.end()) return "{ " + call_external(it->second, "") + " return; }";
         }
+        // A branch out of the function to the entry of another one (a tail call): the target runs with the caller's LR.
+        const uint32_t target = (uint32_t)insn.branch_target;
+        if (!rel && func_map && func_map->count(target) &&
+            std::find(block_addrs.begin(), block_addrs.end(), target) == block_addrs.end())
+            return "{ " + name_for(target) + "(ctx, mem); return; }";
         char buf[48];
-        snprintf(buf, sizeof buf, "goto label_%08X;", (uint32_t)insn.branch_target);
+        snprintf(buf, sizeof buf, "goto label_%08X;", target);
         return buf;
     }
 
@@ -1115,6 +1121,8 @@ namespace gcrecomp {
                 emit("ctx->r[%u] = ctx->gqr[%u];", insn.rd, insn.spr - 912);
             else if (insn.spr == 268) emit("ctx->r[%u] = PPC_MFTBL(); // mftb (TBL)", insn.rd);
             else if (insn.spr == 269) emit("ctx->r[%u] = PPC_MFTBU(); // mftbu (TBU)", insn.rd);
+            else if (insn.spr >= 920 && insn.spr <= 923)
+                emit("ctx->r[%u] = gcrecomp::ppc_mfspr(ctx, mem, %u); // HID2, WPAR, DMA_U, DMA_L", insn.rd, insn.spr);
             else emit("ctx->r[%u] = 0; // mfspr %u (unhandled)", insn.rd, insn.spr);
             break;
 
@@ -1125,6 +1133,8 @@ namespace gcrecomp {
             else if (insn.spr == 1)  emit("ctx->xer = ctx->r[%u];", insn.rd);
             else if (insn.spr >= 912 && insn.spr <= 919)
                 emit("ctx->gqr[%u] = ctx->r[%u];", insn.spr - 912, insn.rd);
+            else if (insn.spr >= 920 && insn.spr <= 923)
+                emit("gcrecomp::ppc_mtspr(ctx, mem, %u, ctx->r[%u]); // HID2, WPAR, DMA_U, DMA_L", insn.spr, insn.rd);
             else emit("// mtspr %u, r%u (unhandled)", insn.spr, insn.rd);
             break;
 
