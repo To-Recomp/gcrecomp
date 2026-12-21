@@ -18,13 +18,15 @@
 
 namespace gcrecomp::audio {
 
-/// Guest memory the microcode works on. `ram` is main memory (addresses are physical, wrapped to
-/// 26 bits), `aram` the DSP's memory (size a power of two).
+/// Guest memory the microcode works on. `ram` is main memory, addressed physically (29 bits: MEM1 at 0, a Wii's MEM2
+/// at 0x10000000), `aram` the DSP's memory (size a power of two). The Wii has no ARAM: its microcode reads voice
+/// samples from main memory (`samples_in_ram`, set by the model itself).
 struct AxMemory {
     uint8_t* ram = nullptr;
     size_t ram_size = 0;
     const uint8_t* aram = nullptr;
     size_t aram_size = 0;
+    bool samples_in_ram = false;
 };
 
 /// The identifier of a microcode image: Dolphin's HashEctor over the code bytes (the DSP HLE tells the AX versions apart
@@ -38,13 +40,19 @@ public:
     /// mixing; the main L/R buses are always mixed) and in its parameter block, which has no low-pass filter section in
     /// main memory. Later ones have one bit per bus (bit 0 = main L, bit 1 = main R, ...).
     static constexpr uint32_t kCrcOldGc = 0x4E8A8B21;
+    /// The Wii microcodes this model knows (the ones with the "new filter": command ids 0x00..0x0E, a parameter block
+    /// without the updates section). The other Wii builds use other layouts and are not modelled.
+    static constexpr uint32_t kCrcWii = 0x347112BA;
+    static constexpr uint32_t kCrcWiiLater = 0x4CC52064;
+    static bool is_wii_crc(uint32_t crc) { return crc == kCrcWii || crc == kCrcWiiLater; }
 
     static constexpr uint32_t kMailCmdList = 0xBABE0000;
     static constexpr uint32_t kDspResume = 0xDCD10001;
     static constexpr uint32_t kDspYield = 0xDCD10002;
 
-    /// Samples per frame and bus: 5 ms at 32 kHz.
+    /// Samples per frame and bus: 5 ms at 32 kHz (the Wii's frames are 3 ms: wii_frame()).
     static constexpr size_t kFrame = 5 * 32;
+    static constexpr size_t kWiiFrame = 3 * 32;
 
     /// `crc` is ucode_crc() of the microcode the game uploaded; 0 (unknown) selects the later, one-bit-per-bus mixer control.
     explicit AxUcode(uint32_t crc = 0);
@@ -106,12 +114,28 @@ private:
     void output(uint32_t lr, uint32_t surround, AxMemory& mem);
     void mix_auxb_lr(uint32_t ul, uint32_t dl, AxMemory& mem);
     void send_aux_and_mix(const uint32_t a[6], AxMemory& mem);
+    size_t fetch_samples(uint16_t* pb, int16_t* samples, size_t count, const AxMemory& mem);
+
+    // Wii microcode (crc kCrcWii): 3 ms frames, 12 mixing buses plus the Wiimote speaker buses.
+    void run_cmdlist_wii(AxMemory& mem);
+    void setup_wii(uint32_t init_addr, const AxMemory& mem);
+    void process_pb_list_wii(uint32_t pb_addr, AxMemory& mem);
+    void process_voice_wii(uint16_t* pb, const AxMemory& mem);
+    void mix_aux_wii(size_t aux_id, uint32_t write_addr, uint32_t read_addr, uint16_t volume, AxMemory& mem);
+    void upload_aux_mix_lrsc_wii(bool aux_b, const uint32_t addr[6], uint16_t volume, AxMemory& mem);
+    void output_wii(uint32_t lr, uint32_t surround, uint16_t volume, bool upload_auxc, AxMemory& mem);
+    void output_wm_wii(const uint32_t addr[4], AxMemory& mem);
 
     MailState state_ = MailState::WaitingForCmdListSize;
     size_t cmd_size_ = 0;
     uint16_t cmdlist_[512] = {};
-    /// main L/R/S, auxA L/R/S, auxB L/R/S, one frame each
-    int32_t bufs_[9][kFrame] = {};
+    /// main L/R/S, auxA L/R/S, auxB L/R/S, one frame each; the Wii adds auxC L/R/S (buffers 9..11)
+    int32_t bufs_[12][kFrame] = {};
+    /// Wii: the Wiimote buses wm0, aux0, wm1, aux1, ... (3 ms at the remote's 6 samples per ms)
+    int32_t wm_bufs_[8][6 * 3] = {};
+    bool wii_ = false;
+    uint16_t last_main_volume_ = 0x8000;
+    uint16_t last_aux_volume_[3] = {0x8000, 0x8000, 0x8000};
     uint16_t compressor_pos_ = 0;
     /// Mails left to swallow while the CPU uploads a new microcode.
     uint32_t upload_mails_ = 0;

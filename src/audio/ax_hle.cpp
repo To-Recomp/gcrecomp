@@ -56,16 +56,16 @@ uint32_t hilo(uint16_t hi, uint16_t lo) { return uint32_t(hi) << 16 | lo; }
 
 int16_t clamp16(int64_t v) { return int16_t(std::clamp<int64_t>(v, -0x8000, 0x7FFF)); }
 
-// Main memory, big-endian, physical addresses wrapped to 26 bits; out-of-range reads give 0 and
-// out-of-range writes are dropped.
+// Main memory, big-endian, physical addresses wrapped to 29 bits (MEM2 of a Wii sits at 0x10000000); out-of-range reads
+// give 0 and out-of-range writes are dropped.
 uint16_t r16(const AxMemory& m, uint32_t addr) {
-    const size_t a = addr & 0x03FFFFFF;
+    const size_t a = addr & 0x1FFFFFFF;
     if (a + 2 > m.ram_size) return 0;
     return uint16_t(m.ram[a] << 8 | m.ram[a + 1]);
 }
 uint32_t r32(const AxMemory& m, uint32_t addr) { return hilo(r16(m, addr), r16(m, addr + 2)); }
 void w16(AxMemory& m, uint32_t addr, uint16_t v) {
-    const size_t a = addr & 0x03FFFFFF;
+    const size_t a = addr & 0x1FFFFFFF;
     if (a + 2 > m.ram_size) return;
     m.ram[a] = uint8_t(v >> 8);
     m.ram[a + 1] = uint8_t(v);
@@ -75,6 +75,10 @@ void w32(AxMemory& m, uint32_t addr, uint32_t v) {
     w16(m, addr + 2, uint16_t(v));
 }
 uint8_t aram8(const AxMemory& m, uint32_t addr) {
+    if (m.samples_in_ram) {
+        const size_t a = addr & 0x1FFFFFFF;
+        return a < m.ram_size ? m.ram[a] : 0;
+    }
     if (!m.aram || !m.aram_size) return 0;
     return m.aram[addr & (m.aram_size - 1)];
 }
@@ -340,9 +344,10 @@ uint32_t ucode_crc(const uint8_t* code, size_t length) {
     return crc;
 }
 
-AxUcode::AxUcode(uint32_t crc) : crc_(crc) {}
+AxUcode::AxUcode(uint32_t crc) : crc_(crc), wii_(is_wii_crc(crc)) {}
 
 std::optional<uint32_t> AxUcode::handle_mail(uint32_t mail, AxMemory& mem) {
+    mem.samples_in_ram = wii_;
     if (upload_mails_ > 0) {
         --upload_mails_;
         if (upload_mails_ == 0) return kDspResume;
@@ -386,6 +391,7 @@ void AxUcode::copy_cmdlist(uint32_t addr, size_t size, const AxMemory& mem) {
 }
 
 void AxUcode::run_cmdlist(AxMemory& mem) {
+    if (wii_) return run_cmdlist_wii(mem);
     size_t idx = 0;
     uint32_t pb_addr = 0;
     auto arg = [&]() { return cmdlist_[idx++ % 512]; };
@@ -538,12 +544,9 @@ void AxUcode::process_pb_list(uint32_t pb_addr, AxMemory& mem) {
     }
 }
 
-// One millisecond (32 samples) of one voice.
-void AxUcode::process_voice(Pb pb, size_t ms, const AxMemory& mem) {
-    constexpr size_t kCount = 32;
-    if (pb[7] != 1) return;
-    if (ms == 0 && voice_observer_) voice_observer_(cur_pb_addr_, pb);
-    int16_t samples[kCount];
+// Reads `count` source samples of a voice (decoding and resampling) and advances its cursor, history and fractional
+// position. `pb` is a parameter block in the GameCube's layout (the Wii model builds one around the words they share).
+size_t AxUcode::fetch_samples(uint16_t* pb, int16_t* samples, size_t count, const AxMemory& mem) {
     Accel acc{hilo(pb[57], pb[58]) & 0x3FFFFFFF,
               hilo(pb[59], pb[60]) & 0x3FFFFFFF,
               hilo(pb[61], pb[62]) & 0xBFFFFFFF,
@@ -559,7 +562,7 @@ void AxUcode::process_voice(Pb pb, size_t ms, const AxMemory& mem) {
     const uint16_t src_type = pb[4];
     PbWords pb_tmp;
     std::memcpy(pb_tmp, pb, sizeof pb_tmp);
-    const uint32_t pos = resample([&]() { return acc.read_sample(pb_tmp, mem); }, samples, kCount, last, frac, ratio,
+    const uint32_t pos = resample([&]() { return acc.read_sample(pb_tmp, mem); }, samples, count, last, frac, ratio,
                                   src_type);
     std::memcpy(pb, pb_tmp, sizeof pb_tmp);
     pb[85] = uint16_t(pos & 0xFFFF);
@@ -569,6 +572,16 @@ void AxUcode::process_voice(Pb pb, size_t ms, const AxMemory& mem) {
     pb[81] = uint16_t(acc.yn1);
     pb[82] = uint16_t(acc.yn2);
     pb[80] = acc.pred_scale;
+    return count;
+}
+
+// One millisecond (32 samples) of one voice.
+void AxUcode::process_voice(Pb pb, size_t ms, const AxMemory& mem) {
+    constexpr size_t kCount = 32;
+    if (pb[7] != 1) return;
+    if (ms == 0 && voice_observer_) voice_observer_(cur_pb_addr_, pb);
+    int16_t samples[kCount];
+    fetch_samples(pb, samples, kCount, mem);
 
     // volume envelope
     ++stats_.voice_ms;
@@ -669,14 +682,14 @@ void AxUcode::set_opposite_lr(uint32_t src, const AxMemory& mem) {
 }
 
 void AxUcode::compressor(uint16_t threshold, uint16_t release_frames, uint32_t table, const AxMemory& mem) {
-    constexpr size_t kMillis = 5;
-    constexpr size_t n = 32 * kMillis;
+    const size_t kMillis = wii_ ? 3 : 5;
+    const size_t n = 32 * kMillis;
     bool triggered = false;
     for (size_t i = 0; i < n && !triggered; ++i) {
         auto mag = [](int32_t v) { return v < 0 ? 0u - uint32_t(v) : uint32_t(v); };
         triggered = mag(bufs_[kMainL][i]) > threshold || mag(bufs_[kMainR][i]) > threshold;
     }
-    constexpr uint32_t frame_bytes = 32 * kMillis * 2;
+    const uint32_t frame_bytes = uint32_t(32 * kMillis * 2);
     uint32_t offset;
     if (triggered) {
         offset = compressor_pos_ * frame_bytes;
@@ -736,6 +749,281 @@ void AxUcode::send_aux_and_mix(const uint32_t a[6], AxMemory& mem) {
     for (const auto& d : downloads)
         for (size_t k = 0; k < kFrame; ++k)
             bufs_[d.dst][k] = int32_t(uint32_t(bufs_[d.dst][k]) + r32(mem, d.addr + 4 * uint32_t(k)));
+}
+
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Wii microcode. A frame is 3 ms (96 samples) and the whole frame of a voice is processed at once. Buses 0..11 are main,
+// aux A, aux B and aux C (left, right, surround each); the Wiimote speaker buses are left silent (the speaker is not
+// emulated). The command ids and the parameter block follow the layout the game's own AX library writes.
+// ---------------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+constexpr size_t kWiiFrame = AxUcode::kWiiFrame;
+constexpr size_t kWiiBuses = 12;
+constexpr size_t kWiiRemoteSamples = 6 * 3;
+
+// Wii parameter block, word indices (the updates section is not in memory for these microcodes).
+enum : size_t {
+    kWiiSrcType = 4,
+    kWiiMixerHi = 6,
+    kWiiRunning = 8,
+    kWiiIsStream = 9,
+    kWiiDpop = 41,
+    kWiiVolEnv = 53,
+    kWiiLpf = 93,
+    kWiiBiquad = 97,
+    kWiiPbWords = 107,  // words the model reads and writes back (everything up to the Wiimote section)
+};
+
+// One mixing bus of a voice: source buffer, volume word in the PB, dpop word, mixer-control bit shift of its group and
+// position in the group (0 = left, 1 = right, 3 = surround).
+struct WiiRoute {
+    size_t buf, vol, dpop;
+    int group_shift, ch;
+};
+constexpr WiiRoute kWiiRoutes[] = {
+    {0, 10, 41, 0, 0},  {1, 12, 45, 0, 1},  {2, 26, 49, 0, 3},   // main L R S
+    {3, 14, 42, 16, 0}, {4, 16, 46, 16, 1}, {5, 28, 50, 16, 3},  // aux A
+    {6, 18, 43, 21, 0}, {7, 20, 47, 21, 1}, {8, 30, 51, 21, 3},  // aux B
+    {9, 22, 44, 26, 0}, {10, 24, 48, 26, 1}, {11, 32, 52, 26, 3},  // aux C
+};
+
+int16_t biquad_step(int16_t xn0, uint16_t* f) {
+    // f[0] on, f[1] xn1, f[2] xn2, f[3] yn1, f[4] yn2, f[5] b0, f[6] b1, f[7] b2, f[8] a1, f[9] a2
+    int64_t tmp = 0;
+    tmp += int32_t(int16_t(f[5])) * int32_t(xn0);
+    tmp += int32_t(int16_t(f[6])) * int32_t(int16_t(f[1]));
+    tmp += int32_t(int16_t(f[7])) * int32_t(int16_t(f[2]));
+    tmp += int32_t(int16_t(f[8])) * int32_t(int16_t(f[3]));
+    tmp += int32_t(int16_t(f[9])) * int32_t(int16_t(f[4]));
+    tmp *= 4;
+    tmp += (tmp & 0x10000) ? 0x8000 : 0x7FFF;
+    tmp >>= 16;
+    const int16_t y = clamp16(tmp);
+    f[2] = f[1];
+    f[4] = f[3];
+    f[1] = uint16_t(xn0);
+    f[3] = uint16_t(y);
+    return y;
+}
+
+void volume_ramp(uint16_t* out, uint16_t from, uint16_t to, size_t n) {
+    float cur = from;
+    for (size_t i = 0; i < n; ++i) {
+        cur += float(int(to) - int(from)) / float(n);
+        out[i] = uint16_t(cur);
+    }
+}
+
+}  // namespace
+
+void AxUcode::run_cmdlist_wii(AxMemory& mem) {
+    size_t idx = 0;
+    auto arg = [&]() { return cmdlist_[idx++ % 512]; };
+    auto addr = [&]() {
+        const uint16_t hi = arg();
+        const uint16_t lo = arg();
+        return hilo(hi, lo);
+    };
+    while (idx < std::size(cmdlist_)) {
+        const uint16_t cmd = cmdlist_[idx++];
+        if (cmd < 32) ++stats_.commands[cmd];
+        switch (cmd) {
+        case 0x00: setup_wii(addr(), mem); break;
+        case 0x01:
+        case 0x02: {
+            // main L (+/-) and R (+) get the same 96 words
+            const uint32_t a = addr();
+            for (size_t k = 0; k < kWiiFrame; ++k) {
+                const int32_t v = int32_t(r32(mem, a + 4 * uint32_t(k)));
+                bufs_[0][k] = int32_t(uint32_t(bufs_[0][k]) + (cmd == 1 ? uint32_t(v) : 0u - uint32_t(v)));
+                bufs_[1][k] = int32_t(uint32_t(bufs_[1][k]) + uint32_t(v));
+            }
+            break;
+        }
+        case 0x03: {
+            const uint32_t a = addr();
+            for (size_t k = 0; k < kWiiFrame; ++k) {
+                bufs_[0][k] = int32_t(uint32_t(bufs_[0][k]) + r32(mem, a + 4 * uint32_t(k)));
+                bufs_[1][k] = int32_t(uint32_t(bufs_[1][k]) - r32(mem, a + 4 * uint32_t(kWiiFrame + k)));
+            }
+            break;
+        }
+        case 0x04: process_pb_list_wii(addr(), mem); break;
+        case 0x05:
+        case 0x06:
+        case 0x07: {
+            const uint16_t volume = arg();
+            const uint32_t w = addr();
+            const uint32_t r = addr();
+            mix_aux_wii(cmd - 5, w, r, volume, mem);
+            break;
+        }
+        case 0x08:
+        case 0x09: {
+            const uint16_t volume = arg();
+            uint32_t v[6];
+            for (uint32_t& x : v) x = addr();
+            upload_aux_mix_lrsc_wii(cmd == 9, v, volume, mem);
+            break;
+        }
+        case 0x0A: {
+            const uint16_t threshold = arg();
+            const uint16_t frames = arg();
+            compressor(threshold, frames, addr(), mem);
+            break;
+        }
+        case 0x0B:
+        case 0x0C: {
+            const uint16_t volume = arg();
+            const uint32_t surround = addr();
+            const uint32_t lr = addr();
+            output_wii(lr, surround, volume, cmd == 0x0C, mem);
+            break;
+        }
+        case 0x0D: {
+            uint32_t v[4];
+            for (uint32_t& x : v) x = addr();
+            output_wm_wii(v, mem);
+            break;
+        }
+        case 0x0E: return;
+        default: ++unknown_cmds_; return;
+        }
+    }
+}
+
+void AxUcode::setup_wii(uint32_t init_addr, const AxMemory& mem) {
+    for (uint32_t b = 0; b < 20; ++b) {
+        const uint16_t w0 = r16(mem, init_addr + 6 * b);
+        const uint16_t w1 = r16(mem, init_addr + 6 * b + 2);
+        const int32_t delta = int16_t(r16(mem, init_addr + 6 * b + 4));
+        const int32_t value = int32_t(hilo(w0, w1));
+        int32_t* dst = b < kWiiBuses ? bufs_[b] : wm_bufs_[b - kWiiBuses];
+        const size_t n = b < kWiiBuses ? kWiiFrame : kWiiRemoteSamples;
+        for (size_t j = 0; j < n; ++j) dst[j] = value == 0 ? 0 : int32_t(uint32_t(value) + uint32_t(int32_t(j) * delta));
+    }
+}
+
+void AxUcode::process_pb_list_wii(uint32_t pb_addr, AxMemory& mem) {
+    for (int guard = 0; pb_addr != 0 && guard < 256; ++guard) {
+        uint16_t pb[kWiiPbWords];
+        for (size_t i = 0; i < kWiiPbWords; ++i) pb[i] = r16(mem, pb_addr + 2 * uint32_t(i));
+        cur_pb_addr_ = pb_addr;
+        process_voice_wii(pb, mem);
+        for (size_t i = 0; i < kWiiPbWords; ++i) w16(mem, pb_addr + 2 * uint32_t(i), pb[i]);
+        pb_addr = hilo(pb[0], pb[1]);
+    }
+}
+
+void AxUcode::process_voice_wii(uint16_t* pb, const AxMemory& mem) {
+    if (pb[kWiiRunning] != 1) return;
+    // the words the sample reader shares with the GameCube layout (55..96) sit at the same indices
+    PbWords g = {};
+    g[4] = pb[kWiiSrcType];
+    g[7] = pb[kWiiRunning];
+    g[8] = pb[kWiiIsStream];
+    for (size_t i = 55; i < 97; ++i) g[i] = pb[i];
+    g[6] = pb[kWiiMixerHi + 1];
+    g[50] = pb[kWiiVolEnv];
+    if (voice_observer_) voice_observer_(cur_pb_addr_, g);
+    int16_t samples[kWiiFrame];
+    fetch_samples(g, samples, kWiiFrame, mem);
+    for (size_t i = 55; i < 97; ++i) pb[i] = g[i];
+    pb[kWiiRunning] = g[7];
+    ++stats_.voice_ms;
+
+    // volume envelope (unsigned on the Wii)
+    bool loud = false;
+    for (int16_t& s : samples) {
+        s = clamp16((int32_t(s) * int32_t(pb[kWiiVolEnv])) >> 15);
+        pb[kWiiVolEnv] = uint16_t(pb[kWiiVolEnv] + pb[kWiiVolEnv + 1]);
+        if (s != 0) loud = true;
+        if (std::abs(int(s)) > stats_.voice_peak) stats_.voice_peak = std::abs(int(s));
+    }
+    if (loud) ++stats_.voice_ms_loud;
+    if (pb[kWiiLpf] != 0) {
+        const int32_t a0 = pb[kWiiLpf + 2];
+        const int32_t b0 = int16_t(pb[kWiiLpf + 3]);
+        int16_t yn1 = int16_t(pb[kWiiLpf + 1]);
+        for (int16_t& s : samples) s = yn1 = clamp16((a0 * int32_t(s) + b0 * int32_t(yn1)) >> 15);
+        pb[kWiiLpf + 1] = uint16_t(yn1);
+    }
+    if (pb[kWiiBiquad] != 0) {
+        for (int16_t& s : samples) s = biquad_step(s, &pb[kWiiBiquad]);
+    }
+
+    for (size_t i = 0; i < 12; ++i) pb[kWiiDpop + i] = 0;
+    const uint32_t mc = hilo(pb[kWiiMixerHi], pb[kWiiMixerHi + 1]);
+    for (const WiiRoute& r : kWiiRoutes) {
+        const int s = r.group_shift;
+        bool on, ramp;
+        if (r.ch == 3) {
+            on = (mc >> (s + 3) & 3) != 0;
+            ramp = (mc >> (s + 4) & 1) != 0;
+        } else {
+            on = (mc >> (s + r.ch) & 1) != 0 || (mc >> (s + 2) & 1) != 0;
+            ramp = (mc >> (s + 2) & 1) != 0;
+        }
+        if (on) mix_add(bufs_[r.buf], samples, kWiiFrame, pb, r.vol, r.dpop, ramp);
+    }
+}
+
+void AxUcode::mix_aux_wii(size_t aux_id, uint32_t write_addr, uint32_t read_addr, uint16_t volume, AxMemory& mem) {
+    uint16_t ramp[kWiiFrame];
+    volume_ramp(ramp, last_aux_volume_[aux_id], volume, kWiiFrame);
+    last_aux_volume_[aux_id] = volume;
+    const size_t base = 3 + 3 * aux_id;
+    if (write_addr != 0) {
+        for (size_t ch = 0; ch < 3; ++ch)
+            for (size_t k = 0; k < kWiiFrame; ++k) w32(mem, write_addr + 4 * uint32_t(ch * kWiiFrame + k), uint32_t(bufs_[base + ch][k]));
+    }
+    for (size_t ch = 0; ch < 3; ++ch)
+        for (size_t k = 0; k < kWiiFrame; ++k) {
+            const int64_t s = int64_t(int32_t(r32(mem, read_addr + 4 * uint32_t(ch * kWiiFrame + k)))) * ramp[k];
+            bufs_[ch][k] = int32_t(uint32_t(bufs_[ch][k]) + uint32_t(int32_t(s >> 15)));
+        }
+}
+
+void AxUcode::upload_aux_mix_lrsc_wii(bool aux_b, const uint32_t a[6], uint16_t volume, AxMemory& mem) {
+    const size_t base = aux_b ? 6 : 3;
+    const size_t auxc = aux_b ? 11 : 10;
+    for (size_t ch = 0; ch < 3; ++ch)
+        for (size_t k = 0; k < kWiiFrame; ++k) w32(mem, a[0] + 4 * uint32_t(ch * kWiiFrame + k), uint32_t(bufs_[base + ch][k]));
+    for (size_t k = 0; k < kWiiFrame; ++k) w32(mem, a[1] + 4 * uint32_t(k), uint32_t(bufs_[auxc][k]));
+    uint16_t ramp[kWiiFrame];
+    volume_ramp(ramp, last_aux_volume_[aux_b], volume, kWiiFrame);
+    last_aux_volume_[aux_b] = volume;
+    const size_t dest[4] = {0, 1, 2, 9};
+    for (size_t m = 0; m < 4; ++m)
+        for (size_t k = 0; k < kWiiFrame; ++k) {
+            const int64_t s = int64_t(int32_t(r32(mem, a[2 + m] + 4 * uint32_t(k)))) * ramp[k];
+            bufs_[dest[m]][k] = int32_t(uint32_t(bufs_[dest[m]][k]) + uint32_t(int32_t(s >> 15)));
+        }
+}
+
+void AxUcode::output_wii(uint32_t lr, uint32_t surround, uint16_t volume, bool upload_auxc, AxMemory& mem) {
+    uint16_t ramp[kWiiFrame];
+    volume_ramp(ramp, last_main_volume_, volume, kWiiFrame);
+    last_main_volume_ = volume;
+    for (int ch = 0; ch < 3; ++ch) tap(Stats::kOutL + ch, bufs_[ch]);
+    for (size_t k = 0; k < kWiiFrame; ++k) w32(mem, surround + 4 * uint32_t(k), uint32_t(bufs_[2][k]));
+    if (upload_auxc)
+        for (size_t k = 0; k < kWiiFrame; ++k) w32(mem, surround + 4 * uint32_t(kWiiFrame + k), uint32_t(bufs_[9][k]));
+    for (size_t k = 0; k < kWiiFrame; ++k) {
+        const int16_t l = clamp16((int64_t(bufs_[0][k]) * ramp[k]) >> 15);
+        const int16_t r = clamp16((int64_t(bufs_[1][k]) * ramp[k]) >> 15);
+        w16(mem, lr + 4 * uint32_t(k), uint16_t(r));
+        w16(mem, lr + 4 * uint32_t(k) + 2, uint16_t(l));
+    }
+}
+
+void AxUcode::output_wm_wii(const uint32_t a[4], AxMemory& mem) {
+    for (size_t i = 0; i < 4; ++i)
+        for (size_t j = 0; j < kWiiRemoteSamples; ++j)
+            w16(mem, a[i] + 2 * uint32_t(j), uint16_t(clamp16(wm_bufs_[2 * i][j])));
 }
 
 }  // namespace gcrecomp::audio

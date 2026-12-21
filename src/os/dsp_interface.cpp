@@ -249,7 +249,7 @@ void DspInterface::mail_from_cpu(uint32_t mail, uint8_t* ram, size_t ram_size) {
 uint32_t DspInterface::boot_ucode_crc(const uint8_t* ram, size_t ram_size) const {
     uint32_t address = 0, length = 0;
     for (const BootField& f : boot_fields_) {
-        if (f.tag == kBootCodeAddress) address = f.data & 0x03FFFFFF;
+        if (f.tag == kBootCodeAddress) address = f.data & 0x1FFFFFFF;
         if (f.tag == kBootCodeLength) length = f.data & 0xFFFF;
     }
     if (!ram || address >= ram_size || length > ram_size - address) return 0;
@@ -286,7 +286,7 @@ void DspInterface::axucode_mail(uint32_t mail, uint8_t* ram, size_t ram_size) {
 }
 
 void DspInterface::aram_dma(uint8_t* ram, size_t ram_size) {
-    const uint32_t main_addr = raw_read(kArDmaMain, 4) & 0x03FFFFFF;
+    const uint32_t main_addr = raw_read(kArDmaMain, 4) & 0x1FFFFFFF;
     const uint32_t aram_addr = raw_read(kArDmaAram, 4) & uint32_t(kAramSize - 1);
     const uint32_t cnt = raw_read(kArDmaCount, 4);
     const size_t len = cnt & 0x7FFFFFFF;

@@ -487,6 +487,85 @@ void test_ucode_crc_is_dolphins_hash() {
     CHECK(ucode_crc(code, 0) == 0);
 }
 
+
+// Wii microcode: command list (process the PB list at kPb, output with unity volume), 3 ms frames, voice samples read
+// from MEM2 (physical 0x10000000+) and a parameter block without the updates section.
+void test_wii_voice_in_mem2_reaches_the_output_in_three_ms_frames() {
+    constexpr uint32_t kMem2 = 0x10000000;
+    constexpr uint32_t kSamples = kMem2 + 0x100;
+    std::vector<uint8_t> ram(kMem2 + 0x1000);
+    for (int i = 0; i < 200; ++i) {
+        const int16_t v = int16_t((i - 100) * 100);
+        put16(ram, kSamples + 2 * i, uint16_t(v));
+    }
+    // 04 process pb, 0B output (volume 0x8000, surround addr, lr addr), 0E end
+    const uint16_t words[] = {0x04, 0, uint16_t(kPb), 0x0B, 0x8000, 0, uint16_t(kSurr), 0, uint16_t(kOut), 0x0E};
+    for (size_t i = 0; i < sizeof words / 2; ++i) put16(ram, kCmd + 2 * uint32_t(i), words[i]);
+    uint16_t w[107] = {};
+    w[4] = 2;       // no resampling
+    w[7] = 0x0003;  // main L + R
+    w[8] = 1;       // running
+    w[10] = 0x7FFF;  // main left volume
+    w[12] = 0x7FFF;  // main right volume
+    w[53] = 0x7FFF;  // volume envelope
+    w[56] = 0x000A;  // 16-bit PCM
+    w[59] = uint16_t((kSamples / 2 + 199) >> 16);
+    w[60] = uint16_t((kSamples / 2 + 199));
+    w[61] = uint16_t((kSamples / 2) >> 16);
+    w[62] = uint16_t(kSamples / 2);
+    w[79] = 0x800;
+    w[83] = 1;
+    for (size_t i = 0; i < 107; ++i) put16(ram, kPb + 2 * uint32_t(i), w[i]);
+    AxUcode ax(AxUcode::kCrcWii);
+    AxMemory mem{ram.data(), ram.size(), nullptr, 0};
+    CHECK(!ax.handle_mail(AxUcode::kMailCmdList | 10, mem).has_value());
+    CHECK(ax.handle_mail(kCmd, mem) == AxUcode::kDspYield);
+    CHECK(ax.unknown_commands() == 0);
+    for (size_t k : {0, 1, 50, 95}) {
+        const int expected = (int(k) - 100) * 100;
+        int right, left;
+        out_frame(ram, k, right, left);
+        CHECK(std::abs(right - expected) <= 3);
+        CHECK(left == right);
+    }
+    // only 96 samples were written: the next word stays untouched
+    CHECK(get16(ram, kOut + 4 * 96) == 0);
+    // the cursor advanced by one frame and the voice kept running
+    CHECK(get16(ram, kPb + 2 * 62) == uint16_t(kSamples / 2 + 96));
+    CHECK(get16(ram, kPb + 2 * 8) == 1);
+}
+
+void test_wii_voice_stops_at_its_end_and_mixer_bits_pick_the_bus() {
+    std::vector<uint8_t> ram(0x8000);
+    const uint16_t words[] = {0x04, 0, uint16_t(kPb), 0x0B, 0x8000, 0, uint16_t(kSurr), 0, uint16_t(kOut), 0x0E};
+    for (size_t i = 0; i < sizeof words / 2; ++i) put16(ram, kCmd + 2 * uint32_t(i), words[i]);
+    uint16_t w[107] = {};
+    w[4] = 2;
+    w[6] = 0x0000;
+    w[7] = 0x0002;  // main R only
+    w[8] = 1;
+    w[10] = w[12] = 0x7FFF;
+    w[53] = 0x7FFF;
+    w[56] = 0x000A;
+    w[59] = 0;
+    w[60] = 20;
+    w[61] = 0;
+    w[62] = 0;
+    w[79] = 0x800;
+    w[83] = 1;
+    for (size_t i = 0; i < 20; ++i) put16(ram, 2 * i, 0x4000);
+    for (size_t i = 0; i < 107; ++i) put16(ram, kPb + 2 * uint32_t(i), w[i]);
+    AxUcode ax(AxUcode::kCrcWii);
+    AxMemory mem{ram.data(), ram.size(), nullptr, 0};
+    ax.handle_mail(AxUcode::kMailCmdList | 10, mem);
+    ax.handle_mail(kCmd, mem);
+    int right, left;
+    out_frame(ram, 5, right, left);
+    CHECK(right > 0x1F00);
+    CHECK(left == 0);
+    CHECK(get16(ram, kPb + 2 * 8) == 0);  // reached its end
+}
+
 int main() {
     test_pcm16_voice_reaches_the_output_right_word_first();
     test_adpcm_frame_decodes_nibbles_scaled_by_the_header();
@@ -508,6 +587,8 @@ int main() {
     test_mixer_control_of_the_first_microcode_always_mixes_main_left_and_right();
     test_first_microcode_parameter_block_has_no_low_pass_filter_section();
     test_ucode_crc_is_dolphins_hash();
+    test_wii_voice_in_mem2_reaches_the_output_in_three_ms_frames();
+    test_wii_voice_stops_at_its_end_and_mixer_bits_pick_the_bus();
     if (g_failures) {
         std::printf("%d failure(s)\n", g_failures);
         return 1;
