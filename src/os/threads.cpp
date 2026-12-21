@@ -77,6 +77,7 @@ struct State {
     int scheduler_disabled = 0;
     int irq_depth = 0;  // > 0 while an interrupt handler (alarm, VI retrace) runs
     bool retrace_armed = false;  // the guest registered a handler for the VI interrupt
+    int64_t dev_due = INT64_MAX;  // when a device interrupt (device_notify) is to be taken
     int64_t dvd_due = INT64_MAX;  // when the queued DVD callbacks should run (dvd_notify), INT64_MAX: none
     std::vector<AlarmRec> alarms;
     int live_hosts = 0;
@@ -213,6 +214,7 @@ void update_deadline() {
     for (auto& a : s.alarms) d = std::min(d, to_ns(deadline_for(a.fire)));
     if (s.retrace_armed && vi::retrace_timer().started()) d = std::min(d, to_ns(vi::retrace_timer().next()));
     d = std::min(d, s.dvd_due);
+    d = std::min(d, s.dev_due);
     g_deadline.store(d, std::memory_order_relaxed);
 }
 
@@ -318,6 +320,20 @@ void fire_dvd(Lock& lk) {
     update_deadline();
 }
 
+DeviceIrqFn g_device_irq = nullptr;
+
+// A device interrupt (device_notify): run as an interrupt, retried every millisecond while the guest has not taken it.
+void fire_device(Lock& lk) {
+    State& s = S();
+    if (s.dev_due == INT64_MAX || s.irq_depth || now_ns() < s.dev_due) return;
+    s.dev_due = INT64_MAX;
+    Memory* mem = s.mem;
+    bool again = false;
+    run_interrupt(lk, 0, 0, 0, [] {}, [&](PPCContext* c) { again = g_device_irq && g_device_irq(c, mem); });
+    if (again && s.dev_due == INT64_MAX) s.dev_due = now_ns() + 1000000;
+    update_deadline();
+}
+
 // Every thread is blocked: wait for the next alarm or retrace (the idle thread of the real OS).
 void idle_wait(Lock& lk, GThread* self) {
     State& s = S();
@@ -368,6 +384,7 @@ void reschedule(Lock& lk) {
         if (!runnable(*self) || t_int_enabled) {
             fire_retrace(lk);
             fire_dvd(lk);
+            fire_device(lk);
             fire_alarms(lk);
             if (self->killed) throw Killed{};
         }
@@ -636,6 +653,14 @@ void dvd_notify(int64_t delay_ns) {
     Lock lk(S().m);
     const int64_t due = now_ns() + delay_ns;
     if (due < S().dvd_due) S().dvd_due = due;
+    update_deadline();
+}
+
+void set_device_irq(DeviceIrqFn fn) { g_device_irq = fn; }
+
+void device_notify() {
+    Lock lk(S().m);
+    S().dev_due = now_ns();
     update_deadline();
 }
 

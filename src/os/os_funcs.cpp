@@ -29,6 +29,7 @@
 
 #include "gcrecomp/bench.h"
 #include "gcrecomp/runtime.h"
+#include "gcrecomp/hw/hollywood.h"
 #include "gcrecomp/interrupts.h"
 #include "gcrecomp/hw/gc_hw.h"
 #include "gcrecomp/hw/os_defs.h"
@@ -116,6 +117,7 @@ static void deliver_interrupts(PPCContext* ctx, Memory* mem) {
     sched::poll(ctx, mem);
     ai_poll(ctx, mem);
     dsp_poll(ctx, mem);
+    hollywood::ipc_poll(ctx, mem);
 }
 
 // __OSSetInterruptHandler(OSInterruptType type, OSInterruptHandler handler) -> previous handler.
@@ -1385,6 +1387,7 @@ RecompiledFunc lookup_dvd_func(const char* name);  // src/os/dvd_funcs.cpp
 RecompiledFunc lookup_gx_func(const char* name);   // src/os/gx_funcs.cpp
 RecompiledFunc lookup_pad_func(const char* name);  // src/os/pad_funcs.cpp
 RecompiledFunc lookup_thread_func(const char* name);  // src/os/thread_funcs.cpp
+RecompiledFunc lookup_wpad_func(const char* name);    // src/os/wpad_funcs.cpp
 
 static std::vector<std::pair<std::string, RecompiledFunc>>& game_hle() {
     static std::vector<std::pair<std::string, RecompiledFunc>> v;
@@ -1408,6 +1411,7 @@ RecompiledFunc lookup_os_func(const char* name) {
     if (RecompiledFunc f = lookup_dvd_func(name)) return f;
     if (RecompiledFunc f = lookup_gx_func(name)) return f;
     if (RecompiledFunc f = lookup_pad_func(name)) return f;
+    if (RecompiledFunc f = lookup_wpad_func(name)) return f;
     return lookup_thread_func(name);
 }
 

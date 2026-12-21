@@ -29,6 +29,7 @@
 #endif
 #include "gcrecomp/interrupts.h"
 #include "gcrecomp/hw/dsp.h"
+#include "gcrecomp/hw/hollywood.h"
 #include "gcrecomp/threads.h"
 #include "gcrecomp/vi.h"
 #include <algorithm>
@@ -46,6 +47,13 @@ namespace bench { uint64_t g_mem_ops = 0; }
 
 static inline bool is_dsp_reg(uint32_t addr) {
     return addr - DspInterface::kBase < DspInterface::kSize;
+}
+
+// Wii: the Flipper register blocks also answer at 0xCD00xxxx (VI 0xCD002000, PI 0xCD003000, DSP 0xCD005000, SI 0xCD006400,
+// EXI 0xCD006800, AI 0xCD006C00): folded onto the 0xCC00xxxx registers the rest of the runtime knows. Offsets below 0x1000 are
+// the IPC registers (hollywood.h), which do not fold.
+static inline uint32_t hw_fold(uint32_t addr) {
+    return (addr & 0xFFFF0000u) == 0xCD000000u && (addr & 0xFFFFu) >= 0x1000u ? 0xCC000000u | (addr & 0xFFFFu) : addr;
 }
 
 static constexpr uint32_t kPhysMask = 0x1FFFFFFF;  // cached and uncached mirrors of the same RAM compare equal
@@ -213,6 +221,7 @@ void Memory::guard_store_slow(uint32_t off, uint32_t len) {
 }
 
 uint8_t* Memory::translate_impl(uint32_t addr, bool count) {
+    addr = hw_fold(addr);
     if (count) tick(addr);
     if (guard_count.load(std::memory_order_relaxed)) {
         // Any of the RAM mirrors: one byte at the address (a host pointer's reader may read on, which the hook cannot know).
@@ -263,10 +272,14 @@ static void vi_beam_read(const uint8_t* hw_regs, uint32_t addr) {
 
 // Big-endian reads (GameCube byte order)
 uint8_t Memory::read8_slow(uint32_t addr) const {
+    addr = hw_fold(addr);
+    if (hollywood::owns(addr)) return uint8_t(hollywood::read(addr, 1));
     return *translate(addr);
 }
 
 uint16_t Memory::read16_slow(uint32_t addr) const {
+    addr = hw_fold(addr);
+    if (hollywood::owns(addr)) return uint16_t(hollywood::read(addr, 2));
     // Spin-detection: when a HW reg is read >100K times in a row from
     // the same address, the game is polling for something. Print the
     // value so we can identify which bits it expects to change.
@@ -296,6 +309,8 @@ uint16_t Memory::read16_slow(uint32_t addr) const {
 }
 
 uint32_t Memory::read32_slow(uint32_t addr) const {
+    addr = hw_fold(addr);
+    if (hollywood::owns(addr)) return hollywood::read(addr, 4);
     if (is_dsp_reg(addr)) return g_dsp.read(addr - DspInterface::kBase, 4);
     vi_beam_read(hw_regs, addr);
     // HW register HLE for reads
@@ -322,6 +337,9 @@ uint32_t Memory::read32_slow(uint32_t addr) const {
             static uint32_t pi_pulse_tick = 0;
             if (++pi_pulse_tick % 64 == 1) p[3] |= 0x04;
             else p[3] &= ~0x04;
+            // Wii: the Hollywood (IPC) interrupt.
+            if (hollywood::interrupt_pending()) p[2] |= 0x40;
+            else p[2] &= ~0x40;
         }
 
         // SI: Report TCINT (transfer complete) for SI poll commands.
@@ -437,20 +455,30 @@ void (*g_gp_sync)() = nullptr;
 static constexpr uint32_t kWgpAddr = 0xCC008000;
 
 void Memory::write8_slow(uint32_t addr, uint8_t val) {
+    addr = hw_fold(addr);
     guard_range(addr, 1);
     watch_check(addr, 1, val);
     if (addr == kWgpAddr && g_wgp_write) {
         g_wgp_write(1, val);
         return;
     }
+    if (hollywood::owns(addr)) {
+        hollywood::write(addr, val, 1);
+        return;
+    }
     *translate(addr) = val;
 }
 
 void Memory::write16_slow(uint32_t addr, uint16_t val) {
+    addr = hw_fold(addr);
     guard_range(addr, 2);
     watch_check(addr, 2, val);
     if (addr == kWgpAddr && g_wgp_write) {
         g_wgp_write(2, val);
+        return;
+    }
+    if (hollywood::owns(addr)) {
+        hollywood::write(addr, val, 2);
         return;
     }
     if (is_dsp_reg(addr)) {
@@ -469,10 +497,15 @@ void Memory::write16_slow(uint32_t addr, uint16_t val) {
 }
 
 void Memory::write32_slow(uint32_t addr, uint32_t val) {
+    addr = hw_fold(addr);
     guard_range(addr, 4);
     watch_check(addr, 4, val);
     if (addr == kWgpAddr && g_wgp_write) {
         g_wgp_write(4, val);
+        return;
+    }
+    if (hollywood::owns(addr)) {
+        hollywood::write(addr, val, 4);
         return;
     }
     if (is_dsp_reg(addr)) {

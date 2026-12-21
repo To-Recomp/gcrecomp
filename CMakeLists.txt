@@ -61,8 +61,12 @@ if(GCRECOMP_BUILD_RUNTIME)
         src/os/card_funcs.cpp
         src/os/card_tools.cpp
         src/os/dvd_funcs.cpp
+        src/os/hollywood.cpp
+        src/os/ios.cpp
+        src/os/ios_devices.cpp
         src/os/gx_funcs.cpp
         src/os/pad_funcs.cpp
+        src/os/wpad_funcs.cpp
         src/os/thread_funcs.cpp
         src/os/threads.cpp
         src/os/vi.cpp
@@ -293,6 +297,9 @@ if(GCRECOMP_BUILD_TESTS AND GCRECOMP_BUILD_RUNTIME)
     add_executable(memory_mem2_test tests/memory_mem2_test.cpp)
     target_link_libraries(memory_mem2_test PRIVATE gcrecomp_runtime)
     add_test(NAME memory_mem2 COMMAND memory_mem2_test)
+    add_executable(ios_test tests/ios_test.cpp)
+    target_link_libraries(ios_test PRIVATE gcrecomp_runtime)
+    add_test(NAME ios COMMAND ios_test)
 endif()
 
 # ===========================================================================

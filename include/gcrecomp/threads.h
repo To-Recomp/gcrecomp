@@ -48,6 +48,14 @@ void retrace_arm();
 // that time instead of waiting for the next VI retrace, which is up to a whole field away. Also wakes the scheduler when every guest thread is
 // blocked (a game that waits for the callback would otherwise sit idle until the retrace).
 void dvd_notify(int64_t delay_ns);
+
+// A device (the Wii's IPC) has an interrupt for the guest: it runs `device_irq` (set_device_irq) as an interrupt at the next
+// point where the guest takes interrupts, on whichever guest thread runs, or on the idle path when every thread is
+// blocked waiting for it. `device_irq` returns true while the device still has an interrupt the guest has not taken (the
+// guest masked it, or its handler is not registered yet): it is tried again shortly.
+using DeviceIrqFn = bool (*)(PPCContext*, Memory*);
+void set_device_irq(DeviceIrqFn fn);
+void device_notify();
 // The retrace clock changed its field period (the guest programmed another video mode): recompute the next deadline.
 void retrace_period_changed();
 
