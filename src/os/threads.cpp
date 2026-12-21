@@ -409,7 +409,7 @@ void reschedule(Lock& lk) {
 void sleep_on(Lock& lk, uint32_t queue) {
     State& s = S();
     s.cur->waiting = true;
-    if (bench::g_timing && bench::frames::idle_sites_hook && s.cur->ctx) {
+    if (s.cur->ctx) {
         // The return address of the call into the scheduler, and the one above it (PowerPC EABI: the back chain at 0(r1), the saved LR at 4 of that frame).
         GThread* c = s.cur;
         c->sleep_queue = queue;
@@ -713,12 +713,30 @@ void reset() {
     t_int_enabled = true;
 }
 
+void dump_threads() {
+    Lock lk(S().m);
+    for (const auto& [addr, t] : S().threads) {
+        std::fprintf(stderr, "[threads] 0x%08X prio %d entry 0x%08X %s%s%s", addr, priority(*t), t->func, S().cur == t.get() ? "RUNNING " : "",
+                     t->waiting ? "waiting " : "", t->exited ? "exited " : "");
+        if (t->waiting) std::fprintf(stderr, "queue 0x%08X lr 0x%08X up 0x%08X", t->sleep_queue, t->sleep_lr, t->sleep_up);
+        std::fprintf(stderr, " suspend %d", suspend_count(*t));
+        if (t->ctx) std::fprintf(stderr, " r1 0x%08X r27 0x%08X r28 0x%08X r29 0x%08X", t->ctx->r[1], t->ctx->r[27], t->ctx->r[28], t->ctx->r[29]);
+        std::fprintf(stderr, "\n");
+    }
+}
+
 size_t thread_count() {
     Lock lk(S().m);
     return S().threads.size();
 }
 
 // ---- Threads ---------------------------------------------------------------------------------------------
+
+// GCRECOMP_THREAD_TRACE=1: log OSCreateThread, OSResumeThread and OSSuspendThread with the guest thread, the target and the caller.
+bool thread_trace() {
+    static const bool on = std::getenv("GCRECOMP_THREAD_TRACE") != nullptr;
+    return on;
+}
 
 // OSCreateThread(thread, func, arg, stack_top, stack_size, priority, attr)
 void os_create_thread(PPCContext* ctx, Memory* mem) {
@@ -750,6 +768,7 @@ void os_create_thread(PPCContext* ctx, Memory* mem) {
     mem->write32(addr + thread_off::STACK_END, stack - size);
     if (size >= 4) mem->write32(stack - size, 0xDEADBABE);  // the SDK's stack overflow marker
 
+    if (thread_trace()) std::fprintf(stderr, "[thread] 0x%08X creates 0x%08X entry 0x%08X prio %d lr 0x%08X\n", s.cur->addr, addr, ctx->r[4], prio, ctx->lr);
     auto t = std::make_shared<GThread>();
     t->addr = addr;
     t->func = ctx->r[4];
@@ -829,6 +848,7 @@ void os_join_thread(PPCContext* ctx, Memory* mem) {
 // OSResumeThread(thread): returns the previous suspend count.
 void os_resume_thread(PPCContext* ctx, Memory* mem) {
     Op op(ctx, mem);
+    if (thread_trace()) std::fprintf(stderr, "[thread] 0x%08X resumes 0x%08X (count %d) lr 0x%08X\n", S().cur->addr, ctx->r[3], int32_t(mem->read32(ctx->r[3] + thread_off::SUSPEND_COUNT)), ctx->lr);
     uint32_t a = ctx->r[3];
     int32_t old = (int32_t)mem->read32(a + thread_off::SUSPEND_COUNT);
     GThread* t = find(a);
@@ -843,11 +863,21 @@ void os_resume_thread(PPCContext* ctx, Memory* mem) {
 // OSSuspendThread(thread): returns the previous suspend count.
 void os_suspend_thread(PPCContext* ctx, Memory* mem) {
     Op op(ctx, mem);
+    if (thread_trace()) std::fprintf(stderr, "[thread] 0x%08X suspends 0x%08X lr 0x%08X\n", S().cur->addr, ctx->r[3], ctx->lr);
     uint32_t a = ctx->r[3];
     int32_t old = (int32_t)mem->read32(a + thread_off::SUSPEND_COUNT);
     mem->write32(a + thread_off::SUSPEND_COUNT, (uint32_t)(old + 1));
     ctx->r[3] = (uint32_t)old;
     reschedule(op.lk);
+}
+
+// GCRECOMP_SLEEP_TRACE=0xQUEUE: log every OSSleepThread / OSWakeupThread on that thread queue.
+bool sleep_trace(uint32_t queue) {
+    static const uint32_t q = [] {
+        const char* e = std::getenv("GCRECOMP_SLEEP_TRACE");
+        return e && *e ? uint32_t(std::strtoul(e, nullptr, 0)) : 0u;
+    }();
+    return q && q == queue;
 }
 
 // OSSleepThread(queue)
@@ -865,6 +895,7 @@ void os_sleep_thread(PPCContext* ctx, Memory* mem) {
         caller = frame ? mem->read32(frame + 4) : 0;
     }
     Op op(ctx, mem);
+    if (sleep_trace(queue)) std::fprintf(stderr, "[sleep] thread 0x%08X sleeps on 0x%08X lr 0x%08X irq_depth %d\n", S().cur->addr, queue, ctx->lr, S().irq_depth);
     sleep_on(op.lk, queue);
     if (timed) bench::frames::sleep_hook(queue, caller, from, bench::now_ns());
 }
@@ -872,6 +903,9 @@ void os_sleep_thread(PPCContext* ctx, Memory* mem) {
 // OSWakeupThread(queue): every sleeper of the queue becomes ready.
 void os_wakeup_thread(PPCContext* ctx, Memory* mem) {
     Op op(ctx, mem);
+    if (sleep_trace(ctx->r[3]))
+        std::fprintf(stderr, "[sleep] thread 0x%08X wakes queue 0x%08X (sleepers: 0x%08X) lr 0x%08X irq_depth %d\n", S().cur->addr, ctx->r[3],
+                     mem->read32(ctx->r[3]), ctx->lr, S().irq_depth);
     wake_all(ctx->r[3]);
     reschedule(op.lk);
 }
@@ -1091,21 +1125,22 @@ void os_create_alarm(PPCContext* ctx, Memory* mem) {
     mem->write32(ctx->r[3] + alarm_off::TAG, 0);
 }
 
-// OSSetAlarm(alarm, tick, handler): `tick` (r4:r5) is relative to now.
+// OSSetAlarm(alarm, tick, handler): a 64-bit argument takes an odd-even register pair (EABI), so r4 is skipped:
+// `tick` (r5:r6) is relative to now, the handler is r7.
 void os_set_alarm(PPCContext* ctx, Memory* mem) {
     Op op(ctx, mem);
-    uint64_t tick = reg64(ctx, 4);
+    uint64_t tick = reg64(ctx, 5);
     if ((int64_t)tick < 0) tick = 0;
-    arm_alarm(mem, ctx->r[3], timebase_now() + tick, 0, 0, ctx->r[6]);
+    arm_alarm(mem, ctx->r[3], timebase_now() + tick, 0, 0, ctx->r[7]);
 }
 
-// OSSetPeriodicAlarm(alarm, start, period, handler): `start` (r4:r5) is an absolute time.
+// OSSetPeriodicAlarm(alarm, start, period, handler): `start` (r5:r6) is an absolute time, `period` is r7:r8, the handler r9.
 void os_set_periodic_alarm(PPCContext* ctx, Memory* mem) {
     Op op(ctx, mem);
-    uint64_t start = reg64(ctx, 4), period = reg64(ctx, 6), now = timebase_now();
+    uint64_t start = reg64(ctx, 5), period = reg64(ctx, 7), now = timebase_now();
     uint64_t fire = start;
     if (period && start < now) fire = start + period * ((now - start) / period + 1);
-    arm_alarm(mem, ctx->r[3], fire, period, start, ctx->r[8]);
+    arm_alarm(mem, ctx->r[3], fire, period, start, ctx->r[9]);
 }
 
 void os_cancel_alarm(PPCContext* ctx, Memory* mem) {

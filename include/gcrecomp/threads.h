@@ -79,6 +79,8 @@ void reset();
 
 // Number of guest threads currently known to the scheduler (the main thread included).
 size_t thread_count();
+// Prints every guest thread (state and, for sleepers, where they sleep) to stderr, for a watchdog report.
+void dump_threads();
 
 // ---- Replacements for the SDK functions (arguments in registers, as for any RecompiledFunc) ----------
 // Threads

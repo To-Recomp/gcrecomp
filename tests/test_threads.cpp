@@ -355,7 +355,7 @@ void alarm_wake_q2(PPCContext* c, Memory*) { call(c, sched::os_wakeup_thread, kQ
 
 // The calling thread sleeps for `ms` (an alarm wakes it) while the other threads and alarms run.
 void sleep_ms(PPCContext* c, int ms) {
-    c->r[3] = kAlarm2, c->r[4] = 0, c->r[5] = uint32_t(ms * (hw::TIMEBASE_FREQ_HZ / 1000)), c->r[6] = reg_func(alarm_wake_q2);
+    c->r[3] = kAlarm2, c->r[5] = 0, c->r[6] = uint32_t(ms * (hw::TIMEBASE_FREQ_HZ / 1000)), c->r[7] = reg_func(alarm_wake_q2);
     sched::os_set_alarm(c, &g_mem);
     call(c, sched::os_sleep_thread, kQ2);
 }
@@ -367,9 +367,9 @@ void test_alarm_wakes_sleeper() {
     call(c, sched::os_create_alarm, kAlarm);
     uint64_t ticks = 2 * (hw::TIMEBASE_FREQ_HZ / 1000);  // 2 ms
     auto t0 = std::chrono::steady_clock::now();
-    c->r[3] = kAlarm, c->r[4] = (uint32_t)(ticks >> 32), c->r[5] = (uint32_t)ticks, c->r[6] = reg_func(alarm_wake_q1);
+    c->r[3] = kAlarm, c->r[5] = (uint32_t)(ticks >> 32), c->r[6] = (uint32_t)ticks, c->r[7] = reg_func(alarm_wake_q1);
     sched::os_set_alarm(c, &g_mem);
-    CHECK(g_mem.read32(kAlarm + alarm_off::HANDLER) == c->r[6]);
+    CHECK(g_mem.read32(kAlarm + alarm_off::HANDLER) == c->r[7]);
     LOG("M1");
     call(c, sched::os_sleep_thread, kQ1);  // every thread is blocked: the alarm is what wakes us
     auto elapsed = std::chrono::steady_clock::now() - t0;
@@ -395,7 +395,7 @@ void test_alarm_wakes_thread_which_wakes_main() {
     uint32_t s = create(c, 1, fn_sleeper_q1, 0, 10);
     call(c, sched::os_resume_thread, s);  // higher priority: runs and sleeps
     uint64_t ticks = hw::TIMEBASE_FREQ_HZ / 1000;
-    c->r[3] = kAlarm, c->r[4] = 0, c->r[5] = (uint32_t)ticks, c->r[6] = reg_func(alarm_wake_q1);
+    c->r[3] = kAlarm, c->r[5] = 0, c->r[6] = (uint32_t)ticks, c->r[7] = reg_func(alarm_wake_q1);
     sched::os_set_alarm(c, &g_mem);
     call(c, sched::os_sleep_thread, kQ2);
     LOG("M1");
@@ -418,15 +418,15 @@ void test_alarm_cancel_and_periodic() {
     setup();
     g_alarm_calls = 0;
     PPCContext* c = &g_main_ctx;
-    c->r[3] = kAlarm, c->r[4] = 0, c->r[5] = hw::TIMEBASE_FREQ_HZ / 1000, c->r[6] = reg_func(alarm_count);
+    c->r[3] = kAlarm, c->r[5] = 0, c->r[6] = hw::TIMEBASE_FREQ_HZ / 1000, c->r[7] = reg_func(alarm_count);
     sched::os_set_alarm(c, &g_mem);
     call(c, sched::os_cancel_alarm, kAlarm);
     sleep_ms(c, 5);
     CHECK(g_alarm_calls == 0);
 
     uint64_t now = sched::timebase_now(), period = hw::TIMEBASE_FREQ_HZ / 1000;  // every 1 ms
-    c->r[3] = kAlarm, c->r[4] = (uint32_t)(now >> 32), c->r[5] = (uint32_t)now;
-    c->r[6] = 0, c->r[7] = (uint32_t)period, c->r[8] = reg_func(alarm_count);
+    c->r[3] = kAlarm, c->r[5] = (uint32_t)(now >> 32), c->r[6] = (uint32_t)now;
+    c->r[7] = 0, c->r[8] = (uint32_t)period, c->r[9] = reg_func(alarm_count);
     sched::os_set_periodic_alarm(c, &g_mem);
     sleep_ms(c, 20);
     int calls = g_alarm_calls;
@@ -441,7 +441,7 @@ void test_alarm_waits_for_interrupts() {
     setup();
     g_alarm_calls = 0;
     PPCContext* c = &g_main_ctx;
-    c->r[3] = kAlarm, c->r[4] = 0, c->r[5] = 1, c->r[6] = reg_func(alarm_count);
+    c->r[3] = kAlarm, c->r[5] = 0, c->r[6] = 1, c->r[7] = reg_func(alarm_count);
     sched::os_set_alarm(c, &g_mem);
     CHECK(sched::interrupts_exchange(false) == true);
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -466,7 +466,7 @@ void test_no_time_slicing() {
     PPCContext* c = &g_main_ctx;
     uint32_t e = create(c, 1, fn_log_e, 0, 16);  // same priority as main
     call(c, sched::os_resume_thread, e);
-    c->r[3] = kAlarm, c->r[4] = 0, c->r[5] = hw::TIMEBASE_FREQ_HZ / 1000, c->r[6] = reg_func(alarm_count);
+    c->r[3] = kAlarm, c->r[5] = 0, c->r[6] = hw::TIMEBASE_FREQ_HZ / 1000, c->r[7] = reg_func(alarm_count);
     sched::os_set_alarm(c, &g_mem);
     auto t0 = std::chrono::steady_clock::now();
     while (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(20)) sched::poll(c, &g_mem);
@@ -493,7 +493,7 @@ void test_alarm_interrupts_spinning_thread() {
     PPCContext* c = &g_main_ctx;
     uint32_t h = create(c, 1, fn_sleeper_h, 0, 5);
     call(c, sched::os_resume_thread, h);  // H1, then it sleeps
-    c->r[3] = kAlarm, c->r[4] = 0, c->r[5] = 2 * (hw::TIMEBASE_FREQ_HZ / 1000), c->r[6] = reg_func(alarm_wake_q1);
+    c->r[3] = kAlarm, c->r[5] = 0, c->r[6] = 2 * (hw::TIMEBASE_FREQ_HZ / 1000), c->r[7] = reg_func(alarm_wake_q1);
     sched::os_set_alarm(c, &g_mem);
     auto t0 = std::chrono::steady_clock::now();
     while (g_log.size() < 3 && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2)) sched::poll(c, &g_mem);
@@ -503,7 +503,7 @@ void test_alarm_interrupts_spinning_thread() {
     g_log.clear();
     uint32_t h2 = create(c, 2, fn_sleeper_h, 0, 5);
     call(c, sched::os_resume_thread, h2);
-    c->r[3] = kAlarm, c->r[4] = 0, c->r[5] = hw::TIMEBASE_FREQ_HZ / 1000, c->r[6] = reg_func(alarm_wake_q1);
+    c->r[3] = kAlarm, c->r[5] = 0, c->r[6] = hw::TIMEBASE_FREQ_HZ / 1000, c->r[7] = reg_func(alarm_wake_q1);
     sched::os_set_alarm(c, &g_mem);
     sched::interrupts_exchange(false);
     t0 = std::chrono::steady_clock::now();
@@ -519,7 +519,7 @@ void test_alarm_interrupts_memory_loop() {
     g_alarm_calls = 0;
     PPCContext* c = &g_main_ctx;
     call(c, sched::os_get_current_thread);  // the first call makes the main thread a guest thread
-    c->r[3] = kAlarm, c->r[4] = 0, c->r[5] = hw::TIMEBASE_FREQ_HZ / 1000, c->r[6] = reg_func(alarm_count);
+    c->r[3] = kAlarm, c->r[5] = 0, c->r[6] = hw::TIMEBASE_FREQ_HZ / 1000, c->r[7] = reg_func(alarm_count);
     sched::os_set_alarm(c, &g_mem);
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
     uint32_t sink = 0;
@@ -528,7 +528,7 @@ void test_alarm_interrupts_memory_loop() {
     CHECK(sink == 0);
     // With interrupts disabled the same loop is not interrupted.
     g_alarm_calls = 0;
-    c->r[3] = kAlarm, c->r[4] = 0, c->r[5] = hw::TIMEBASE_FREQ_HZ / 1000, c->r[6] = reg_func(alarm_count);
+    c->r[3] = kAlarm, c->r[5] = 0, c->r[6] = hw::TIMEBASE_FREQ_HZ / 1000, c->r[7] = reg_func(alarm_count);
     sched::os_set_alarm(c, &g_mem);
     sched::interrupts_exchange(false);
     std::this_thread::sleep_for(std::chrono::milliseconds(2));

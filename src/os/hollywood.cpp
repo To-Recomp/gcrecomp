@@ -170,8 +170,13 @@ bool ipc_deliver(PPCContext* ctx, Memory* mem) {
     const bool was_enabled = sched::interrupts_exchange(false);
     ctx->r[3] = uint32_t(s.os_interrupt);
     ctx->r[4] = mem->read32(0x800000D4);  // the interrupted context (OSGetCurrentContext)
-    if (trace()) std::fprintf(stderr, "[ipc] interrupt -> handler 0x%08X\n", handler);
+    if (trace()) {
+        const uint32_t req = s.arm_msg;
+        std::fprintf(stderr, "[ipc] interrupt -> handler 0x%08X (reply %08X, cb %08X arg %08X, y1 %d y2 %d)\n", handler, req,
+                     mem->read32(req + 0x20), mem->read32(req + 0x24), int(s.y1), int(s.y2));
+    }
     g_func_table.call(handler, ctx, mem);
+    if (trace()) std::fprintf(stderr, "[ipc] handler returned\n");
     *ctx = saved;
     sched::interrupts_exchange(was_enabled);
     std::lock_guard<std::mutex> lk(s.mu);
