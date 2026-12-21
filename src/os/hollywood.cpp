@@ -181,6 +181,7 @@ bool ipc_deliver(PPCContext* ctx, Memory* mem) {
 }
 
 void ipc_poll(PPCContext* ctx, Memory* mem) {
+    if (std::getenv("GCRECOMP_IPC_NOPOLL")) return;
     if (!sched::interrupts_enabled()) return;
     ipc_deliver(ctx, mem);
 }

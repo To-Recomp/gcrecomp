@@ -137,7 +137,7 @@ public:
             case 0x71: {  // Read: size in bytes, offset in words
                 const uint32_t size = be32(in + 4);
                 const uint64_t off = uint64_t(be32(in + 8)) << 2;
-                if (std::getenv("GCRECOMP_IOS_TRACE")) std::fprintf(stderr, "[di] read 0x%X bytes at 0x%llX\n", size, (unsigned long long)off);
+                if (std::getenv("GCRECOMP_IOS_TRACE")) std::fprintf(stderr, "[di] read 0x%X bytes at 0x%llX into 0x%08X (out_len 0x%X)\n", size, (unsigned long long)off, r.out_ptr, r.out_len);
                 if (size > r.out_len) return kDiError;
                 std::vector<uint8_t> buf(size);
                 disc().read(off, buf.data(), size);
