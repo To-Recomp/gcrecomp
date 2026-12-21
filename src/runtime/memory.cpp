@@ -249,7 +249,9 @@ uint8_t* Memory::translate_impl(uint32_t addr, bool count) {
     static uint32_t bad_count = 0;
     if (bad_count < 10) {
         bad_count++;
-        fprintf(stderr, "[Memory] Bad address: 0x%08X (occurrence #%u)\n", addr, bad_count);
+        fprintf(stderr, "[Memory] Bad address: 0x%08X (occurrence #%u) LR=0x%08X", addr, bad_count, g_ctx.lr);
+        print_call_chain(stderr);
+        fprintf(stderr, "\n");
     }
     return ram; // Don't crash, return base (will produce wrong results but won't segfault)
 }
