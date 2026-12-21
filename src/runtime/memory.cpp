@@ -245,6 +245,11 @@ uint8_t* Memory::translate_impl(uint32_t addr, bool count) {
     if (addr >= HW_REG_BASE && addr < HW_REG_BASE + HW_REG_SIZE) {
         return hw_regs + (addr - HW_REG_BASE);
     }
+    // The locked cache, used as a 16 KB scratchpad: 0xE0000000 - 0xE0003FFF
+    if ((addr & 0xFFFFC000u) == 0xE0000000u) {
+        static uint8_t locked_cache[0x4000];
+        return locked_cache + (addr & 0x3FFFu);
+    }
     // Out of range - rate-limit warnings
     static uint32_t bad_count = 0;
     if (bad_count < 10) {

@@ -46,6 +46,7 @@ if(GCRECOMP_BUILD_RUNTIME)
     add_library(gcrecomp_runtime STATIC
         src/runtime/ppc_context.cpp
         src/runtime/memory.cpp
+        src/runtime/spr.cpp
         src/runtime/func_table.cpp
         src/runtime/rel_modules.cpp
         src/runtime/diagnostics.cpp
@@ -294,6 +295,9 @@ if(GCRECOMP_BUILD_TESTS AND GCRECOMP_BUILD_RUNTIME)
     add_executable(memory_stamp_test tests/memory_stamp_test.cpp)
     target_link_libraries(memory_stamp_test PRIVATE gcrecomp_runtime)
     add_test(NAME memory_stamp COMMAND memory_stamp_test)
+    add_executable(spr_test tests/spr_test.cpp)
+    target_link_libraries(spr_test PRIVATE gcrecomp_runtime)
+    add_test(NAME spr COMMAND spr_test)
     add_executable(memory_mem2_test tests/memory_mem2_test.cpp)
     target_link_libraries(memory_mem2_test PRIVATE gcrecomp_runtime)
     add_test(NAME memory_mem2 COMMAND memory_mem2_test)

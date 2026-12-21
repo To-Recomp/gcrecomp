@@ -826,6 +826,10 @@ void register_os_functions();
 // "DVDOpen", "memcpy"). Returns nullptr if the name is not a known OS
 // function. Used by the DOL/symbol-map loader to bind addresses.
 RecompiledFunc lookup_os_func(const char* name);
+
+// The hardware SPRs HID2 (920), WPAR (921), DMA_U (922), DMA_L (923): where the recompiler emits mfspr / mtspr of them.
+uint32_t ppc_mfspr(PPCContext* ctx, Memory* mem, uint32_t spr);
+void ppc_mtspr(PPCContext* ctx, Memory* mem, uint32_t spr, uint32_t value);
 // A game's own native replacement for a function the symbol map names (docs/ARCHITECTURE.md): consulted before the runtime's tables, so the game
 // project can serve a routine of its own (a decompressor, say) the way the runtime serves the SDK's. Call it before the first call of the function.
 void register_game_hle(const char* name, RecompiledFunc func);
