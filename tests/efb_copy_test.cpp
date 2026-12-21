@@ -89,11 +89,11 @@ int main() {
         return uint8_t((px[c] >> 4) * 255 / 15);
     });
     roundtrip("IA8", 3, gx::GX_TF_IA8, false, [](const uint8_t* px, int c) { return c == 3 ? px[3] : px[0]; });
-    roundtrip("I8", 1, gx::GX_TF_I8, false, [](const uint8_t* px, int c) -> uint8_t { return c == 3 ? 255 : px[0]; });
+    roundtrip("I8", 1, gx::GX_TF_I8, false, [](const uint8_t* px, int c) -> uint8_t { return px[0]; });  // alpha is the intensity too
     roundtrip("IA4", 2, gx::GX_TF_IA4, false, [](const uint8_t* px, int c) -> uint8_t {
         return uint8_t((c == 3 ? px[3] >> 4 : px[0] >> 4) * 17);
     });
-    roundtrip("I4", 0, gx::GX_TF_I4, false, [](const uint8_t* px, int c) -> uint8_t { return c == 3 ? 255 : uint8_t((px[0] >> 4) * 17); });
+    roundtrip("I4", 0, gx::GX_TF_I4, false, [](const uint8_t* px, int c) -> uint8_t { return uint8_t((px[0] >> 4) * 17); });  // alpha is the intensity too
 
     // Intensity copies use luma: white stays white, black stays black (studio swing: 16 to 235).
     {

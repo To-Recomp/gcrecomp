@@ -73,7 +73,7 @@ std::vector<uint8_t> decode_texture(const uint8_t* src, uint32_t width, uint32_t
                                 rgba[idx + 0] = val;
                                 rgba[idx + 1] = val;
                                 rgba[idx + 2] = val;
-                                rgba[idx + 3] = 0xFF;
+                                rgba[idx + 3] = val;  // intensity formats fill alpha with the intensity too
                             }
                         }
                     }
@@ -102,7 +102,7 @@ std::vector<uint8_t> decode_texture(const uint8_t* src, uint32_t width, uint32_t
                             rgba[idx + 0] = val;
                             rgba[idx + 1] = val;
                             rgba[idx + 2] = val;
-                            rgba[idx + 3] = 0xFF;
+                            rgba[idx + 3] = val;  // intensity formats fill alpha with the intensity too
                         }
                     }
                 }
