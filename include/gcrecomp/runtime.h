@@ -89,6 +89,11 @@ struct GameConfig {
     //   - Wii MEM1:  24 MB (0x01800000) — Wii backward-compat mode
     uint32_t ram_size = 24 * 1024 * 1024;
 
+    // Wii: size of MEM2 (hw::WII_MEM2_SIZE, 64 MB). Non-zero makes init_low_memory() write the Wii's low memory (MEM2
+    // arena, IOS heap, console type, Broadway/Hollywood clocks) and `ram_size` is MEM1. 0 = GameCube. The same value
+    // goes to runtime_init(), which allocates MEM2.
+    uint32_t mem2_size = 0;
+
     // Console type written to OS_CONSOLE_TYPE in low memory.
     // Affects how the game initializes video, I/O, and debug output.
     // Common values (from gc_hw.h):
@@ -262,9 +267,22 @@ struct Memory {
     // continues to compile. For runtime-configured sizes, use the ram_size field.
     static constexpr uint32_t MAIN_RAM_SIZE    = DEFAULT_RAM_SIZE;
 
-    // Actual RAM size and derived end address (set by init())
+    // Wii: MEM2 follows the Wii's own physical map. MEM1 is at physical 0, MEM2 at physical 0x10000000, so the host buffer
+    // holds both at those offsets: cached 0x80000000 + off (MEM2 at 0x90000000), uncached 0xC0000000 + off (MEM2 at
+    // 0xD0000000), physical off. The buffer is one calloc'd span, so the pages between the two blocks are never touched
+    // and cost nothing; a guest access there is not caught on the inline path (it is on the slow path, `ram_valid`).
+    static constexpr uint32_t MEM2_OFFSET      = 0x10000000;
+    static constexpr uint32_t MEM2_BASE        = MAIN_RAM_BASE + MEM2_OFFSET;
+    static constexpr uint32_t UNCACHED_MEM2_BASE = UNCACHED_BASE + MEM2_OFFSET;
+
+    // Actual RAM size and derived end address (set by init()). `ram_size` is the size of the host span: for a console
+    // with MEM2 it runs up to the end of MEM2 (MEM2_OFFSET + mem2_size), not just MEM1 plus MEM2.
     uint32_t ram_size = DEFAULT_RAM_SIZE;
     uint32_t ram_end  = MAIN_RAM_BASE + DEFAULT_RAM_SIZE;
+    uint32_t mem1_size = DEFAULT_RAM_SIZE;  // MEM1 (or the only RAM of a GameCube)
+    uint32_t mem2_size = 0;                 // 0 on a GameCube
+    // True when `off` (a physical offset) is backed by MEM1 or MEM2.
+    bool ram_valid(uint32_t off) const { return off < mem1_size || (off >= MEM2_OFFSET && off < ram_size); }
 
     // Host-side backing buffer for emulated RAM
     uint8_t* ram = nullptr;
@@ -272,8 +290,8 @@ struct Memory {
     alignas(8) uint8_t hw_regs[HW_REG_SIZE] = {};
 
     // Allocate the backing buffer. Defaults to 24 MB (standard GameCube).
-    // Pass a larger size for Triforce (48 MB) or other variants.
-    bool init(uint32_t size = DEFAULT_RAM_SIZE);
+    // Pass a larger size for Triforce (48 MB) or other variants. `mem2` (Wii: 64 MB) adds a second block at MEM2_BASE.
+    bool init(uint32_t size = DEFAULT_RAM_SIZE, uint32_t mem2 = 0);
     // Free the backing buffer.
     void shutdown();
 
@@ -769,7 +787,8 @@ void trace_dump_summary();
 // Initialize the runtime: allocate memory, reset CPU state, set up OS
 // low-memory globals, and register OS HLE function replacements.
 // Returns false on failure (e.g. memory allocation failed).
-bool runtime_init();
+// `mem2_size`: 0 for a GameCube, hw::WII_MEM2_SIZE for a Wii (adds MEM2 at 0x90000000, see Memory).
+bool runtime_init(uint32_t mem2_size = 0);
 
 // Shut down the runtime: free emulated memory.
 void runtime_shutdown();

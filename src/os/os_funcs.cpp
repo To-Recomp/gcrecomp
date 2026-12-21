@@ -1086,8 +1086,9 @@ void init_low_memory(Memory* mem, const GameConfig& config) {
     mem->write32(hw::OS_SIMULATED_MEM_SIZE, config.ram_size);
 
     // Clock speeds (the game reads these for timing calculations)
-    mem->write32(hw::OS_BUS_CLOCK, hw::BUS_CLOCK_HZ);
-    mem->write32(hw::OS_CPU_CLOCK, hw::CPU_CLOCK_HZ);
+    const bool wii = config.mem2_size != 0;
+    mem->write32(hw::OS_BUS_CLOCK, wii ? hw::WII_BUS_CLOCK_HZ : hw::BUS_CLOCK_HZ);
+    mem->write32(hw::OS_CPU_CLOCK, wii ? hw::WII_CPU_CLOCK_HZ : hw::CPU_CLOCK_HZ);
 
     // Arena bounds (initial -- the game's OSInit will adjust these). The high bound is where the FST starts, as on a
     // console; GCRECOMP_ARENA_HI=0xADDR overrides it (experiments, docs/DEBUGGING.md).
@@ -1142,12 +1143,29 @@ void init_low_memory(Memory* mem, const GameConfig& config) {
     // RAM end (use configured size, not hardcoded MEM1_SIZE)
     mem->write32(hw::OS_RAM_END, hw::MEM1_BASE + config.ram_size);
 
+    if (wii) {
+        // What the IOS leaves for a title: MEM1 and MEM2 sizes and arenas, the IOS's own heap at the top of MEM2.
+        mem->write32(hw::WII_MEM1_SIZE_INFO, config.ram_size);
+        mem->write32(hw::WII_MEM1_SIM_SIZE, config.ram_size);
+        mem->write32(hw::WII_MEM1_ARENA_LO, 0);
+        mem->write32(hw::WII_MEM1_ARENA_HI, arena_hi);
+        mem->write32(hw::WII_MEM2_SIZE_INFO, config.mem2_size);
+        mem->write32(hw::WII_MEM2_SIM_SIZE, config.mem2_size);
+        mem->write32(hw::WII_MEM2_END, hw::WII_MEM2_USABLE_END);
+        mem->write32(hw::WII_MEM2_ARENA_LO, hw::WII_MEM2_ARENA_DEFAULT_LO);
+        mem->write32(hw::WII_MEM2_ARENA_HI, hw::WII_MEM2_ARENA_DEFAULT_HI);
+        mem->write32(hw::WII_IOS_HEAP_LO, hw::WII_MEM2_ARENA_DEFAULT_HI);
+        mem->write32(hw::WII_IOS_HEAP_HI, hw::WII_MEM2_USABLE_END);
+        mem->write32(hw::WII_HOLLYWOOD_VERSION, 0x11);
+        mem->write32(hw::WII_IOS_VERSION, 0x0009001F);
+    }
+
     printf("[OS] Low memory initialized.\n");
     printf("[OS]   Game ID:     %s\n", id_str);
     printf("[OS]   Console:     0x%08X\n", config.console_type);
     printf("[OS]   RAM:         %u MB\n", config.ram_size / (1024 * 1024));
-    printf("[OS]   Bus clock:   %u MHz\n", hw::BUS_CLOCK_HZ / 1000000);
-    printf("[OS]   CPU clock:   %u MHz\n", hw::CPU_CLOCK_HZ / 1000000);
+    printf("[OS]   Bus clock:   %u MHz\n", mem->read32(hw::OS_BUS_CLOCK) / 1000000);
+    printf("[OS]   CPU clock:   %u MHz\n", mem->read32(hw::OS_CPU_CLOCK) / 1000000);
     printf("[OS]   Arena:       0x%08X - 0x%08X\n",
            mem->read32(hw::OS_ARENA_LO), mem->read32(hw::OS_ARENA_HI));
 }

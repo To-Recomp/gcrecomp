@@ -299,17 +299,17 @@ void FuncTable::call(uint32_t gc_addr, PPCContext* ctx, Memory* mem) const {
     }
 }
 
-bool runtime_init() {
+bool runtime_init(uint32_t mem2_size) {
     printf("[Runtime] Initializing...\n");
 
     // Initialize memory
-    if (!g_mem.init()) return false;
+    if (!g_mem.init(Memory::DEFAULT_RAM_SIZE, mem2_size)) return false;
 
     // Initialize CPU context
     g_ctx.reset();
 
     // Set initial stack pointer (top of main RAM minus space for OS data)
-    g_ctx.r[1] = Memory::MAIN_RAM_BASE + g_mem.ram_size - 0x100;
+    g_ctx.r[1] = Memory::MAIN_RAM_BASE + g_mem.mem1_size - 0x100;
     // r2 = small data area (SDA2) base -- will be set by DOL loader
     // r13 = small data area (SDA) base -- will be set by DOL loader
 

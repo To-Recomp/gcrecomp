@@ -48,7 +48,7 @@ static inline bool is_dsp_reg(uint32_t addr) {
     return addr - DspInterface::kBase < DspInterface::kSize;
 }
 
-static constexpr uint32_t kPhysMask = 0x03FFFFFF;  // cached and uncached mirrors of the same RAM compare equal
+static constexpr uint32_t kPhysMask = 0x1FFFFFFF;  // cached and uncached mirrors of the same RAM compare equal
 
 // GCRECOMP_WATCH=0xADDR:LEN[,0xADDR:LEN...]; GCRECOMP_WATCH_MAX=N limits the lines printed (default 64).
 static void parse_watch(Memory& m) {
@@ -107,8 +107,10 @@ void Memory::watch_hit(uint32_t addr, uint32_t len, uint64_t value) {
     std::fprintf(stderr, "\n");
 }
 
-bool Memory::init(uint32_t size) {
-    ram_size = size;
+bool Memory::init(uint32_t size, uint32_t mem2) {
+    mem1_size = size;
+    mem2_size = mem2;
+    ram_size = mem2 ? MEM2_OFFSET + mem2 : size;
     ram_end = MAIN_RAM_BASE + ram_size;
 
     free(page_stamp);
@@ -118,7 +120,8 @@ bool Memory::init(uint32_t size) {
         fprintf(stderr, "[Memory] Failed to allocate %u MB\n", ram_size / (1024 * 1024));
         return false;
     }
-    printf("[Memory] Allocated %u MB main RAM\n", ram_size / (1024 * 1024));
+    if (mem2) printf("[Memory] Allocated %u MB MEM1 + %u MB MEM2\n", mem1_size / (1024 * 1024), mem2_size / (1024 * 1024));
+    else printf("[Memory] Allocated %u MB main RAM\n", ram_size / (1024 * 1024));
     parse_watch(*this);
     return true;
 }
@@ -134,9 +137,9 @@ void Memory::shutdown() {
 
 // Maps a guest address of RAM (cached, uncached or physical) to its offset; false when it is not RAM.
 static bool ram_offset(const Memory& m, uint32_t addr, uint32_t& off) {
-    if (addr >= Memory::MAIN_RAM_BASE && addr < m.ram_end) off = addr - Memory::MAIN_RAM_BASE;
-    else if (addr >= Memory::UNCACHED_BASE && addr - Memory::UNCACHED_BASE < m.ram_size) off = addr - Memory::UNCACHED_BASE;
-    else if (addr < m.ram_size) off = addr;
+    if (addr >= Memory::MAIN_RAM_BASE && m.ram_valid(addr - Memory::MAIN_RAM_BASE)) off = addr - Memory::MAIN_RAM_BASE;
+    else if (addr >= Memory::UNCACHED_BASE && m.ram_valid(addr - Memory::UNCACHED_BASE)) off = addr - Memory::UNCACHED_BASE;
+    else if (m.ram_valid(addr)) off = addr;
     else return false;
     return true;
 }
@@ -213,20 +216,20 @@ uint8_t* Memory::translate_impl(uint32_t addr, bool count) {
     if (count) tick(addr);
     if (guard_count.load(std::memory_order_relaxed)) {
         // Any of the RAM mirrors: one byte at the address (a host pointer's reader may read on, which the hook cannot know).
-        if (addr >= MAIN_RAM_BASE && addr < ram_end) guard_read_slow(addr - MAIN_RAM_BASE, 1);
-        else if (addr >= UNCACHED_BASE && addr < UNCACHED_BASE + ram_size) guard_read_slow(addr - UNCACHED_BASE, 1);
-        else if (addr < ram_size) guard_read_slow(addr, 1);
+        if (addr >= MAIN_RAM_BASE && ram_valid(addr - MAIN_RAM_BASE)) guard_read_slow(addr - MAIN_RAM_BASE, 1);
+        else if (addr >= UNCACHED_BASE && ram_valid(addr - UNCACHED_BASE)) guard_read_slow(addr - UNCACHED_BASE, 1);
+        else if (ram_valid(addr)) guard_read_slow(addr, 1);
     }
     // Cached region: 0x80000000 - 0x80000000+ram_size
-    if (addr >= MAIN_RAM_BASE && addr < ram_end) {
+    if (addr >= MAIN_RAM_BASE && ram_valid(addr - MAIN_RAM_BASE)) {
         return ram + (addr - MAIN_RAM_BASE);
     }
-    // Uncached region: 0xC0000000 - 0xC0000000+ram_size (same physical memory)
-    if (addr >= UNCACHED_BASE && addr < UNCACHED_BASE + ram_size) {
+    // Uncached region: 0xC0000000 + the physical offset (same memory; MEM2 at 0xD0000000)
+    if (addr >= UNCACHED_BASE && ram_valid(addr - UNCACHED_BASE)) {
         return ram + (addr - UNCACHED_BASE);
     }
-    // Physical address: 0x00000000 - ram_size (some init code uses physical addrs)
-    if (addr < ram_size) {
+    // Physical address: MEM1 at 0, MEM2 at 0x10000000 (some init code uses physical addrs)
+    if (ram_valid(addr)) {
         return ram + addr;
     }
     // Hardware registers: 0xCC000000 - 0xCC00FFFF
