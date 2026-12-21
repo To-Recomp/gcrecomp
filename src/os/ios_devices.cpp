@@ -6,7 +6,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <chrono>
 #include <fstream>
+#include <thread>
 #include <map>
 #include <mutex>
 #include <string>
@@ -139,6 +141,10 @@ public:
                 const uint64_t off = uint64_t(be32(in + 8)) << 2;
                 if (std::getenv("GCRECOMP_IOS_TRACE")) std::fprintf(stderr, "[di] read 0x%X bytes at 0x%llX into 0x%08X (out_len 0x%X)\n", size, (unsigned long long)off, r.out_ptr, r.out_len);
                 if (size > r.out_len) return kDiError;
+                // GCRECOMP_DI_LATENCY_MS=N: every read takes N ms (the drive is not instant; a game that races its loader thread
+                // against the drawing sees the real ordering).
+                if (const char* lat = std::getenv("GCRECOMP_DI_LATENCY_MS"))
+                    std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(lat)));
                 std::vector<uint8_t> buf(size);
                 if (!std::getenv("GCRECOMP_DI_ZERO")) disc().read(off, buf.data(), size);
                 for (uint32_t i = 0; i < size; ++i) g_mem.write8(r.out_ptr + i, buf[i]);
