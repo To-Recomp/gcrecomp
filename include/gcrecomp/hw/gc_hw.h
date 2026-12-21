@@ -187,8 +187,11 @@ constexpr uint32_t WII_IOS_HEAP_HI     = 0x80003134;
 constexpr uint32_t WII_HOLLYWOOD_VERSION = 0x80003138;
 constexpr uint32_t WII_IOS_VERSION     = 0x80003140; // IOS number << 16 | revision
 constexpr uint32_t WII_MEM2_ARENA_DEFAULT_LO = 0x90002000;
-constexpr uint32_t WII_MEM2_ARENA_DEFAULT_HI = 0x933E0000;
-constexpr uint32_t WII_MEM2_USABLE_END = 0x93400000;
+// The arena ends at 0x93600000 and the IOS heap (the IPC buffers, 128 KB) follows it. A console is commonly described with the arena ending at
+// 0x933E0000, but RT4J (Japan) sizes its last MEM2 heap from the arena and needs 5 MB there for a 3.7 MB font plus what is allocated
+// before it, which that does not give (docs/platforms.md of tosdnw-recomp). Nothing in the games read so far depends on the exact value.
+constexpr uint32_t WII_MEM2_ARENA_DEFAULT_HI = 0x93600000;
+constexpr uint32_t WII_MEM2_USABLE_END = 0x93620000;
 
 // =============================================================================
 // BP (Blitting Processor) Register Addresses

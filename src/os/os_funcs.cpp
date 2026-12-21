@@ -1154,14 +1154,16 @@ void init_low_memory(Memory* mem, const GameConfig& config) {
         mem->write32(hw::WII_MEM1_ARENA_HI, arena_hi);
         mem->write32(hw::WII_MEM2_SIZE_INFO, config.mem2_size);
         mem->write32(hw::WII_MEM2_SIM_SIZE, config.mem2_size);
-        mem->write32(hw::WII_MEM2_END, hw::WII_MEM2_USABLE_END);
-        // GCRECOMP_MEM2_ARENA_HI=0xADDR: where the MEM2 arena ends (experiments: a game that sizes a heap from it).
+        // GCRECOMP_MEM2_ARENA_HI=0xADDR: where the MEM2 arena ends; the IOS heap (IPC buffers, 128 KB) follows it and the usable MEM2 ends
+        // after that. 
         uint32_t mem2_hi = hw::WII_MEM2_ARENA_DEFAULT_HI;
         if (const char* e = std::getenv("GCRECOMP_MEM2_ARENA_HI"); e && *e) mem2_hi = (uint32_t)std::strtoul(e, nullptr, 0);
+        const uint32_t mem2_end = mem2_hi + (hw::WII_MEM2_USABLE_END - hw::WII_MEM2_ARENA_DEFAULT_HI);
+        mem->write32(hw::WII_MEM2_END, mem2_end);
         mem->write32(hw::WII_MEM2_ARENA_LO, hw::WII_MEM2_ARENA_DEFAULT_LO);
         mem->write32(hw::WII_MEM2_ARENA_HI, mem2_hi);
-        mem->write32(hw::WII_IOS_HEAP_LO, hw::WII_MEM2_ARENA_DEFAULT_HI);
-        mem->write32(hw::WII_IOS_HEAP_HI, hw::WII_MEM2_USABLE_END);
+        mem->write32(hw::WII_IOS_HEAP_LO, mem2_hi);
+        mem->write32(hw::WII_IOS_HEAP_HI, mem2_end);
         mem->write32(hw::WII_HOLLYWOOD_VERSION, 0x11);
         mem->write32(hw::WII_IOS_VERSION, 0x0009001F);
     }

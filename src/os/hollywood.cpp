@@ -133,6 +133,11 @@ void write(uint32_t addr, uint32_t value, uint32_t size) {
             if (value & kX1) {
                 const uint32_t request = s.ppc_msg;
                 lk.unlock();
+                if (trace()) {
+                    Memory& m = g_mem;
+                    std::fprintf(stderr, "[ipc] request %08X: cmd %u fd %d ioctl 0x%X cb %08X arg %08X\n", request, m.read32(request), int32_t(m.read32(request + 8)), m.read32(request + 12),
+                                 m.read32(request + 0x20), m.read32(request + 0x24));
+                }
                 ios::execute(request);  // touches guest memory and the reply queue, never these registers
                 lk.lock();
                 s.y2 = true;  // the request was taken

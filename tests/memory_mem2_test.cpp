@@ -69,7 +69,7 @@ int main() {
     init_low_memory(&g_mem, config);
     CHECK(g_mem.read32(hw::OS_PHYSICAL_MEM_SIZE) == hw::MEM1_SIZE);
     CHECK(g_mem.read32(hw::WII_MEM2_SIZE_INFO) == hw::WII_MEM2_SIZE);
-    CHECK(g_mem.read32(hw::WII_MEM2_ARENA_LO) == 0x90002000 && g_mem.read32(hw::WII_MEM2_ARENA_HI) == 0x933E0000);
+    CHECK(g_mem.read32(hw::WII_MEM2_ARENA_LO) == 0x90002000 && g_mem.read32(hw::WII_MEM2_ARENA_HI) == hw::WII_MEM2_ARENA_DEFAULT_HI);
     CHECK(g_mem.read32(hw::WII_IOS_HEAP_LO) == g_mem.read32(hw::WII_MEM2_ARENA_HI));
     CHECK(g_mem.read32(hw::OS_CPU_CLOCK) == hw::WII_CPU_CLOCK_HZ && g_mem.read32(hw::OS_BUS_CLOCK) == hw::WII_BUS_CLOCK_HZ);
     CHECK(g_mem.read32(hw::OS_ARENA_HI) == ((0x80000000u + hw::MEM1_SIZE - 0x20000) & ~31u));  // MEM1's arena stops under the FST
