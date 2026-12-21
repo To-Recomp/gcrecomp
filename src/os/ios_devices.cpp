@@ -67,6 +67,8 @@ public:
         return true;
     }
 
+    const std::vector<uint8_t>& bi2() const { return bi2_; }
+    const std::vector<uint8_t>& fst() const { return fst_; }
     // The 0x20 bytes of the disc header the game reads as its disc ID.
     const std::vector<uint8_t>& boot() const { return boot_; }
 
@@ -135,6 +137,7 @@ public:
             case 0x71: {  // Read: size in bytes, offset in words
                 const uint32_t size = be32(in + 4);
                 const uint64_t off = uint64_t(be32(in + 8)) << 2;
+                if (std::getenv("GCRECOMP_IOS_TRACE")) std::fprintf(stderr, "[di] read 0x%X bytes at 0x%llX\n", size, (unsigned long long)off);
                 if (size > r.out_len) return kDiError;
                 std::vector<uint8_t> buf(size);
                 disc().read(off, buf.data(), size);
@@ -451,6 +454,27 @@ private:
 };
 
 }  // namespace
+
+bool install_boot_data(Memory* mem) {
+    constexpr uint32_t hw_wii_mem1_arena_hi = 0x80003110;  // hw::WII_MEM1_ARENA_HI
+    if (!g_disc_ok) return false;
+    constexpr uint32_t kBi2 = 0x817FE000;
+    const auto& bi2 = disc().bi2();
+    const auto& fst = disc().fst();
+    for (size_t i = 0; i < bi2.size() && i < 0x2000; ++i) mem->write8(kBi2 + uint32_t(i), bi2[i]);
+    // The size the disc header allows for the FST (boot.bin 0x42C) may exceed the table: keep room for it.
+    const uint32_t max_len = std::max<uint32_t>(be32(disc().boot().data() + 0x42C), uint32_t(fst.size()));
+    const uint32_t fst_addr = (kBi2 - max_len) & ~31u;
+    for (size_t i = 0; i < fst.size(); ++i) mem->write8(fst_addr + uint32_t(i), fst[i]);
+    mem->mark_written(fst_addr, uint32_t(fst.size()));
+    mem->write32(0x800000F4, kBi2);
+    mem->write32(0x80000038, fst_addr);
+    mem->write32(0x8000003C, max_len);
+    mem->write32(0x80000034, fst_addr);   // OS_ARENA_HI
+    mem->write32(hw_wii_mem1_arena_hi, fst_addr);
+    mem->write32(0x800000EC, kBi2);       // end of RAM the OS may use
+    return true;
+}
 
 void register_default_devices(const std::string& game_dir, const std::string& nand_dir) {
     g_nand = nand_dir;

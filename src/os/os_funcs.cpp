@@ -1149,6 +1149,7 @@ void init_low_memory(Memory* mem, const GameConfig& config) {
         // What the IOS leaves for a title: MEM1 and MEM2 sizes and arenas, the IOS's own heap at the top of MEM2.
         mem->write32(hw::WII_MEM1_SIZE_INFO, config.ram_size);
         mem->write32(hw::WII_MEM1_SIM_SIZE, config.ram_size);
+        mem->write32(hw::WII_MEM1_END, hw::MEM1_BASE + config.ram_size);
         mem->write32(hw::WII_MEM1_ARENA_LO, 0);
         mem->write32(hw::WII_MEM1_ARENA_HI, arena_hi);
         mem->write32(hw::WII_MEM2_SIZE_INFO, config.mem2_size);

@@ -95,6 +95,12 @@ bool reply_pending();
 // `nand_dir` is the host folder standing for the console's NAND (/title, /shared1, /tmp ...), created on demand.
 void register_default_devices(const std::string& game_dir, const std::string& nand_dir);
 
+// What the apploader leaves in MEM1 for the game: bi2.bin at 0x817FE000, the file system table just below it (32-byte aligned),
+// the pointers to both in low memory (0x800000F4 BI2, 0x80000038 FST, 0x8000003C FST size) and the MEM1 arena's high bound at
+// the FST. Needs register_default_devices() first (it reads the disc's sys/ folder). The game's own DVD code then walks the FST in
+// memory and reads the data through /dev/di, so no DVD function needs a replacement.
+bool install_boot_data(Memory* mem);
+
 // Test hook: forget every request, fd and queued reply (the devices registered stay).
 void reset();
 
