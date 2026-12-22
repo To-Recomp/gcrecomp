@@ -4,6 +4,8 @@
 #include "gcrecomp/audio/audio_interface.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 
 namespace gcrecomp::audio {
 
@@ -81,6 +83,8 @@ unsigned AudioInterface::poll() {
         } else {
             sink_.submit(scratch_.data(), frames);
         }
+        static const bool blocklog = std::getenv("GCRECOMP_AI_BLOCKLOG") != nullptr;
+        if (blocklog) std::fprintf(stderr, "[blk] %llu %08X %zu q=%zu\n", (unsigned long long)blocks_, address_, frames, sink_.queued_frames());
         ++blocks_;
         ++stats_.blocks;
         stats_.frames += frames;

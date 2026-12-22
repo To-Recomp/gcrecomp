@@ -3,7 +3,7 @@
 """Check a captured or dumped WAV against a reference track, sample for sample.
 
 Usage: tools/audio-match.py capture.wav reference.(wav|thp|mp4|...) [--window 1.0] [--search 0.25]
-                            [--min-corr 0.98] [--require-match 0.9]
+                            [--min-corr 0.98] [--from S] [--to S] [--require-match 0.9]
 
 The reference is decoded by ffmpeg to the capture's sample rate and channel count (any file ffmpeg reads: the game's own
 movie, a track decoded by another emulator). The capture starts at an unknown moment of it, so the tool finds the
@@ -67,17 +67,22 @@ def main():
     ap.add_argument("--search", type=float, default=0.25, help="seconds the shift may move between windows")
     ap.add_argument("--min-corr", type=float, default=0.98)
     ap.add_argument("--silence", type=float, default=50.0, help="windows with a smaller RMS are skipped")
+    ap.add_argument("--from", dest="t_from", type=float, default=0.0, help="ignore the capture before this second")
+    ap.add_argument("--to", dest="t_to", type=float, default=None, help="ignore the capture after this second")
     ap.add_argument("--require-match", type=float, default=None)
     a = ap.parse_args()
 
     rate, cap = load_wav(a.capture)
     ref = decode_reference(a.reference, rate, cap.shape[1])
     cap, ref = cap[:, 0], ref[:, 0]
+    cap = cap[: int(a.t_to * rate)] if a.t_to else cap
+    cap_offset = int(a.t_from * rate)
+    cap = np.concatenate((np.zeros(cap_offset), cap[cap_offset:]))  # keeps the times of the original capture
     win = int(a.window * rate)
     search = int(a.search * rate)
 
     # anchor: the loudest window of the capture, searched in the whole reference
-    starts = range(0, len(cap) - win, win)
+    starts = range(cap_offset, len(cap) - win, win)
     rms = [cap[s : s + win].std() for s in starts]
     if not rms or max(rms) < a.silence:
         print("capture is silent")
@@ -106,6 +111,7 @@ def main():
             total += 1
             k, c = xcorr_best(ref, w, s + shift - search, s + shift + search)
             if k is None:
+                events.append((s, "outside the reference (it ends, or a loop point)"))
                 continue
             ok = c >= a.min_corr
             if ok:
