@@ -341,6 +341,12 @@ void dsp_poll(PPCContext* ctx, Memory* mem) {
         }
         return;
     }
+    dsp_deliver_pending(ctx, mem);
+}
+
+void dsp_deliver_pending(PPCContext* ctx, Memory* mem) {
+    if (g_in_dsp_handler || !ctx || !mem) return;
+    if (!g_dsp.dsp_interrupt_pending() && !g_dsp.aram_interrupt_pending()) return;
     if (g_dsp.tracing())
         std::fprintf(stderr, "[dsp] deliver interrupt (cr %04X) to %08X\n", g_dsp.control(),
                      g_interrupts.handlers[kOsIntrDspDsp]);

@@ -730,6 +730,11 @@ void ai_poll(PPCContext* ctx, Memory* mem);
 // __OSSetInterruptHandler) at the same points as ai_poll. See hw/dsp.h.
 void dsp_poll(PPCContext* ctx, Memory* mem);
 
+// The same, for code that already runs as an interrupt (the scheduler's AI tick): the interrupted code's mask was checked
+// when the interrupt was taken, so it is not looked at again. The real DSP raises its interrupt within a millisecond of
+// the AX frame's mail; the AX library drops a frame when the next AI block comes before it.
+void dsp_deliver_pending(PPCContext* ctx, Memory* mem);
+
 // Drops all AI state and makes the AI replacements play into `sink` (not owned; null restores the default
 // choice of SDL3 or the null sink). For tests.
 namespace audio { class AudioSink; }

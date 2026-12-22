@@ -93,6 +93,7 @@ int64_t ai_tick(PPCContext* ctx, Memory* mem) {
     if (g_ai.in_poll) return 1000000;
     g_ai.last_poll = {};
     ai_poll(ctx, mem);
+    dsp_deliver_pending(ctx, mem);  // as the poll points do: the AX frame the AI callback started
     return g_ai.ai ? g_ai.ai->next_poll_delay_ns() : -1;
 }
 

@@ -164,7 +164,13 @@ bool detached(const GThread& t) { return S().mem->read16(t.addr + thread_off::AT
 bool runnable(const GThread& t) { return !t.waiting && !t.exited && suspend_count(t) <= 0; }
 
 // Mirrors the scheduler's view into the guest's state field.
+struct BusyScope {  // the scheduler lock is held: the poll in guest memory accesses must not take interrupts
+    BusyScope() { ++t_busy; }
+    ~BusyScope() { --t_busy; }
+};
+
 void sync_all() {
+    BusyScope busy;
     State& s = S();
     for (auto& [addr, t] : s.threads) {
         if (addr == 0) continue;
@@ -521,14 +527,16 @@ struct Op {
         ++t_busy;
     }
     ~Op() {
-        --t_busy;
+        // sync_all() writes guest memory under the lock, and the 256K-operation poll there must not take interrupts.
         if (!std::uncaught_exceptions()) sync_all();
+        --t_busy;
     }
 };
 
 // ---- Host threads ----------------------------------------------------------------------------------------
 
 [[noreturn]] void exit_current(Lock& lk, uint32_t value) {
+    BusyScope busy;
     State& s = S();
     GThread* self = s.cur;
     Memory* m = s.mem;
