@@ -10,6 +10,8 @@ TOS_SCRIPT='wait-file mov/op; wait 300; press S' ./your_boot ...
 TOS_SCRIPT=@script.txt ./your_boot ...             # the script is read from the file
 ```
 
+`TOS_SCRIPT_FOLLOW=path` names a file the script keeps growing while the game runs: every complete line appended to it is parsed and queued after the commands already there (the run is driven by hand, or by a program that reads the screenshots, without a restart; the file has to exist at the start; a line that does not parse is logged and dropped).
+
 The host program has to call `gp::pump_events()` once per frame, as the boot harnesses do. Everything the
 script does is logged on stderr as `[script] frame N: <command>`, and so is every disc file the game opens (`[script] frame N: game opened PATH`), which gives a timeline to write the script against; a wait that gives up logs `timed out`.
 
@@ -34,6 +36,7 @@ condition holds, `press` does not block (the button is held while later commands
 | `wait-change [T]` | Waits until the picture differs from the one on screen when the wait began by more than `T` (default 0.05). |
 | `wait-still N [T]` | Waits until `N` consecutive presented frames each differ from the previous one by at most `T` (default 0.05): the screen has settled. |
 | `trace-frame [N]` | Traces the draws of the `N`th next presented frame (default 1, the frame in progress) as `GP_TRACE_FRAME` does (see DEBUGGING.md), so a frame reached by events can be inspected without knowing its number. |
+| `speed F` | Sets the speed factor from now on (0.05 to 16; the video retrace comes `F` times as often, see FEATURES.md "Speed"; the held fast-forward key still wins). A long cutscene is waited out at `speed 8`, the part to hear or compare goes back to `speed 1`. `GCRECOMP_SPEED=F` sets the factor of a whole run. Waits in frames (`wait N`) follow the speed, waits in seconds do not. |
 | `shot NAME` | Writes the next presented frame as `NAME.ppm` in the screenshot directory (`TOS_SCREENSHOT_DIR` of the harness). |
 | `diag NAME` | Asks for a diagnostic bundle of the next presented frame, as F10 does in the window (docs/DEBUGGING.md, "The diagnostic bundle"): the directory `diag-<n>-<time>-NAME` with `diag.txt`, `summary.txt`, the window picture and the EFB at each copy. `NAME` is kept to `A-Z a-z 0-9 . _ -` (anything else becomes `_`). |
 

@@ -24,7 +24,7 @@ Hold a key or a pad button: the game runs faster or slower while it is held.
 The factor shortens or stretches the video retrace (`vi::RetraceTimer::set_speed`), which paces nearly every game: its frames, its
 logic, what waits for a retrace. Time read from the clock (`OSGetTime`, alarms) and the audio are not scaled: the sound keeps
 playing at its own rate, which is why `audio = false` exists. V-Sync is released while the game runs faster than normal, or it would
-hold it to the refresh rate. Nothing happens while the overlay is open.
+hold it to the refresh rate. Nothing happens while the overlay is open. For runs nobody watches, `GCRECOMP_SPEED=F` (0.05 to 16) sets the factor of the whole run and the input script's `speed F` command changes it during the run (docs/INPUT_SCRIPT.md); the sound is not at the right pitch or length at another speed.
 
 ## Capture
 

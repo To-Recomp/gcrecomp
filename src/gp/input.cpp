@@ -582,10 +582,16 @@ void stop_rumble(int port) {
 }
 
 
+// TOS_SCRIPT_FOLLOW (follow_script below): the file, how far it was read, a retrace counter.
+std::string g_follow_path;
+std::streamoff g_follow_pos = 0;
+int g_follow_tick = 0;
+
 // TOS_SCRIPT is the script text, or "@path" to read it from a file.
 void load_script() {
     const char* env = std::getenv("TOS_SCRIPT");
     g_start = std::chrono::steady_clock::now();
+    if (const char* follow = std::getenv("TOS_SCRIPT_FOLLOW")) g_follow_path = follow;
     if (!env || !*env) return;
     std::string text = env;
     if (env[0] == '@') {
@@ -603,6 +609,25 @@ void load_script() {
     else std::fprintf(stderr, "[script] %zu command(s) loaded\n", g_script.commands().size());
 }
 
+// TOS_SCRIPT_FOLLOW=path: a file the script grows while the game runs. Every complete line appended to it is parsed and queued after
+// the commands already there, so a run can be driven by hand (or by an agent that reads the screenshots) without a restart.
+
+void follow_script() {
+    if (g_follow_path.empty() || ++g_follow_tick % 6) return;
+    std::ifstream f(g_follow_path, std::ios::binary);
+    if (!f) return;
+    f.seekg(g_follow_pos);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    const std::string data = ss.str();
+    const size_t end = data.rfind('\n');
+    if (end == std::string::npos) return;
+    g_follow_pos += std::streamoff(end + 1);
+    std::string error;
+    if (g_script.append(data.substr(0, end + 1).c_str(), error)) std::fprintf(stderr, "[script] frame %d: +%zu command(s) from %s\n", g_frame, g_script.commands().size(), g_follow_path.c_str());
+    else std::fprintf(stderr, "[script] %s\n", error.c_str());
+}
+
 // F10 or the script command `diag NAME`: record the next presented frame (diag.h).
 void request_diag(const char* name) {
     if (diag::g_trigger.request(name)) std::fprintf(stderr, "[diag] requested: the next presented frame will be recorded\n");
@@ -610,6 +635,7 @@ void request_diag(const char* name) {
 }
 
 uint16_t run_script() {
+    follow_script();
     if (g_script.empty()) return 0;
     Observation o;
     o.frame = g_frame;
@@ -932,6 +958,8 @@ std::vector<int> parse_pad_names(const std::string& joined) {
     }
     return out;
 }
+
+double script_speed() { return g_script.speed(); }
 
 bool any_key_down(const std::vector<int>& scancodes) {
     if (scancodes.empty()) return false;

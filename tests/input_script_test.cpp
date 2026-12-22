@@ -234,6 +234,34 @@ static void test_trace_frame() {
     CHECK(!s.parse("trace-frame x", e) && !s.parse("trace-frame 1 2", e));
 }
 
+static void test_speed() {
+    Host h("wait 1; speed 4; wait 2; speed 1");
+    CHECK(h.script.speed() == 0);
+    h.tick();
+    h.tick();
+    CHECK(h.script.speed() == 4.0);
+    h.tick();
+    h.tick();
+    h.tick();
+    CHECK(h.script.speed() == 1.0);
+    Script s;
+    std::string e;
+    CHECK(!s.parse("speed", e) && !s.parse("speed 0", e) && !s.parse("speed 17", e) && !s.parse("speed 2 3", e));
+}
+
+static void test_append() {
+    Host h("press A hold=2; wait 1");
+    h.tick();
+    h.tick();
+    h.tick();
+    CHECK(h.script.finished());
+    std::string e;
+    CHECK(h.script.append("press B hold=2", e));  // a finished script goes on with what is appended
+    CHECK(!h.script.finished());
+    CHECK((h.tick() & 0x200) != 0);
+    CHECK(!h.script.append("press nonsense", e) && h.script.commands().size() == 3);  // a bad line adds nothing
+}
+
 static void test_log() {
     Host h("press A; wait 1");
     h.tick();
@@ -329,6 +357,8 @@ int main(int argc, char** argv) {
     test_wait_still();
     test_shot();
     test_trace_frame();
+    test_speed();
+    test_append();
     test_diag();
     test_log();
     test_stick();
