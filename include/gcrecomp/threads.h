@@ -43,6 +43,10 @@ bool interrupts_exchange(bool enabled);
 // handler run there would take that lock again.)
 bool interrupts_enabled();
 
+// The register context of the guest thread the calling host thread runs, or null on a host thread that runs no guest code
+// (before the first scheduler call: the main thread's own context).
+PPCContext* current_context();
+
 // Starts delivering the VI retrace interrupt: called when the guest registers its handler for OS interrupt 24
 // (__OSSetInterruptHandler). The field clock starts here, unless a read of the beam position started it.
 void retrace_arm();

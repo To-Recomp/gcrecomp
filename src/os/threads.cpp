@@ -671,6 +671,8 @@ bool interrupts_exchange(bool enabled) {
 
 bool interrupts_enabled() { return t_int_enabled && t_busy == 0; }
 
+PPCContext* current_context() { return t_guest ? t_guest->ctx : nullptr; }
+
 void retrace_arm() {
     Lock lk(S().m);
     S().retrace_armed = true;
@@ -753,7 +755,11 @@ void reset() {
 }
 
 void dump_threads() {
-    Lock lk(S().m);
+    Lock lk(S().m, std::try_to_lock);  // also called from a fault inside a scheduler call, which holds the lock
+    if (!lk.owns_lock()) {
+        std::fprintf(stderr, "[threads] the scheduler lock is held: no dump\n");
+        return;
+    }
     for (const auto& [addr, t] : S().threads) {
         std::fprintf(stderr, "[threads] 0x%08X prio %d entry 0x%08X %s%s%s", addr, priority(*t), t->func, S().cur == t.get() ? "RUNNING " : "",
                      t->waiting ? "waiting " : "", t->exited ? "exited " : "");

@@ -189,8 +189,11 @@ void Memory::tick_slow(uint32_t addr) const {
     if ((op_count & 0x3FFFF) == 0) {
         Memory* self = const_cast<Memory*>(this);
         sched::poll(nullptr, self);
-        if (sched::interrupts_enabled()) ai_poll(&g_ctx, self);
-        dsp_poll(&g_ctx, self);
+        // The handlers run on the context of the guest thread that is running, not on the main thread's.
+        PPCContext* ctx = sched::current_context();
+        if (!ctx) ctx = &g_ctx;
+        if (sched::interrupts_enabled()) ai_poll(ctx, self);
+        dsp_poll(ctx, self);
     }
 }
 
@@ -257,6 +260,12 @@ uint8_t* Memory::translate_impl(uint32_t addr, bool count) {
         fprintf(stderr, "[Memory] Bad address: 0x%08X (occurrence #%u) LR=0x%08X", addr, bad_count, g_ctx.lr);
         print_call_chain(stderr);
         fprintf(stderr, "\n");
+        if (bad_count == 1) {  // the guest registers of the faulting function
+            fprintf(stderr, "[Memory] registers:");
+            for (int i = 0; i < 32; ++i) fprintf(stderr, "%s r%d=%08X", i % 8 ? "" : "\n  ", i, g_ctx.r[i]);
+            fprintf(stderr, "\n  lr=%08X ctr=%08X\n", g_ctx.lr, g_ctx.ctr);
+            sched::dump_threads();
+        }
         if (bad_count == 1 && g_trace_enabled.load()) trace_dump_recent(1500);  // a recompile with --trace: the way to the first bad address
     }
     return ram; // Don't crash, return base (will produce wrong results but won't segfault)

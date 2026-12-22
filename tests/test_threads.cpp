@@ -132,6 +132,26 @@ void test_sleep_wakeup_handoff() {
     CHECK(log_is({"M1", "W1", "W2", "M2", "M3", "W3", "M4"}));
 }
 
+// The polls that deliver interrupts from inside recompiled code (every 256K memory operations) run their handlers on the
+// context of the running guest thread: current_context() is the context the thread was started with, not the main thread's.
+PPCContext* g_seen_context = nullptr;
+
+void worker_report_context(PPCContext* c, Memory*) {
+    g_seen_context = sched::current_context();
+    CHECK(g_seen_context == c);
+}
+
+void test_current_context_is_the_running_threads() {
+    setup();
+    PPCContext* c = &g_main_ctx;
+    g_seen_context = nullptr;
+    uint32_t w = create(c, 1, worker_report_context, 0, 16);
+    call(c, sched::os_resume_thread, w);
+    CHECK(call(c, sched::os_join_thread, w, kOut) == 1);
+    CHECK(g_seen_context != nullptr && g_seen_context != c);
+    CHECK(sched::current_context() == c);  // back on the main thread
+}
+
 // ---- Priority --------------------------------------------------------------------------------------------
 
 void fn_log_h(PPCContext* c, Memory*) { LOG("H1"); c->r[3] = 0; }
@@ -862,6 +882,7 @@ int main() {
         void (*fn)();
     } tests[] = {
         {"sleep_wakeup_handoff", test_sleep_wakeup_handoff},
+        {"current_context_is_the_running_threads", test_current_context_is_the_running_threads},
         {"priority_preemption_on_resume", test_priority_preemption_on_resume},
         {"set_priority_and_scheduler_disable", test_set_priority_and_scheduler_disable},
         {"mutex_contention", test_mutex_contention},
