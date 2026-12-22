@@ -14,7 +14,7 @@ Switches and tools for finding out why a frame looks wrong. Nothing here needs a
 | `GP_TRACE_STATE=n[,m...]` | With `GP_TRACE_FRAME`: dumps the full TEV, texgen, texture-map and raster state at those draws. |
 | `GP_CULL=none` | Disables face culling (a quick test for geometry that vanishes). |
 | `GP_DUMP_TEX=dir` | Writes the textures the game uses as PPM files (`tex_NN_fmtF_WxH_ADDR.ppm`, alpha shown over grey). Each (address, format, size) is written once. |
-| `GP_DUMP_TEX_MAX=n` | How many textures `GP_DUMP_TEX` writes (default 24). |
+| `GP_DUMP_TEX_MAX=n` | How many textures `GP_DUMP_TEX` writes (default 60). |
 | `GP_DUMP_TEX_AFTER=n` | Skip textures used before frame `n` (a movie, an earlier scene). |
 | `GP_SHOT_EVERY=n` | Screenshot (PPM, window size) every `n` presented frames, into the screenshot directory of the host program. A frame is 3 to 4 MB: at 60 a second that is 200 MB a second. The player build (`tos_game`) writes none of these unless `GP_SHOT_EVERY` is set (`Config::max_screenshots` < 0): `TOS_SCREENSHOT_DIR` alone only receives the `shot` commands of a script. |
 | `GP_XHIST=1` | Histogram of XF register writes at exit. |
@@ -220,6 +220,8 @@ Environment switches:
 | --- | --- |
 | `GCRECOMP_DUMP_AUDIO=file.wav` | Everything played, as a 16-bit stereo WAV (valid after every block). |
 | `GCRECOMP_AUDIO_TRACE=1` | Once a second: DMA blocks started, all-zero blocks, underruns, sink stalls, longest gap between polls, block size, rate, sink queue. |
+| `GCRECOMP_AI_LEAD_MS=n` | How far ahead of playback the AI DMA runs, in ms of audio (default 60). The scheduler advances the DMA on its own timer, so the longest gap between polls stays near 3 ms; the real AI has no lead. |
+| `GCRECOMP_LATE_TRACE=ms` | `[late]` lines for an idle wake later than `ms` after its deadline, and for a `GXDrawDone` that waited longer than `ms` for the renderer. For hunting stalls of the guest. |
 | `GCRECOMP_AX_TRACE=1` | The first running AX voices (parameter block, format, addresses, ratio) and, once a second, the command histogram, voice slices and the RMS at stages of the mix (upload L/R/S, surround buffer in, output L/R/S): shows at which stage a channel dies. |
 | `GCRECOMP_SOUND_MODE=mono` | The console sound setting `OSGetSoundMode` reports (default stereo, as a console and Dolphin; the SDK's own code would read the never-loaded SRAM as mono). Games choose a stereo or mono mix / movie audio track by it. |
 | `DSP_TRACE=1` | DSP mails, control writes, every 500th AX list. |

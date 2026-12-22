@@ -50,6 +50,10 @@ public:
     void set_sample_rate_id(uint32_t rate_id);
     uint32_t sample_rate_id() const { return rate_id_; }
 
+    /// Nanoseconds until poll() has a block to start (the sink drops below the lead), at least 1 ms: when to poll
+    /// again. Negative while the DMA is off.
+    int64_t next_poll_delay_ns() const;
+
     /// How far ahead of playback the AI runs, in milliseconds of audio. Default 60.
     void set_lead_ms(uint32_t ms) { lead_ms_ = ms; }
 

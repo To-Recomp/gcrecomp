@@ -40,6 +40,15 @@ void AudioInterface::set_sample_rate_id(uint32_t rate_id) {
     sink_.set_sample_rate(ai_sample_rate_hz(rate_id_));
 }
 
+int64_t AudioInterface::next_poll_delay_ns() const {
+    if (!enabled_) return -1;
+    const double rate = ai_sample_rate_hz(rate_id_);
+    const double queued = stalled_ ? virtual_queue_ : double(sink_.queued_frames());
+    const double lead = rate * lead_ms_ / 1000.0;
+    const double ms = std::max(1.0, (queued - lead) / rate * 1000.0);
+    return int64_t(ms * 1e6);
+}
+
 unsigned AudioInterface::poll() {
     if (in_poll_) return 0;
     in_poll_ = true;

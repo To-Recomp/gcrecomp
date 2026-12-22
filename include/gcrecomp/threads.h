@@ -38,7 +38,9 @@ uint64_t timebase_now();
 // guest thread. Sets the state and returns the previous one.
 bool interrupts_exchange(bool enabled);
 
-// The current guest thread's interrupt state, without changing it.
+// Whether the running guest thread takes interrupts now: it has them enabled and is not inside a scheduler call.
+// (The poll every 256K memory operations can fire in the middle of reschedule(), which holds the scheduler lock; a
+// handler run there would take that lock again.)
 bool interrupts_enabled();
 
 // Starts delivering the VI retrace interrupt: called when the guest registers its handler for OS interrupt 24
@@ -56,6 +58,13 @@ void dvd_notify(int64_t delay_ns);
 using DeviceIrqFn = bool (*)(PPCContext*, Memory*);
 void set_device_irq(DeviceIrqFn fn);
 void device_notify();
+// The audio interface (AI DMA) has blocks to start: `ai_timer` (set_ai_timer) runs as an interrupt, like the AI's own
+// 3 ms block interrupt, at the next point where the guest takes interrupts or on the idle path. It returns the delay in
+// nanoseconds to its next run, or a negative value when the DMA is off (ai_notify arms it again). Without it the DMA
+// is only advanced from the guest's polling points, a whole video field apart when the guest is busy.
+using AiTimerFn = int64_t (*)(PPCContext*, Memory*);
+void set_ai_timer(AiTimerFn fn);
+void ai_notify(int64_t delay_ns);
 // The retrace clock changed its field period (the guest programmed another video mode): recompute the next deadline.
 void retrace_period_changed();
 

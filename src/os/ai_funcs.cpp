@@ -87,6 +87,15 @@ void trace_stats(std::chrono::steady_clock::time_point now) {
     g_ai.ai->reset_max_gap();
 }
 
+// The scheduler's tick for the DMA (sched::set_ai_timer): advance it at once and say when the next block is due.
+int64_t ai_tick(PPCContext* ctx, Memory* mem) {
+    if (!g_ai.ai || !g_ai.ai->dma_enabled()) return -1;
+    if (g_ai.in_poll) return 1000000;
+    g_ai.last_poll = {};
+    ai_poll(ctx, mem);
+    return g_ai.ai ? g_ai.ai->next_poll_delay_ns() : -1;
+}
+
 void ensure_ai(Memory* mem) {
     if (g_ai.ai) return;
     if (!g_ai.sink) {
@@ -111,6 +120,8 @@ void ensure_ai(Memory* mem) {
     }
     g_ai.ai = std::make_unique<audio::AudioInterface>(
         *g_ai.sink, [mem](uint32_t address, uint32_t bytes) { return read_guest(mem, address, bytes); }, run_callback);
+    if (const char* lead = std::getenv("GCRECOMP_AI_LEAD_MS"); lead && *lead) g_ai.ai->set_lead_ms(uint32_t(std::atoi(lead)));
+    sched::set_ai_timer(ai_tick);
 }
 
 // AIInit(u8* stack)
@@ -160,6 +171,7 @@ void ai_start_dma(PPCContext* ctx, Memory* mem) {
     mirror_registers(mem, true);
     g_ai.last_poll = {};
     ai_poll(ctx, mem);
+    sched::ai_notify(0);
 }
 
 void ai_stop_dma(PPCContext*, Memory* mem) {

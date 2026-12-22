@@ -78,6 +78,7 @@ struct State {
     int irq_depth = 0;  // > 0 while an interrupt handler (alarm, VI retrace) runs
     bool retrace_armed = false;  // the guest registered a handler for the VI interrupt
     int64_t dev_due = INT64_MAX;  // when a device interrupt (device_notify) is to be taken
+    int64_t ai_due = INT64_MAX;   // when the AI DMA is to be advanced (ai_notify), INT64_MAX: not armed
     int64_t dvd_due = INT64_MAX;  // when the queued DVD callbacks should run (dvd_notify), INT64_MAX: none
     std::vector<AlarmRec> alarms;
     int live_hosts = 0;
@@ -215,6 +216,7 @@ void update_deadline() {
     if (s.retrace_armed && vi::retrace_timer().started()) d = std::min(d, to_ns(vi::retrace_timer().next()));
     d = std::min(d, s.dvd_due);
     d = std::min(d, s.dev_due);
+    d = std::min(d, s.ai_due);
     g_deadline.store(d, std::memory_order_relaxed);
 }
 
@@ -334,6 +336,20 @@ void fire_device(Lock& lk) {
     update_deadline();
 }
 
+AiTimerFn g_ai_timer = nullptr;
+
+// The AI DMA's tick: run as an interrupt; the timer says when it wants the next one.
+void fire_ai(Lock& lk) {
+    State& s = S();
+    if (s.ai_due == INT64_MAX || s.irq_depth || now_ns() < s.ai_due) return;
+    s.ai_due = INT64_MAX;
+    Memory* mem = s.mem;
+    int64_t next = -1;
+    run_interrupt(lk, 0, 0, 0, [] {}, [&](PPCContext* c) { next = g_ai_timer ? g_ai_timer(c, mem) : -1; });
+    if (next >= 0 && s.ai_due == INT64_MAX) s.ai_due = now_ns() + next;
+    update_deadline();
+}
+
 // Every thread is blocked: wait for the next alarm or retrace (the idle thread of the real OS).
 void idle_wait(Lock& lk, GThread* self) {
     State& s = S();
@@ -359,6 +375,18 @@ void idle_wait(Lock& lk, GThread* self) {
     if (bench::g_timing) bench::g_idle_now.store(true, std::memory_order_relaxed);
     self->cv.wait_until(lk, until, [&] { return self->killed; });
     if (bench::g_timing) bench::g_idle_now.store(false, std::memory_order_relaxed);
+    // GCRECOMP_LATE_TRACE=ms: the idle wait ended more than that after its deadline (the host woke the thread late).
+    static const double late_ms = [] {
+        const char* e = std::getenv("GCRECOMP_LATE_TRACE");
+        return e && *e ? std::atof(e) : -1.0;
+    }();
+    if (late_ms >= 0 && d != kNoDeadline) {
+        static const auto t0 = Clock::now();
+        const double late = std::chrono::duration<double, std::milli>(Clock::now() - until).count();
+        if (late > late_ms)
+            std::fprintf(stderr, "[late] t=%.3f s idle wake %.2f ms after its deadline\n",
+                         std::chrono::duration<double>(until - t0).count(), late);
+    }
     if (site_count)
         bench::frames::idle_sites_hook(sites, site_count,
                                        uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - idle_start).count()));
@@ -385,6 +413,7 @@ void reschedule(Lock& lk) {
             fire_retrace(lk);
             fire_dvd(lk);
             fire_device(lk);
+            fire_ai(lk);
             fire_alarms(lk);
             if (self->killed) throw Killed{};
         }
@@ -640,7 +669,7 @@ bool interrupts_exchange(bool enabled) {
     return prev;
 }
 
-bool interrupts_enabled() { return t_int_enabled; }
+bool interrupts_enabled() { return t_int_enabled && t_busy == 0; }
 
 void retrace_arm() {
     Lock lk(S().m);
@@ -657,6 +686,15 @@ void dvd_notify(int64_t delay_ns) {
 }
 
 void set_device_irq(DeviceIrqFn fn) { g_device_irq = fn; }
+
+void set_ai_timer(AiTimerFn fn) { g_ai_timer = fn; }
+
+void ai_notify(int64_t delay_ns) {
+    Lock lk(S().m);
+    const int64_t due = now_ns() + delay_ns;
+    if (due < S().ai_due) S().ai_due = due;
+    update_deadline();
+}
 
 void device_notify() {
     Lock lk(S().m);
@@ -701,6 +739,7 @@ void reset() {
     s.threads.clear();
     s.alarms.clear();
     s.retrace_armed = false;
+    s.ai_due = INT64_MAX;
     vi::retrace_timer().reset();
     update_deadline();
     s.cur = s.main = nullptr;
