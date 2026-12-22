@@ -493,6 +493,7 @@ if(GCRECOMP_BUILD_TESTS)
     if(Python3_FOUND)
         add_test(NAME card_gci COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/card_gci_test.py $<TARGET_FILE:card_gci> ${CMAKE_SOURCE_DIR}/tools/card-check.py)
         add_test(NAME save_to_gci COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/save_to_gci_test.py ${CMAKE_SOURCE_DIR}/tools/save-to-gci.py)
+        add_test(NAME brsar_match COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/brsar_match_test.py ${CMAKE_SOURCE_DIR}/tools/brsar-match.py)
     endif()
     if(GCRECOMP_BUILD_RUNTIME)
         # Parser and vertex decoder against a recording renderer: no SDL, GL or disc.

@@ -250,6 +250,11 @@ Tools:
   recording against a reference track decoded by ffmpeg (a game's own movie, say). Finds where the capture starts in the
   reference, follows every 1 s window within a shift search, and reports shift changes (audio missing or repeated) and
   windows that differ (`--from S` / `--to S` restrict the capture to a stretch; a window past the end of the reference is reported as outside it). Verified on the Wii port's `op.thp` (normalised correlation 0.9999 over most of the movie).
+* `tools/brsar-match.py capture.wav archive.brsar [--from S --to S] [--require-score 0.7]`: finds which sounds of an NW4R sound
+  archive a capture contains. It decodes every mono wave of the archive (PCM, DSP-ADPCM; stereo waves are skipped and counted)
+  and slides each over the capture window, reporting the normalised correlation, the time and the gain of the best match.
+  Music mixed over the effect lowers the score (0.89 for a clean play of an effect under the Tales of Symphonia title
+  music). With `GCRECOMP_AX_TRACE=1` the log also lists every sound a voice starts (`voice pb ...`), to see which voices play.
 * `GCRECOMP_AI_BLOCKLOG=1` prints one `[blk] n address frames q=queued` line per AI block the DMA starts (what address was
   played, in which order): a block played twice, skipped or interleaved with another stream shows up in it.
 * `tools/dolphin-run.sh --iso game.iso --user DIR --dump-audio -- wait:20 press:A ...`: Dolphin reference run with
