@@ -63,11 +63,16 @@ const uint8_t* read_guest(Memory* mem, uint32_t address, uint32_t bytes) {
     return mem->translate(Memory::MAIN_RAM_BASE | address);
 }
 
-void trace_stats(std::chrono::steady_clock::time_point now) {
+bool audio_trace_enabled() {
     static const bool enabled = [] {
         const char* v = std::getenv("GCRECOMP_AUDIO_TRACE");
         return v && *v && std::strcmp(v, "0") != 0;
     }();
+    return enabled;
+}
+
+void trace_stats(std::chrono::steady_clock::time_point now) {
+    const bool enabled = audio_trace_enabled();
     static auto last = now;
     if (!enabled || now - last < std::chrono::seconds(1)) return;
     last = now;
@@ -131,6 +136,19 @@ void mirror_registers(Memory* mem, bool enable) {
 // AIInitDMA(u32 address, u32 length)
 void ai_init_dma(PPCContext* ctx, Memory* mem) {
     ensure_ai(mem);
+    if (audio_trace_enabled()) {
+        // the first calls and every change of the block size or caller: who feeds the DMA, with what
+        static uint32_t last_len = 0, last_lr = 0, calls = 0;
+        if (calls++ < 8 || ctx->r[4] != last_len || ctx->lr != last_lr) {
+            const uint8_t* p = read_guest(mem, ctx->r[3] & 0x1FFFFFFF, ctx->r[4]);
+            size_t nonzero = 0;
+            for (uint32_t i = 0; p && i < ctx->r[4]; ++i) nonzero += p[i] != 0;
+            std::fprintf(stderr, "[AI] AIInitDMA(0x%08X, %u) from lr 0x%08X: %zu non-zero bytes\n", ctx->r[3], ctx->r[4],
+                         ctx->lr, nonzero);
+        }
+        last_len = ctx->r[4];
+        last_lr = ctx->lr;
+    }
     g_ai.ai->init_dma(ctx->r[3], ctx->r[4]);
     mirror_registers(mem, g_ai.ai->dma_enabled());
 }

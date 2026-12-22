@@ -244,6 +244,10 @@ Tools:
 * `tools/wav-compare.py A.wav [B.wav] [--align] [--a-from/--a-to/--b-from/--b-to S]`: non-zero ratio, RMS and peak per
   second, energy per band, and for two files envelope correlation, band-share distance and the time offset. Works on our
   dump and on Dolphin's `Dump/Audio/*dspdump.wav`; `--require-nonzero` makes it a check.
+* `tools/audio-match.py capture.wav reference.(thp|wav|...) [--require-match 0.9]`: sample-level check of a dump or a
+  recording against a reference track decoded by ffmpeg (a game's own movie, say). Finds where the capture starts in the
+  reference, follows every 1 s window within a shift search, and reports shift changes (audio missing or repeated) and
+  windows that differ. Verified on the Wii port's `op.thp` (normalised correlation 0.9999 over most of the movie).
 * `tools/dolphin-run.sh --iso game.iso --user DIR --dump-audio -- wait:20 press:A ...`: Dolphin reference run with
   scripted input (ported from fepor-recomp).
 * `tools/audio-capture.sh --out cap.wav -- program args...`: records what the program really sends to the host audio
