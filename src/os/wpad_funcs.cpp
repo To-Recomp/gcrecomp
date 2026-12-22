@@ -6,6 +6,9 @@
 // paired remote on the other end. These replacements bind the API the games use instead: WUDInit and WPADInit return at
 // once (the Bluetooth stack never starts), KPADRead has no samples and WPADProbe reports no controller, until the host
 // input layer provides remotes.
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "gcrecomp/runtime.h"
@@ -24,16 +27,20 @@ namespace {
 
 void return_nothing(PPCContext*, Memory*) {}
 
-// Wii Remote 1 is the host's first pad: the GameCube pad state the window layer keeps (g_pad[0]) mapped onto a Wii Remote held
-// sideways. D-pad to D-pad, A to A, B to B, X to 1, Y to 2, Start to +, Z to -, L to Home. The sensor bar pointer and the
-// accelerometer are not provided (dpd_valid_fg 0, the acceleration of a remote lying still).
+// Wii Remote 1 is the host's first pad: the GameCube pad state the window layer keeps (g_pad[0]) mapped onto a Wii Remote
+// with a Nunchuk. D-pad to D-pad, A to A, B to B, X to 1, Y to 2, Start to +, Z to -, left stick to the Nunchuk stick, R to the
+// Nunchuk Z button, L to its C button (the HOME button has no key: the game's HOME menu is not reachable). The sensor bar pointer
+// and the accelerometers are not provided (dpd_valid_fg 0, the acceleration of a remote lying still). Some games refuse to go on
+// without the Nunchuk ("Please connect the Nunchuk to the Wii Remote."), so it is attached by default;
+// GCRECOMP_WII_EXTENSION=none attaches nothing.
 constexpr uint32_t kBtnLeft = 0x0001, kBtnRight = 0x0002, kBtnDown = 0x0004, kBtnUp = 0x0008, kBtnPlus = 0x0010, kBtn2 = 0x0100,
-                   kBtn1 = 0x0200, kBtnB = 0x0400, kBtnA = 0x0800, kBtnMinus = 0x1000, kBtnHome = 0x8000;
+                   kBtn1 = 0x0200, kBtnB = 0x0400, kBtnA = 0x0800, kBtnMinus = 0x1000, kBtnNunchukZ = 0x2000,
+                   kBtnNunchukC = 0x4000;
 
 uint32_t remote_buttons(const PadState& p) {
     struct { uint16_t gc; uint32_t wii; } map[] = {{0x0001, kBtnLeft}, {0x0002, kBtnRight}, {0x0004, kBtnDown}, {0x0008, kBtnUp},
                                                     {0x0100, kBtnA}, {0x0200, kBtnB}, {0x0400, kBtn1}, {0x0800, kBtn2},
-                                                    {0x1000, kBtnPlus}, {0x0010, kBtnMinus}, {0x0040, kBtnHome}};
+                                                    {0x1000, kBtnPlus}, {0x0010, kBtnMinus}, {0x0020, kBtnNunchukZ}, {0x0040, kBtnNunchukC}};
     uint32_t held = 0;
     for (const auto& m : map)
         if ((p.buttons | g_pad_inject) & m.gc) held |= m.wii;
@@ -57,10 +64,24 @@ void kpad_read(PPCContext* ctx, Memory* mem) {
     mem->write32(out + 8, last[chan] & ~hold);
     mem->writef32(out + 0x14, 1.0f);   // acc.z: 1 g
     mem->writef32(out + 0x18, 1.0f);   // acc_value
-    mem->write8(out + 0x5C, 0);        // dev_type: the Wii Remote itself
+    static const bool nunchuk = [] {
+        const char* e = std::getenv("GCRECOMP_WII_EXTENSION");
+        return !(e && std::strcmp(e, "none") == 0);
+    }();
+    mem->write8(out + 0x5C, nunchuk ? 1 : 0);  // dev_type: WPAD_DEV_FREESTYLE (the Nunchuk) or the Wii Remote itself
+    if (nunchuk) {  // the extension data: stick (-1..1), acceleration, its magnitude and its change
+        const PadState& p = g_pad[0];
+        auto axis = [](int8_t v) { return std::fmax(-1.0f, std::fmin(1.0f, float(v) / 80.0f)); };
+        mem->writef32(out + 0x60, axis(p.stick_x));
+        mem->writef32(out + 0x64, axis(p.stick_y));
+        mem->writef32(out + 0x70, 1.0f);  // acc.z
+        mem->writef32(out + 0x74, 1.0f);  // acc_value
+    }
     mem->write8(out + 0x5D, 0);        // wpad_err: none
     mem->write8(out + 0x5E, 0);        // dpd_valid_fg: no pointer
     mem->write8(out + 0x5F, 1);        // data_format
+    static const bool trace = std::getenv("GCRECOMP_KPAD_TRACE") != nullptr;  // every change of the buttons the game is shown
+    if (trace && hold != last[chan]) std::fprintf(stderr, "[kpad] hold %04X trig %04X release %04X (count %u)\n", hold, hold & ~last[chan], last[chan] & ~hold, ctx->r[5]);
     last[chan] = hold;
     ctx->r[3] = 1;
 }

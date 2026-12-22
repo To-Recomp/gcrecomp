@@ -3,7 +3,7 @@
 """Find which sounds of an NW4R sound archive (.brsar) a captured WAV contains.
 
 Usage: tools/brsar-match.py capture.wav archive.brsar [--from S] [--to S] [--min-score 0.5] [--top 20]
-                            [--min-len S] [--require-score F] [--list] [--export DIR]
+                            [--min-len S] [--require-score F] [--require-wave NAME] [--list] [--export DIR]
 
 The archive's groups hold RWSD wave-sound files (a table of waves each) and, in a separate region of the same file,
 the waves' sample data. This tool reads the group table of the archive's INFO block, the wave tables of the RWSD files
@@ -165,6 +165,7 @@ def main():
     ap.add_argument("--min-len", type=float, default=0.05, help="shortest wave tried, in seconds")
     ap.add_argument("--top", type=int, default=20)
     ap.add_argument("--require-score", type=float, default=None, help="exit 1 unless some wave scores at least this")
+    ap.add_argument("--require-wave", metavar="NAME", default=None, help="exit 1 unless the best-scoring wave is NAME (g0:rwsd0:w1)")
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--export", metavar="DIR")
     a = ap.parse_args()
@@ -213,6 +214,9 @@ def main():
         best = results[0] if results else None
         print("no wave reaches the minimum score" + (f"; best {best[0]:.3f} {best[1].name} at {best[2]:.2f} s" if best else ""))
     if a.require_score is not None and (not results or results[0][0] < a.require_score):
+        return 1
+    if a.require_wave is not None and (not results or results[0][1].name != a.require_wave):
+        print(f"expected {a.require_wave}, best is {results[0][1].name if results else 'nothing'}")
         return 1
     return 0
 
