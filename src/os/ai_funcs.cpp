@@ -132,6 +132,7 @@ void ensure_ai(Memory* mem) {
     g_ai.ai = std::make_unique<audio::AudioInterface>(
         *g_ai.sink, [mem](uint32_t address, uint32_t bytes) { return read_guest(mem, address, bytes); }, run_callback);
     if (const char* lead = std::getenv("GCRECOMP_AI_LEAD_MS"); lead && *lead) g_ai.ai->set_lead_ms(uint32_t(std::atoi(lead)));
+    if (const char* prime = std::getenv("GCRECOMP_AI_PRIME_MS"); prime && *prime) g_ai.ai->set_prime_ms(uint32_t(std::atoi(prime)));
     sched::set_ai_timer(ai_tick);
 }
 

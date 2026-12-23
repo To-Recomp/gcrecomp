@@ -54,8 +54,16 @@ public:
     /// again. Negative while the DMA is off.
     int64_t next_poll_delay_ns() const;
 
-    /// How far ahead of playback the AI runs, in milliseconds of audio. Default 60.
+    /// How far ahead of the sink's silence the game is asked to produce, in milliseconds of audio. Default 15. The game
+    /// produces each block that far before it is due, so the more the AI runs ahead the less time the game's own audio chain
+    /// has: with 60 ms the opening movie of Tales of Symphonia: Dawn of the New World got silent gaps of 8 to 42 samples on a
+    /// Windows i7-6700K (3 to 4 in 36 s); 20 and 35 ms had fewer or none (measured; why the game runs dry is not known).
     void set_lead_ms(uint32_t ms) { lead_ms_ = ms; }
+
+    /// Silence put in the sink before the first block, in milliseconds. Default 45. It is the sink's reserve against a host that
+    /// is late (a device that runs dry clicks), and it delays the sound by that much without making the game produce it early:
+    /// the queue the AI keeps is prime + lead, and the game is only `lead` ahead of its own time.
+    void set_prime_ms(uint32_t ms) { prime_ms_ = ms; }
 
     /// Advances the DMA: while it is enabled and the sink holds less than the lead, starts the
     /// next block (the registers' current contents), submits it and raises the interrupt, whose
@@ -95,7 +103,11 @@ private:
     uint32_t address_ = 0;
     uint32_t length_ = 0;
     uint32_t rate_id_ = 0;
-    uint32_t lead_ms_ = 60;
+    uint32_t lead_ms_ = 15;
+    uint32_t prime_ms_ = 45;
+    bool primed_ = false;
+    /// Frames the sink is kept filled to: the priming silence and the lead.
+    size_t target_frames() const;
     bool enabled_ = false;
     bool in_poll_ = false;
     uint64_t blocks_ = 0;

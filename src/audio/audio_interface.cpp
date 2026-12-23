@@ -40,11 +40,13 @@ void AudioInterface::set_sample_rate_id(uint32_t rate_id) {
     sink_.set_sample_rate(ai_sample_rate_hz(rate_id_));
 }
 
+size_t AudioInterface::target_frames() const { return size_t(ai_sample_rate_hz(rate_id_)) * (lead_ms_ + prime_ms_) / 1000; }
+
 int64_t AudioInterface::next_poll_delay_ns() const {
     if (!enabled_) return -1;
     const double rate = ai_sample_rate_hz(rate_id_);
     const double queued = stalled_ ? virtual_queue_ : double(sink_.queued_frames());
-    const double lead = rate * lead_ms_ / 1000.0;
+    const double lead = double(target_frames());
     const double ms = std::max(1.0, (queued - lead) / rate * 1000.0);
     return int64_t(ms * 1e6);
 }
@@ -66,7 +68,7 @@ unsigned AudioInterface::poll() {
         if (stats_.frames != 0 && queued == 0) ++stats_.underruns;
         // A sink that holds a full lead and does not drain is stuck (device lost, suspended, paused):
         // without this the game would wait forever for the DMA interrupt that never comes.
-        const size_t lead = size_t(ai_sample_rate_hz(rate_id_)) * lead_ms_ / 1000;
+        const size_t lead = target_frames();
         if (queued < last_queued_ || queued < lead || progress_since_ == std::chrono::steady_clock::time_point{}) {
             progress_since_ = now;
             stalled_ = false;
@@ -77,8 +79,16 @@ unsigned AudioInterface::poll() {
         }
         last_queued_ = queued;
     }
+    if (enabled_ && length_ != 0 && !primed_ && !stalled_) {
+        primed_ = true;
+        const size_t prime_frames = size_t(ai_sample_rate_hz(rate_id_)) * prime_ms_ / 1000;
+        if (prime_frames) {
+            scratch_.assign(prime_frames * 2, 0);
+            sink_.submit(scratch_.data(), prime_frames);
+        }
+    }
     while (enabled_ && length_ != 0 && started < kMaxBlocksPerPoll) {
-        const size_t lead_frames = size_t(ai_sample_rate_hz(rate_id_)) * lead_ms_ / 1000;
+        const size_t lead_frames = target_frames();
         if ((stalled_ ? size_t(virtual_queue_) : sink_.queued_frames()) >= lead_frames) break;
         const uint32_t length = length_;
         const uint8_t* data = read_memory_(address_, length);
