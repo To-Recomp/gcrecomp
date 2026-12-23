@@ -198,6 +198,14 @@ int main() {
     };
     CHECK(di_read(8, 0x30000, 0x10007000) == 1);  // the file, found through the FST
     CHECK(g_mem.read8(0x10007000) == 1 && g_mem.read8(0x10007007) == 8);
+    {   // the scripted input's wait-file sees the file once, not the next read of it
+        std::vector<std::string> opened;
+        take_opened_disc_files(opened);
+        CHECK(opened.size() == 1 && opened[0] == "Sub/file.bin");
+        CHECK(di_read(4, 0x30004, 0x10007050) == 1);
+        take_opened_disc_files(opened);
+        CHECK(opened.size() == 1);
+    }
     CHECK(di_read(0x20, 0, 0x10007100) == 1);     // the disc header
     CHECK(g_mem.read8(0x10007100) == 'R' && g_mem.read8(0x10007105) == 'F');
     CHECK(di_read(4, 0x2440, 0x10007200) == 1);   // the apploader

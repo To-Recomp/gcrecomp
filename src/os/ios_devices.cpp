@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "gcrecomp/ios.h"
+#include "gcrecomp/runtime.h"
 
 namespace gcrecomp::ios {
 
@@ -73,6 +74,15 @@ public:
     const std::vector<uint8_t>& fst() const { return fst_; }
     // The 0x20 bytes of the disc header the game reads as its disc ID.
     const std::vector<uint8_t>& boot() const { return boot_; }
+
+    // The path (below files/) of the file that holds byte `off` of the partition, "" for the system area.
+    const std::string& file_at(uint64_t off) const {
+        static const std::string none;
+        auto it = std::upper_bound(segments_.begin(), segments_.end(), off, [](uint64_t v, const Seg& s) { return v < s.off; });
+        if (it == segments_.begin()) return none;
+        const Seg& s = *(it - 1);
+        return !s.mem && off < s.off + s.size ? s.path : none;
+    }
 
     // Reads [off, off+len) of the partition; bytes no file covers read as zero. Returns false only when a file is missing.
     bool read(uint64_t off, uint8_t* dst, size_t len) {
@@ -141,12 +151,30 @@ public:
                 const uint64_t off = uint64_t(be32(in + 8)) << 2;
                 if (std::getenv("GCRECOMP_IOS_TRACE")) std::fprintf(stderr, "[di] read 0x%X bytes at 0x%llX into 0x%08X (out_len 0x%X)\n", size, (unsigned long long)off, r.out_ptr, r.out_len);
                 if (size > r.out_len) return kDiError;
+                {   // the scripted input's `wait-file`: a read that starts in another file than the last one is its open
+                    static std::string last_file;
+                    const std::string& f = disc().file_at(off);
+                    if (!f.empty() && f != last_file) {
+                        last_file = f;
+                        note_opened_disc_file(f);
+                    }
+                }
                 // GCRECOMP_DI_LATENCY_MS=N: every read takes N ms (the drive is not instant; a game that races its loader thread
                 // against the drawing sees the real ordering).
                 if (const char* lat = std::getenv("GCRECOMP_DI_LATENCY_MS"))
                     std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(lat)));
                 std::vector<uint8_t> buf(size);
+                // GCRECOMP_DI_SLOW_MS=N: a read that took N ms or more is reported (where a game that streams from the disc waits).
+                static const double slow_ms = [] {
+                    const char* v = std::getenv("GCRECOMP_DI_SLOW_MS");
+                    return v && *v ? std::atof(v) : -1.0;
+                }();
+                const auto read_start = std::chrono::steady_clock::now();
                 if (!std::getenv("GCRECOMP_DI_ZERO")) disc().read(off, buf.data(), size);
+                if (slow_ms >= 0) {
+                    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - read_start).count();
+                    if (ms >= slow_ms) std::fprintf(stderr, "[di] slow read: 0x%X bytes at 0x%llX (%s) took %.2f ms\n", size, (unsigned long long)off, disc().file_at(off).c_str(), ms);
+                }
                 for (uint32_t i = 0; i < size; ++i) g_mem.write8(r.out_ptr + i, buf[i]);
                 g_mem.mark_written(r.out_ptr, size);
                 return kDiOk;

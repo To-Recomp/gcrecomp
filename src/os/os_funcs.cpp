@@ -744,6 +744,11 @@ void take_opened_disc_files(std::vector<std::string>& out) {
     g_opened_files.clear();
 }
 
+void note_opened_disc_file(const std::string& path) {
+    std::lock_guard<std::mutex> lk(g_opened_mu);
+    g_opened_files.push_back(path);
+}
+
 // The disc's file system is case-insensitive; the host's usually is not (the game asks for "s/se.snd"
 // where the extracted disc has "S/se.snd"). Returns `path` below `root` with each component matched
 // ignoring case, or an empty string when there is no such file.
@@ -826,10 +831,7 @@ static bool open_disc_file(const char* path, uint32_t info_addr, Memory* mem) {
         }();
         if (trace_heap) dump_guest_heaps(path, &g_ctx, trace_heap >= 2);
     }
-    {
-        std::lock_guard<std::mutex> lk(g_opened_mu);
-        g_opened_files.push_back(path);
-    }
+    note_opened_disc_file(path);
     return true;
 }
 

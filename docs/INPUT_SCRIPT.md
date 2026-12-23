@@ -31,7 +31,7 @@ condition holds, `press` does not block (the button is held while later commands
 | `wait N` | Waits `N` retrace frames. |
 | `wait-seconds S` | Waits `S` seconds of wall time. |
 | `wait-presented N` | Waits until `N` more frames have been presented to the window. |
-| `wait-file TEXT` | Waits until the game opens (DVDOpen / DVDFastOpen) a disc file whose path contains `TEXT`, ignoring case. Only opens after the wait began count; `TEXT` has no blanks. |
+| `wait-file TEXT` | Waits until the game opens (DVDOpen / DVDFastOpen) a disc file whose path contains `TEXT`, ignoring case. Only opens after the wait began count; `TEXT` has no blanks. A Wii game opens nothing the host sees (its SDK reads the FST itself): there a file counts as opened when a `/dev/di` read starts in a file other than the previous read's (the path as in the extracted `files/` folder). |
 | `press-until-file TEXT BTN[+BTN...]... [every=N] [hold=N]` | Every `N` frames (default 120) presses the next of the listed buttons (held `hold` frames, default 10), in turn, until the game opens a matching file: for a menu that ignores a press made before it is ready, or a dialog that may or may not show (`D A` picks the second entry). |
 | `wait-change [T]` | Waits until the picture differs from the one on screen when the wait began by more than `T` (default 0.05). |
 | `wait-still N [T]` | Waits until `N` consecutive presented frames each differ from the previous one by at most `T` (default 0.05): the screen has settled. |

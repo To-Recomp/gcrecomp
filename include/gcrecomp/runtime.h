@@ -846,8 +846,10 @@ void set_game_root(const std::string& path);
 
 // Moves the paths of the disc files the game opened (DVDOpen, DVDFastOpen; as the game wrote them)
 // since the last call into `out`, oldest first. Lets a host program (the scripted input) wait for the
-// game to open a file.
+// game to open a file. A Wii game opens nothing the host can see (its SDK parses the FST itself), so
+// /dev/di reports a file when a read starts in a file other than the previous read's: the same event.
 void take_opened_disc_files(std::vector<std::string>& out);
+void note_opened_disc_file(const std::string& path);
 
 // Memory card in slot A. The card is reported only while `g_card_inserted` is true and an image path
 // is set. `path` is a raw memory card image (no header; 0x80000, 0x100000 or 0x200000 bytes). A
