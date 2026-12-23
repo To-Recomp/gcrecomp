@@ -94,8 +94,19 @@ if(GCRECOMP_BUILD_RUNTIME)
         src/gx/d3d11/d3d11_shaders.cpp
     )
     target_include_directories(gcrecomp_gx PUBLIC include)
+    # The D3D11, XAudio2 and XInput import libraries come with MSVC and MinGW but not with Zig's package (a cross build
+    # with packaging/zig-toolchain.cmake): link what the toolchain has. The GP renderer and the SDL3 sinks do not use them,
+    # and a static library's unused members pull in nothing.
+    function(gcrecomp_link_if_found target)
+        foreach(lib ${ARGN})
+            find_library(GCRECOMP_WINLIB_${lib} ${lib})
+            if(GCRECOMP_WINLIB_${lib})
+                target_link_libraries(${target} PRIVATE ${lib})
+            endif()
+        endforeach()
+    endfunction()
     if(WIN32)
-        target_link_libraries(gcrecomp_gx PRIVATE d3d11 d3dcompiler dxgi)
+        gcrecomp_link_if_found(gcrecomp_gx d3d11 d3dcompiler dxgi)
     endif()
 
     # Audio (DSP ADPCM + mixer)
@@ -111,7 +122,7 @@ if(GCRECOMP_BUILD_RUNTIME)
     )
     target_include_directories(gcrecomp_audio PUBLIC include)
     if(WIN32)
-        target_link_libraries(gcrecomp_audio PRIVATE xaudio2)
+        gcrecomp_link_if_found(gcrecomp_audio xaudio2)
     endif()
 
     # Input (keyboard + XInput)
@@ -121,7 +132,7 @@ if(GCRECOMP_BUILD_RUNTIME)
     )
     target_include_directories(gcrecomp_input PUBLIC include)
     if(WIN32)
-        target_link_libraries(gcrecomp_input PRIVATE xinput)
+        gcrecomp_link_if_found(gcrecomp_input xinput)
     endif()
 
     # SDL3 (audio output and the GP window/GL context). Resolved, in order, from:
