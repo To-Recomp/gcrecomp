@@ -500,6 +500,20 @@ void init_main(Memory* mem) {
     // scheduler sleeps on; request 1 ms for the lifetime of the process.
     static const bool timer_resolution = timeBeginPeriod(1) == TIMERR_NOERROR;
     (void)timer_resolution;
+    // Windows 11 stops honouring that request for a process whose window is hidden, covered or on a locked screen: the sleeps
+    // fall back to ~15 ms ticks, the AI/DSP polls arrive 12-15 ms late and the audio gets holes. Ask to keep the 1 ms resolution
+    // whatever the window's state (a Windows 10 ignores the flag).
+    static const bool keep_resolution = [] {
+#ifndef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+#define PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION 0x4
+#endif
+        PROCESS_POWER_THROTTLING_STATE st{};
+        st.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+        st.ControlMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+        st.StateMask = 0;
+        return SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &st, sizeof st) != 0;
+    }();
+    (void)keep_resolution;
 #endif
     State& s = S();
     s.mem = mem;
