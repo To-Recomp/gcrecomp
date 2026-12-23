@@ -3,12 +3,15 @@
 """Check a captured or dumped WAV against a reference track, sample for sample.
 
 Usage: tools/audio-match.py capture.wav reference.(wav|thp|mp4|...) [--window 1.0] [--search 0.25]
-                            [--min-corr 0.98] [--from S] [--to S] [--require-match 0.9]
+                            [--min-corr 0.98] [--anchor-corr 0.98] [--from S] [--to S] [--require-match 0.9]
 
 The reference is decoded by ffmpeg to the capture's sample rate and channel count (any file ffmpeg reads: the game's own
 movie, a track decoded by another emulator). The capture starts at an unknown moment of it, so the tool finds the
-alignment of the loudest window by cross-correlation, then follows every window of the capture within +-`--search`
+alignment of one window by cross-correlation (the loudest, or the next loudest if other sounds are mixed over it, up to
+`--anchors` tried; it must reach `--anchor-corr`), then follows every window of the capture within +-`--search`
 seconds of the running shift, so a dropped or repeated block shows up as a shift change instead of a mismatch.
+Music with sound effects over it: anchor on a clean window (sample exact), then `--min-corr 0.4` says whether the music
+goes on in place under the effects (a battle: 47 of 47 windows).
 
 Prints one line per event: the first window, each change of shift (in samples; a negative step is audio missing in the
 capture) and each stretch whose normalised correlation is below `--min-corr` (the capture differs from the reference
@@ -66,6 +69,8 @@ def main():
     ap.add_argument("--window", type=float, default=1.0, help="seconds per window")
     ap.add_argument("--search", type=float, default=0.25, help="seconds the shift may move between windows")
     ap.add_argument("--min-corr", type=float, default=0.98)
+    ap.add_argument("--anchor-corr", type=float, default=0.98, help="correlation the anchor window must reach, whatever --min-corr is")
+    ap.add_argument("--anchors", type=int, default=64, help="how many of the loudest windows are tried as the anchor")
     ap.add_argument("--silence", type=float, default=50.0, help="windows with a smaller RMS are skipped")
     ap.add_argument("--from", dest="t_from", type=float, default=0.0, help="ignore the capture before this second")
     ap.add_argument("--to", dest="t_to", type=float, default=None, help="ignore the capture after this second")
@@ -87,10 +92,19 @@ def main():
     if not rms or max(rms) < a.silence:
         print("capture is silent")
         sys.exit(1 if a.require_match is not None else 0)
-    anchor = list(starts)[int(np.argmax(rms))]
-    pos, corr = xcorr_best(ref, cap[anchor : anchor + win], 0, len(ref) - win)
-    if pos is None or corr < a.min_corr:
-        print("no stretch of the reference matches the loudest window (corr %.3f)" % corr)
+    # The loudest window may hold other sounds (a sound effect over the music): try the loudest few until one matches.
+    order = [int(i) for i in np.argsort(rms)[::-1][: max(1, a.anchors)]]
+    anchor, pos, corr = None, None, 0.0
+    for i in order:
+        if rms[i] < a.silence:
+            break
+        p, c = xcorr_best(ref, cap[list(starts)[i] : list(starts)[i] + win], 0, len(ref) - win)
+        if p is not None and (anchor is None or c > corr):
+            anchor, pos, corr = list(starts)[i], p, c
+        if c >= a.anchor_corr:
+            break
+    if pos is None or corr < a.anchor_corr:
+        print("no stretch of the reference matches a loud window (best corr %.3f of %d tried)" % (corr, len(order)))
         sys.exit(1 if a.require_match is not None else 0)
     shift = pos - anchor  # reference index = capture index + shift
     print("anchor: capture %.2f s = reference %.2f s (corr %.4f)" % (anchor / rate, pos / rate, corr))
