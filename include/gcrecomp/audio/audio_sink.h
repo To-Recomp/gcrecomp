@@ -77,8 +77,8 @@ private:
 };
 
 /// Wraps `inner` so that everything submitted is also written to `path` as a 16-bit stereo WAV
-/// file (one rate for the whole file: the rate at the first submit). The header is kept valid
-/// after every block, so a killed process leaves a playable file. Returns `inner` unchanged when
+/// file (one rate for the whole file: the rate at the first submit). A thread of its own writes the queued
+/// blocks and the header every 100 ms, so a killed process leaves a playable file that lacks at most the last 100 ms. Returns `inner` unchanged when
 /// the file cannot be created.
 std::unique_ptr<AudioSink> make_wav_dump_sink(std::unique_ptr<AudioSink> inner, const std::string& path);
 

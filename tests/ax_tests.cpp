@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 // AX microcode HLE: the mail protocol, voice decoding (PCM16 and DSP ADPCM), the volume path and
 // the output order, against hand-computed expectations; plus the WAV dump sink.
+#include <chrono>
 #include <cstdio>
+#include <thread>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -210,16 +212,21 @@ void test_wav_dump_sink() {
         sink->submit(block, 3);
         sink->submit(block, 3);
         CHECK(sink->queued_frames() == 6);  // forwarded to the inner sink
-        // the header is valid before the sink is closed
-        std::FILE* f = std::fopen(path.c_str(), "rb");
-        CHECK(f != nullptr);
-        if (f) {
-            uint8_t h[44] = {};
-            CHECK(std::fread(h, 1, 44, f) == 44);
-            CHECK(std::memcmp(h, "RIFF", 4) == 0 && std::memcmp(h + 8, "WAVEfmt ", 8) == 0);
-            CHECK(h[40] == 24);  // data bytes: 6 frames * 4
-            std::fclose(f);
+        // the header is valid before the sink is closed: the writer thread brings it up to date within 100 ms
+        uint8_t h[44] = {};
+        for (int tries = 0; tries < 100; ++tries) {
+            std::FILE* f = std::fopen(path.c_str(), "rb");
+            CHECK(f != nullptr);
+            if (f) {
+                std::memset(h, 0, sizeof h);
+                CHECK(std::fread(h, 1, 44, f) == 44);
+                std::fclose(f);
+            }
+            if (h[40] == 24) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
+        CHECK(std::memcmp(h, "RIFF", 4) == 0 && std::memcmp(h + 8, "WAVEfmt ", 8) == 0);
+        CHECK(h[40] == 24);  // data bytes: 6 frames * 4
     }
     std::FILE* f = std::fopen(path.c_str(), "rb");
     CHECK(f != nullptr);
