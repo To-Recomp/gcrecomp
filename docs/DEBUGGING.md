@@ -16,6 +16,7 @@ Switches and tools for finding out why a frame looks wrong. Nothing here needs a
 | `GP_DUMP_TEX=dir` | Writes the textures the game uses as PPM files (`tex_NN_fmtF_WxH_ADDR.ppm`, alpha shown over grey). Each (address, format, size) is written once. |
 | `GP_DUMP_TEX_MAX=n` | How many textures `GP_DUMP_TEX` writes (default 60). |
 | `GP_DUMP_TEX_AFTER=n` | Skip textures used before frame `n` (a movie, an earlier scene). |
+| `GP_FRAME_HASH=1` | One `[framehash] <n> <hash>` line per presented frame (FNV-1a of the window's pixels; costs a read-back of every frame): tells whether two builds draw the same pictures without keeping screenshots. |
 | `GP_SHOT_EVERY=n` | Screenshot (PPM, window size) every `n` presented frames, into the screenshot directory of the host program. A frame is 3 to 4 MB: at 60 a second that is 200 MB a second. The player build (`tos_game`) writes none of these unless `GP_SHOT_EVERY` is set (`Config::max_screenshots` < 0): `TOS_SCREENSHOT_DIR` alone only receives the `shot` commands of a script. |
 | `GP_XHIST=1` | Histogram of XF register writes at exit. |
 | `GP_TEX_VALIDATE=always` | Re-reads every texture's guest bytes on every use, as the renderer did before the write stamps (docs/BENCHMARK.md): a texture that looks stale with the default and right with this has a writer into guest RAM that does not call `Memory::mark_written`. Without it a texture is re-read when a store touched its pages, and in any case every 120 presented frames. |
@@ -218,7 +219,8 @@ Environment switches:
 
 | Variable | Effect |
 | --- | --- |
-| `GCRECOMP_DUMP_AUDIO=file.wav` | Everything played, as a 16-bit stereo WAV (valid after every block). |
+| `GCRECOMP_DUMP_AUDIO=file.wav` | Everything played, as a 16-bit stereo WAV. A thread of its own writes it every 100 ms (the header too), so a killed process leaves a playable file that lacks at most the last 100 ms. Written by the guest thread at every block, the dump put holes in the sound it recorded: see "Audio" below. |
+| `GCRECOMP_AUDIO_STATS=1` | Only the once-a-second line of `GCRECOMP_AUDIO_TRACE` (below), without that variable's other output. |
 | `GCRECOMP_AUDIO_TRACE=1` | Once a second: DMA blocks started, all-zero blocks, underruns, sink stalls, longest gap between polls, block size, rate, sink queue. |
 | `GCRECOMP_AI_LEAD_MS=n` | How far ahead of playback the AI DMA runs, in ms of audio (default 60). The scheduler advances the DMA on its own timer, so the longest gap between polls stays near 3 ms; the real AI has no lead. |
 | `GCRECOMP_LATE_TRACE=ms` | `[late]` lines for an idle wake later than `ms` after its deadline, and for a `GXDrawDone` that waited longer than `ms` for the renderer. For hunting stalls of the guest. |
@@ -230,12 +232,21 @@ A sink that holds a full lead and does not drain for 250 ms (device suspended or
 its real-time pace on the host clock and discards the audio, so the game does not freeze (`[AI] the audio device
 stopped consuming`).
 
-On a slow host a poll can start several DMA blocks at once. The SDK starts an AX frame from the AI callback only when the
-previous frame's DSP interrupt has been handled, so the DSP interrupt is delivered right after every AI callback
-(`run_callback`), not once after the poll: on the Windows i7-6700K (USA, 125 s of title-menu script) the AX model ran 25 157
-frames before that, for about 41 700 blocks (125 s of 3 ms; the DMA replayed an old buffer for the rest, and neither the title
-music nor the movie sound matched its file), and 41 540 frames for 41 724 blocks after. Compare `[AX] lists` with `[AI] blocks`
-in a run's log (`GCRECOMP_AX_TRACE=1`, `GCRECOMP_AUDIO_TRACE=1`): they should differ by a few.
+On a slow host, or after any stall of the guest thread, one poll starts several DMA blocks at once. The SDK starts an AX frame from
+the AI callback only when the previous frame's DSP interrupt has been handled, so the DSP interrupt is delivered right after
+every AI callback (`run_callback`), not once after the poll. Measured on the Windows i7-6700K (USA, 125 s of title-menu script, with
+the dump written at every block, see below): 25 157 AX frames ran for about 41 700 blocks (125 s of 3 ms) before the change, and
+41 540 for 41 724 blocks after. Compare `[AX] lists` with `[AI] blocks` in a run's log (`GCRECOMP_AX_TRACE=1`,
+`GCRECOMP_AUDIO_TRACE=1`): they should differ by a few.
+
+**A dump must not stall what it records.** The WAV dump used to seek, write, seek, write the header and flush at every 3 ms block,
+on the guest thread. On a Windows machine with real-time protection that stalled the guest, often enough to put silence into the
+opening movie's sound (the mechanism, the flushes themselves or a file system filter, was not pinned down; stalls of milliseconds are inferred, not timed): against the movie's own audio track (`tools/audio-match.py`, 1 s windows) no run of
+about 40 with the synchronous dump and no per-block print matched more than 66 % of them (in a third of them not even the
+loudest window matched), and the three runs with the writer thread matched 89 %, 97 % and 100 %. Any print to stderr at every block (`GCRECOMP_AUDIO_TRACE`, `GCRECOMP_AI_BLOCKLOG`) also made the sound
+right, by whatever it does to the I/O timing; that is what led here. Delays, yields, thread priority, processor affinity, a 1 ms ticker
+thread, the CPU clock (105 % during the movie) and compile flags had no effect. When a measurement of the sound is wrong, check what
+the measuring does to the guest thread first.
 
 Windows 11 stops honouring `timeBeginPeriod(1)` for a process whose window is minimised or hidden (`tools/win_timer_probe.cpp`: a
 1 ms sleep takes 15.8 ms then, 2.0 ms otherwise). `src/os/threads.cpp` opts out with
