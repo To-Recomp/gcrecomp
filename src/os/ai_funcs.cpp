@@ -77,7 +77,12 @@ bool audio_trace_enabled() {
 }
 
 void trace_stats(std::chrono::steady_clock::time_point now) {
-    const bool enabled = audio_trace_enabled();
+    // GCRECOMP_AUDIO_STATS=1: only this once-a-second line; GCRECOMP_AUDIO_TRACE=1 also prints at every AIInitDMA of a new size or caller.
+    static const bool stats_only = [] {
+        const char* v = std::getenv("GCRECOMP_AUDIO_STATS");
+        return v && *v && std::strcmp(v, "0") != 0;
+    }();
+    const bool enabled = stats_only || audio_trace_enabled();
     static auto last = now;
     if (!enabled || now - last < std::chrono::seconds(1)) return;
     last = now;
