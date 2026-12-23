@@ -230,6 +230,17 @@ A sink that holds a full lead and does not drain for 250 ms (device suspended or
 its real-time pace on the host clock and discards the audio, so the game does not freeze (`[AI] the audio device
 stopped consuming`).
 
+On a slow host a poll can start several DMA blocks at once. The SDK starts an AX frame from the AI callback only when the
+previous frame's DSP interrupt has been handled, so the DSP interrupt is delivered right after every AI callback
+(`run_callback`), not once after the poll: on the Windows i7-6700K (USA, 125 s of title-menu script) the AX model ran 25 157
+frames before that, for about 41 700 blocks (125 s of 3 ms; the DMA replayed an old buffer for the rest, and neither the title
+music nor the movie sound matched its file), and 41 540 frames for 41 724 blocks after. Compare `[AX] lists` with `[AI] blocks`
+in a run's log (`GCRECOMP_AX_TRACE=1`, `GCRECOMP_AUDIO_TRACE=1`): they should differ by a few.
+
+Windows 11 stops honouring `timeBeginPeriod(1)` for a process whose window is minimised or hidden (`tools/win_timer_probe.cpp`: a
+1 ms sleep takes 15.8 ms then, 2.0 ms otherwise). `src/os/threads.cpp` opts out with
+`PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION`, so the AI and DSP polls keep their pace with a minimised window.
+
 The AX model follows the version of the microcode the game uploaded, identified by Dolphin's HashEctor over its code
 (`GCRECOMP_AX_TRACE=1` prints `[dsp] ucode (crc XXXXXXXX) starts`). `4E8A8B21`, the first GameCube AX (Tales of
 Symphonia), reads a voice's mixer control word as "aux A / aux B / surround / ramp" with main L and R always mixed, has no

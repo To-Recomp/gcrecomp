@@ -54,6 +54,11 @@ void run_callback() {
     PPCContext saved = *g_ai.ctx;
     const bool was_enabled = sched::interrupts_exchange(false);  // as in an interrupt handler
     g_func_table.call(g_ai.callback, g_ai.ctx, g_ai.mem);
+    // The AX frame the callback started ends before the next block would (a few hundred microseconds of DSP time against
+    // 3 or 5 ms), and the SDK starts a frame only when the previous one has ended: deliver that interrupt now, not after
+    // the poll. When a late guest makes one poll start several blocks, the later callbacks would otherwise find the frame
+    // still open, skip theirs and leave the DMA replaying an old buffer (heard as stutter; on a slow machine 40 % of the frames).
+    dsp_deliver_pending(g_ai.ctx, g_ai.mem);
     *g_ai.ctx = saved;
     sched::interrupts_exchange(was_enabled);
 }
