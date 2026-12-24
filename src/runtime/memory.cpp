@@ -201,8 +201,8 @@ void Memory::guard_read_slow(uint32_t off, uint32_t len) const {
     if (!read_guard_hook) return;
     // The page bits first, without the lock: translate_impl() comes here for every host pointer while a copy is pending.
     {
-        const uint32_t pg = off >> PAGE_SHIFT, last = (off + len - 1) >> PAGE_SHIFT;
-        if (!guard_overflow.load(std::memory_order_relaxed) && last < 512 * 64 &&
+        const uint32_t pg = guard_page(off), last = guard_page(off + len - 1);
+        if (!guard_overflow.load(std::memory_order_relaxed) && last < GUARD_PAGES &&
             !((guard_pages[pg >> 6].load(std::memory_order_relaxed) >> (pg & 63)) & 1) &&
             !(last != pg && ((guard_pages[last >> 6].load(std::memory_order_relaxed) >> (last & 63)) & 1)))
             return;
@@ -249,10 +249,7 @@ uint8_t* Memory::translate_impl(uint32_t addr, bool count) {
         return hw_regs + (addr - HW_REG_BASE);
     }
     // The locked cache, used as a 16 KB scratchpad: 0xE0000000 - 0xE0003FFF
-    if ((addr & 0xFFFFC000u) == 0xE0000000u) {
-        static uint8_t locked_cache[0x4000];
-        return locked_cache + (addr & 0x3FFFu);
-    }
+    if (in_locked_cache(addr)) return const_cast<uint8_t*>(locked_cache) + (addr & (LOCKED_CACHE_SIZE - 1));
     // Out of range - rate-limit warnings
     static uint32_t bad_count = 0;
     if (bad_count < 10) {
@@ -289,12 +286,22 @@ static void vi_beam_read(const uint8_t* hw_regs, uint32_t addr) {
 
 // Big-endian reads (GameCube byte order)
 uint8_t Memory::read8_slow(uint32_t addr) const {
+    if (GCRECOMP_LIKELY(in_locked_cache(addr))) {
+        tick(addr);
+        return locked_cache[addr & (LOCKED_CACHE_SIZE - 1)];
+    }
     addr = hw_fold(addr);
     if (hollywood::owns(addr)) return uint8_t(hollywood::read(addr, 1));
     return *translate(addr);
 }
 
 uint16_t Memory::read16_slow(uint32_t addr) const {
+    if (GCRECOMP_LIKELY(in_locked_cache(addr)) && (addr & (LOCKED_CACHE_SIZE - 1)) <= LOCKED_CACHE_SIZE - 2) {
+        tick(addr);
+        uint16_t v;
+        std::memcpy(&v, locked_cache + (addr & (LOCKED_CACHE_SIZE - 1)), 2);
+        return big16(v);
+    }
     addr = hw_fold(addr);
     if (hollywood::owns(addr)) return uint16_t(hollywood::read(addr, 2));
     // Spin-detection: when a HW reg is read >100K times in a row from
@@ -326,6 +333,12 @@ uint16_t Memory::read16_slow(uint32_t addr) const {
 }
 
 uint32_t Memory::read32_slow(uint32_t addr) const {
+    if (GCRECOMP_LIKELY(in_locked_cache(addr)) && (addr & (LOCKED_CACHE_SIZE - 1)) <= LOCKED_CACHE_SIZE - 4) {
+        tick(addr);
+        uint32_t v;
+        std::memcpy(&v, locked_cache + (addr & (LOCKED_CACHE_SIZE - 1)), 4);
+        return big32(v);
+    }
     addr = hw_fold(addr);
     if (hollywood::owns(addr)) return hollywood::read(addr, 4);
     if (is_dsp_reg(addr)) return g_dsp.read(addr - DspInterface::kBase, 4);
@@ -472,6 +485,11 @@ void (*g_gp_sync)() = nullptr;
 static constexpr uint32_t kWgpAddr = 0xCC008000;
 
 void Memory::write8_slow(uint32_t addr, uint8_t val) {
+    if (GCRECOMP_LIKELY(in_locked_cache(addr)) && watch_count == 0) {
+        tick(addr);
+        locked_cache[addr & (LOCKED_CACHE_SIZE - 1)] = val;
+        return;
+    }
     addr = hw_fold(addr);
     guard_range(addr, 1);
     watch_check(addr, 1, val);
@@ -487,6 +505,12 @@ void Memory::write8_slow(uint32_t addr, uint8_t val) {
 }
 
 void Memory::write16_slow(uint32_t addr, uint16_t val) {
+    if (GCRECOMP_LIKELY(in_locked_cache(addr)) && (addr & (LOCKED_CACHE_SIZE - 1)) <= LOCKED_CACHE_SIZE - 2 && watch_count == 0) {
+        tick(addr);
+        const uint16_t v = big16(val);
+        std::memcpy(locked_cache + (addr & (LOCKED_CACHE_SIZE - 1)), &v, 2);
+        return;
+    }
     addr = hw_fold(addr);
     guard_range(addr, 2);
     watch_check(addr, 2, val);
@@ -514,6 +538,12 @@ void Memory::write16_slow(uint32_t addr, uint16_t val) {
 }
 
 void Memory::write32_slow(uint32_t addr, uint32_t val) {
+    if (GCRECOMP_LIKELY(in_locked_cache(addr)) && (addr & (LOCKED_CACHE_SIZE - 1)) <= LOCKED_CACHE_SIZE - 4 && watch_count == 0) {
+        tick(addr);
+        const uint32_t v = big32(val);
+        std::memcpy(locked_cache + (addr & (LOCKED_CACHE_SIZE - 1)), &v, 4);
+        return;
+    }
     addr = hw_fold(addr);
     guard_range(addr, 4);
     watch_check(addr, 4, val);

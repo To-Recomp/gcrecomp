@@ -49,6 +49,34 @@ int main() {
     CHECK(m.written_since(0x90100000, 0x2000, clock));
     CHECK(m.written_since(0xD0100000, 0x2000, clock));  // the uncached mirror names the same pages
     CHECK(!m.written_since(0x90200000, 0x2000, clock));
+
+    // The locked cache (16 KB scratchpad at 0xE0000000): big-endian at every width, the first and last bytes, kept apart from RAM.
+    m.write32(0xE0000000, 0x01020304);
+    CHECK(m.read8(0xE0000000) == 0x01 && m.read8(0xE0000003) == 0x04 && m.read16(0xE0000002) == 0x0304);
+    m.write16(0xE0003FFE, 0xA1B2);
+    m.write8(0xE0003FFD, 0x7F);
+    CHECK(m.read32(0xE0003FFC) == 0x007FA1B2);
+    CHECK(*m.translate(0xE0003FFF) == 0xB2 && m.locked_cache[0x3FFF] == 0xB2);  // translate() and the accessors see one buffer
+    m.write32(0xE0001234, 0xDEADBEEF);
+    CHECK(m.readf32(0xE0001234) != 0.0f && m.read32(0xE0001234) == 0xDEADBEEF);
+
+    // The read guard on both RAM blocks: a read inside a guarded range calls the hook, one outside it does not.
+    static int hook_calls;
+    m.read_guard_hook = [](uint32_t, uint32_t) { ++hook_calls; };
+    const uint32_t lo[2] = {0x00100000, 0x10100000}, hi[2] = {0x00102000, 0x10102000};
+    m.set_read_guard(lo, hi, 2);
+    for (const uint32_t a : {0x80100000u, 0x80101FFCu, 0x90100000u, 0x90101FFCu, 0xD0100800u}) {
+        hook_calls = 0;
+        (void)m.read32(a);
+        CHECK(hook_calls == 1);
+    }
+    for (const uint32_t a : {0x800FFFFCu, 0x80102000u, 0x900FFFFCu, 0x90102000u, 0x93FFFFFCu, 0x80000040u}) {
+        hook_calls = 0;
+        (void)m.read32(a);
+        CHECK(hook_calls == 0);
+    }
+    m.set_read_guard(lo, hi, 0);
+    m.read_guard_hook = nullptr;
     m.shutdown();
 
     // A GameCube allocates no MEM2: MEM1 only, 0x90000000 is not RAM.

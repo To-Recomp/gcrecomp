@@ -288,6 +288,12 @@ struct Memory {
     uint8_t* ram = nullptr;
     // Hardware register space (absorbs reads/writes to 0xCC000000-0xCC00FFFF)
     alignas(8) uint8_t hw_regs[HW_REG_SIZE] = {};
+    // The locked cache, used as a 16 KB scratchpad at 0xE0000000 (the SDK's picture decoder and memory copies run in it): the
+    // *_slow accessors test for it first, so that an access costs a call and not the whole general path.
+    static constexpr uint32_t LOCKED_CACHE_BASE = 0xE0000000;
+    static constexpr uint32_t LOCKED_CACHE_SIZE = 0x4000;
+    static constexpr bool in_locked_cache(uint32_t addr) { return (addr & ~(LOCKED_CACHE_SIZE - 1)) == LOCKED_CACHE_BASE; }
+    alignas(16) uint8_t locked_cache[LOCKED_CACHE_SIZE] = {};
 
     // Allocate the backing buffer. Defaults to 24 MB (standard GameCube).
     // Pass a larger size for Triforce (48 MB) or other variants. `mem2` (Wii: 64 MB) adds a second block at MEM2_BASE.
@@ -467,6 +473,14 @@ struct Memory {
     void (*read_guard_hook)(uint32_t off, uint32_t len) = nullptr;
     // One bit per page of RAM (up to 128 MB; guard_overflow when a range lies beyond) for the pages the ranges touch: a read that
     // is on none of them, nearly all of them, skips the out-of-line range test.
+    // The bits cover MEM1 below 64 MB, then MEM2's first 64 MB (guard_page()): a Wii's decoded video lives in MEM2, and an offset the
+    // bitmap does not cover costs every read of it the out-of-line range test.
+    static constexpr uint32_t GUARD_PAGES = 512 * 64;
+    static constexpr uint32_t guard_page(uint32_t off) {
+        return off < (GUARD_PAGES / 2) << PAGE_SHIFT ? off >> PAGE_SHIFT
+               : off < MEM2_OFFSET                   ? GUARD_PAGES
+                                                     : ((off - MEM2_OFFSET) >> PAGE_SHIFT) + GUARD_PAGES / 2;
+    }
     std::atomic<uint64_t> guard_pages[512] = {};
     std::atomic<bool> guard_overflow{false};
     void set_read_guard(const uint32_t* lo, const uint32_t* hi, uint32_t count) {
@@ -478,12 +492,12 @@ struct Memory {
             guard_lo[i] = lo[i];
             guard_hi[i] = hi[i];
             if (hi[i] <= lo[i]) continue;
-            const uint32_t last = (hi[i] - 1) >> PAGE_SHIFT;
-            if (last >= 512 * 64) {
-                overflow = true;
+            const uint32_t first = guard_page(lo[i]), last = guard_page(hi[i] - 1);
+            if (last >= GUARD_PAGES || last < first || last - first != ((hi[i] - 1) >> PAGE_SHIFT) - (lo[i] >> PAGE_SHIFT)) {
+                overflow = true;  // beyond the bitmap, or a range that spans MEM1 and MEM2
                 continue;
             }
-            for (uint32_t pg = lo[i] >> PAGE_SHIFT; pg <= last; ++pg) bits[pg >> 6] |= uint64_t(1) << (pg & 63);
+            for (uint32_t pg = first; pg <= last; ++pg) bits[pg >> 6] |= uint64_t(1) << (pg & 63);
         }
         for (uint32_t w = 0; w < 512; ++w) guard_pages[w].store(bits[w], std::memory_order_relaxed);
         guard_overflow.store(overflow, std::memory_order_relaxed);
@@ -493,8 +507,8 @@ struct Memory {
     void guard_read_slow(uint32_t off, uint32_t len) const;
     GCRECOMP_FORCE_INLINE void guard_read(uint32_t off, uint32_t len) const {
         if (GCRECOMP_UNLIKELY(guard_count.load(std::memory_order_relaxed) != 0)) {
-            const uint32_t pg = off >> PAGE_SHIFT, last = (off + len - 1) >> PAGE_SHIFT;
-            if (GCRECOMP_UNLIKELY(guard_overflow.load(std::memory_order_relaxed) || last >= 512 * 64 ||
+            const uint32_t pg = guard_page(off), last = guard_page(off + len - 1);
+            if (GCRECOMP_UNLIKELY(guard_overflow.load(std::memory_order_relaxed) || last >= GUARD_PAGES ||
                                   ((guard_pages[pg >> 6].load(std::memory_order_relaxed) >> (pg & 63)) & 1) ||
                                   (last != pg && ((guard_pages[last >> 6].load(std::memory_order_relaxed) >> (last & 63)) & 1))))
                 guard_read_slow(off, len);

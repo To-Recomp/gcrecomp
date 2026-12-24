@@ -109,6 +109,12 @@ sites of the game; it pays only for guest-heavy scenes (the classroom is bound b
 compile time and twice the binary. `-fno-plt` / `-fno-semantic-interposition` do nothing here: the recompiled functions call each
 other directly inside one executable.
 
+Wii, decoding the opening movie of Tales of Symphonia: Dawn of the New World (`gdb` samples of the stack): a read of MEM2 went through the
+out-of-line range test whenever a read guard was set (the page bitmap stopped at 128 MB of the host span, MEM2 starts at 256 MB), and
+every access of the locked cache (the SDK's picture decoder works in it) took the general slow path. Both are fixed (`Memory::guard_page`,
+`Memory::in_locked_cache`): the guest thread's idle share over the movie went from 52-64 % to 66-72 % on Linux. Inlining every accessor
+(`GCRECOMP_FORCE_INLINE_MEMORY`) gave nothing on that game (binary 87 MB against 25 MB).
+
 ## Results of the speed work (Tales of Symphonia, PAL French; 16-core desktop with an AMD GPU, nice 19)
 
 `tools/benchmark.py ... tos-new-game.txt` (the opening is wall-clock driven: the game logic runs per retrace, so "fps" is the
