@@ -2,8 +2,8 @@ name: CI
 
 on:
   push:
-    branches: [main, "issue-*"]
-  pull_request:
+    tags: ["v*"]
+  workflow_dispatch:
 
 jobs:
   build:
