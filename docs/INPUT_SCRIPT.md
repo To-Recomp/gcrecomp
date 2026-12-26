@@ -26,7 +26,7 @@ condition holds, `press` does not block (the button is held while later commands
 | `press BTN[+BTN...] [hold=N]` | Holds the buttons for `N` frames (default 5) from this frame. |
 | `at N` | Waits until retrace frame `N` (1-based, counted from the start of the run). |
 | `stick X Y [hold=N]` / `stick DIR[+DIR...] [hold=N]` | Holds the main stick (`X`, `Y` in -128..127, y up; or `up`, `down`, `left`, `right` joined by `+`, which deflect to 100) for `N` frames (default 5): walking. `stick neutral` is a no-op that lasts `N` frames. |
-| `cstick ...` | Same for the C-stick (camera). |
+| `cstick ...` | Same for the C-stick (camera). On a Wii game it moves the Wii Remote's pointer (`src/os/wpad_funcs.cpp`): a velocity, 1.6 of the screen's 2 units per second at full deflection and 60 Hz, so `cstick -80 80 hold=90` then a counted `hold` reaches a known point; `press trigger-r` is the Nunchuk Z. |
 | `stick-until-file TEXT DIR[+DIR...]... [every=N] [hold=N]` | Like `press-until-file` for the main stick: every `N` frames (default 120) starts holding the next of the listed directions (held `hold` frames, default `N`: walking without a pause), in turn, until the game opens a matching file, then lets go of the stick. Walk in a square until a battle loads: `stick-until-file BTL/BTLlloyd.cab down left down right every=300 timeout=240`. |
 | `wait N` | Waits `N` retrace frames. |
 | `wait-seconds S` | Waits `S` seconds of wall time. |
