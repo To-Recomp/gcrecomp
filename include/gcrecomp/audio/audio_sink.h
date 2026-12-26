@@ -82,6 +82,11 @@ private:
 /// the file cannot be created.
 std::unique_ptr<AudioSink> make_wav_dump_sink(std::unique_ptr<AudioSink> inner, const std::string& path);
 
+/// Seconds of audio the WAV dump sinks of this process have written so far (the dump's own clock: samples submitted over the rate
+/// of the file), or a negative number when none has received a block. A scripted run prints it with its frame counter (`[dump]`
+/// lines of the log), which is how a game event is placed on the dump when the guest ran at another speed than 1 or stalled.
+double wav_dump_seconds();
+
 /// SDL3 sink (default playback device, SDL does the resampling to the device rate). Returns
 /// nullptr when the library was built without SDL3.
 std::unique_ptr<AudioSink> make_sdl_sink();

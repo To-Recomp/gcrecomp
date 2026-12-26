@@ -863,6 +863,8 @@ void set_game_root(const std::string& path);
 // game to open a file. A Wii game opens nothing the host can see (its SDK parses the FST itself), so
 // /dev/di reports a file when a read starts in a file other than the previous read's: the same event.
 void take_opened_disc_files(std::vector<std::string>& out);
+/// Seconds of audio written to the GCRECOMP_DUMP_AUDIO file so far (negative: no dump); the scripted run logs it with the frame counter.
+double audio_dump_seconds();
 void note_opened_disc_file(const std::string& path);
 
 // Memory card in slot A. The card is reported only while `g_card_inserted` is true and an image path

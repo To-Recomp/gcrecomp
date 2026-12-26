@@ -247,6 +247,8 @@ const Entry kTable[] = {
 
 }  // namespace
 
+double audio_dump_seconds() { return audio::wav_dump_seconds(); }
+
 void ai_hle_reset(audio::AudioSink* sink) {
     g_ai = AiState{};
     g_ai.sink = sink;

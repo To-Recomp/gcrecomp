@@ -2,6 +2,7 @@
 //
 // WAV dump: a sink decorator that also writes what is played to a file, to check the audio
 // without listening (GCRECOMP_DUMP_AUDIO=file.wav).
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -16,6 +17,9 @@ namespace gcrecomp::audio {
 namespace {
 
 constexpr uint32_t kHeaderBytes = 44;
+
+std::atomic<uint64_t> g_dumped_frames{0};  // blocks submitted to a dump sink, in frames of the file's rate
+std::atomic<uint32_t> g_dump_rate{0};      // the rate of the file (0: nothing submitted yet)
 
 void put32(uint8_t* p, uint32_t v) {
     for (int i = 0; i < 4; ++i) p[i] = uint8_t(v >> (8 * i));
@@ -55,9 +59,11 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         if (!started_) {
             started_ = true;
+            g_dump_rate = rate_;
             write_header();  // the file is a valid, empty WAV from the first block on
             writer_ = std::thread([this] { run(); });
         }
+        g_dumped_frames += frames;
         const size_t at = pending_.size();
         pending_.resize(at + frames * 4);
         for (size_t i = 0; i < frames * 2; ++i) put16(&pending_[at + 2 * i], uint16_t(interleaved[i]));
@@ -133,6 +139,11 @@ private:
 };
 
 }  // namespace
+
+double wav_dump_seconds() {
+    const uint32_t rate = g_dump_rate;
+    return rate ? double(g_dumped_frames.load()) / rate : -1.0;
+}
 
 std::unique_ptr<AudioSink> make_wav_dump_sink(std::unique_ptr<AudioSink> inner, const std::string& path) {
     std::FILE* f = std::fopen(path.c_str(), "wb");

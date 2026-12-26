@@ -643,6 +643,9 @@ uint16_t run_script() {
     o.presented = g_presented;
     o.sig = g_signature.empty() ? nullptr : &g_signature;
     o.sig_at = g_signature_at;
+    // Every 300 frames the clock of the audio dump, to place the events of the log on the dump (docs/DEBUGGING.md).
+    if (g_frame % 300 == 0)
+        if (const double dump = audio_dump_seconds(); dump >= 0) std::fprintf(stderr, "[dump] frame %d: %.3f s\n", g_frame, dump);
     take_opened_disc_files(o.files);
     for (const std::string& f : o.files) std::fprintf(stderr, "[script] frame %d: game opened %s\n", g_frame, f.c_str());
     const uint16_t buttons = g_script.step(o);
