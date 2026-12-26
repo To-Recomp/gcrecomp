@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Wii Remote HLE (src/os/wpad_funcs.cpp): KPADRead shows the host pad as a Wii Remote with a Nunchuk (buttons, stick, extension
-// type) and the Nunchuk can be left out; WPADProbe sees the remote.
+// type) whose pointer the right stick drives, and the Nunchuk can be left out; WPADProbe sees the remote.
 #include <cstdio>
 #include <cstdlib>
 
@@ -54,6 +54,31 @@ int main(int argc, char** argv) {
     g_pad[0].buttons = 0x0040;                                // L: the Nunchuk C button; the others are released
     CHECK(read_remote(m, out) == 1);
     CHECK(m.read32(out) == 0x4000u && m.read32(out + 4) == 0x4000u && m.read32(out + 8) == (0x0800u | 0x0400u | 0x2000u));
+
+    // The pointer: off screen until the right stick (or Z) is used, moved by the stick (up is -y), kept where it was left,
+    // inside the screen, and gone again after a while.
+    g_pad[0].buttons = 0;
+    g_pad[0].substick_x = 10;  // inside the dead zone
+    CHECK(read_remote(m, out) == 1);
+    CHECK(m.read8(out + 0x5E) == 0);
+    g_pad[0].substick_x = 80;
+    g_pad[0].substick_y = 40;
+    for (int i = 0; i < 6; ++i) read_remote(m, out);
+    CHECK(m.read8(out + 0x5E) == 2);
+    const float x = m.readf32(out + 0x20), y = m.readf32(out + 0x24);
+    CHECK(x > 0.15f && x < 0.17f);
+    CHECK(y < -0.07f && y > -0.09f);
+    g_pad[0].substick_x = g_pad[0].substick_y = 0;
+    for (int i = 0; i < 60; ++i) read_remote(m, out);
+    CHECK(m.read8(out + 0x5E) == 2 && m.readf32(out + 0x20) == x && m.readf32(out + 0x24) == y);
+    for (int i = 0; i < 400; ++i) read_remote(m, out);
+    CHECK(m.read8(out + 0x5E) == 0);
+    g_pad[0].buttons = 0x0020;  // Z alone shows it, where it was left
+    read_remote(m, out);
+    CHECK(m.read8(out + 0x5E) == 2 && m.readf32(out + 0x20) == x);
+    g_pad[0].substick_x = -80;
+    for (int i = 0; i < 300; ++i) read_remote(m, out);
+    CHECK(m.readf32(out + 0x20) == -1.0f);
 
     PPCContext ctx{};
     ctx.r[3] = 0;
