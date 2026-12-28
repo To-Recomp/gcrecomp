@@ -7,6 +7,7 @@
 #include <string>
 
 #include "gcrecomp/runtime.h"
+#include "test_env.h"
 
 using namespace gcrecomp;
 
@@ -29,15 +30,17 @@ int main() {
     CHECK(!patch_listed(nullptr, "a"));
     CHECK(patch_listed("x,,a", "a"));       // empty entries are harmless
 
-    unsetenv("GCRECOMP_PATCHES");
+    unset_env("GCRECOMP_PATCHES");
     CHECK(patches_list().empty());          // nothing is on unless asked for
     patches_default("uncap_field_fps");
     CHECK(patches_list() == "uncap_field_fps");
-    setenv("GCRECOMP_PATCHES", "other", 1);
+    set_env("GCRECOMP_PATCHES", "other");
     CHECK(patches_list() == "other");       // the variable replaces the game's default
-    setenv("GCRECOMP_PATCHES", "", 1);
+#ifndef _WIN32   // the Windows CRT cannot hold an empty variable: setting one removes it
+    set_env("GCRECOMP_PATCHES", "");
     CHECK(patches_list().empty());          // an empty variable turns the default off
-    unsetenv("GCRECOMP_PATCHES");
+#endif
+    unset_env("GCRECOMP_PATCHES");
     CHECK(patch_enabled("uncap_field_fps"));   // first use: the default list
     CHECK(!patch_enabled("not_listed"));
 
