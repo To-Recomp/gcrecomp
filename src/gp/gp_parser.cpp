@@ -45,7 +45,7 @@ float State::xf_float(uint32_t addr) const {
     return f;
 }
 
-uint32_t xform_constants(const State& s, uint32_t base_pos_mtx, const uint32_t base_tex_mtx[8], int palette_index, float* d) {
+uint32_t xform_constants(const State& s, uint32_t base_pos_mtx, const uint32_t base_tex_mtx[8], int palette_index, float wide, float* d) {
     const uint32_t ntexgens = std::min<uint32_t>(s.bp[0x00] & 0xF, 8);
     const bool own = palette_index < 0;
     for (uint32_t k = 0; k < 12; ++k) d[k] = own ? s.xf_float(base_pos_mtx * 4 + k) : 0.0f;
@@ -53,9 +53,9 @@ uint32_t xform_constants(const State& s, uint32_t base_pos_mtx, const uint32_t b
         for (uint32_t c = 0; c < 3; ++c) d[12 + r * 4 + c] = own ? s.xf_float(0x400 + (base_pos_mtx & 31) * 3 + r * 3 + c) : 0.0f;
         d[12 + r * 4 + 3] = 0.0f;
     }
-    d[24] = s.xf_float(0x1020), d[25] = s.xf_float(0x1021), d[26] = s.xf_float(0x1022), d[27] = s.xf_float(0x1023);
+    d[24] = s.xf_float(0x1020) * wide, d[25] = s.xf_float(0x1021) * wide, d[26] = s.xf_float(0x1022), d[27] = s.xf_float(0x1023);
     d[28] = s.xf_float(0x1024), d[29] = s.xf_float(0x1025), d[30] = s.xf_float(0x101F), d[31] = s.xf_float(0x101C);  // projection, far, z range
-    d[32] = s.xf[0x1026] != 0 ? 1.0f : 0.0f, d[33] = float(ntexgens), d[34] = 16777215.0f, d[35] = float(palette_index);
+    d[32] = s.xf[0x1026] == 0 ? 0.0f : wide < 1.0f ? 2.0f + wide : 1.0f, d[33] = float(ntexgens), d[34] = 16777215.0f, d[35] = float(palette_index);
     for (uint32_t i = 0; i < ntexgens; ++i) {
         const uint32_t info = s.xf[0x1040 + i];
         float* g = d + 36 + 16 * i;
@@ -73,6 +73,8 @@ void xform_palette(const State& s, float* d) {
 Stats g_stats;
 RenderStats g_render_stats;
 State g_state;
+std::atomic<float> g_projection_x_scale{1.0f};
+std::atomic<bool> g_remove_depth_blur{false};
 std::atomic<uint64_t> g_frames{0};
 std::atomic<long> g_trace_request{-1};  // request_trace_frame(): the frame to trace, overrides GP_TRACE_FRAME
 bool g_graphics = false;
@@ -410,7 +412,7 @@ struct TlutRec {
 };
 struct DrawRec {
     queue::Header h;
-    uint32_t prim, count, pad[8];  // stride, flags, header vec4s sent, texcoord sets, header serial, palette serial
+    uint32_t prim, count, pad[8];  // stride, flags, header vec4s sent, texcoord sets, header serial, palette serial, narrowing (a float's bits)
     // the constants (header, palette) and then count * stride floats follow
 };
 struct CopyRec {
@@ -536,6 +538,7 @@ void sink_draw(const DrawCall& call) {
     r->pad[3] = call.ns;
     r->pad[4] = call.hserial;
     r->pad[5] = call.pserial;
+    std::memcpy(&r->pad[6], &call.narrow, sizeof(float));
     queue::commit(size);
 }
 
@@ -630,6 +633,7 @@ void gl_thread_handle(const queue::Header* h) {
             call.xsent = r->pad[2];
             call.hserial = r->pad[4];
             call.pserial = r->pad[5];
+            std::memcpy(&call.narrow, &r->pad[6], sizeof(float));
             call.xvec4 = call.xsent + (call.new_palette ? uint32_t(kXformPaletteVec4) : 0u);
             call.ns = r->pad[3];
             call.xdata = reinterpret_cast<const float*>(r + 1);
@@ -880,10 +884,12 @@ private:
     float xlast_[kXformHeaderMaxVec4 * 4];
     uint32_t xlast_n_ = 0, xgen_ = 0, xgen_pserial_ = 0;
     bool xgen_pm_ = false;
+    float xgen_wide_ = 1.0f;  // the x scale of the projection the cached header was built with (a 2D backdrop is not narrowed, see keeps_full_width)
     bool xlast_valid_ = false;
     bool pal_dirty_ = true;
     bool xhdr_stale_ = true;  // a write to what the header is made of since it was built (xf_written, cp_write)  // the XF matrix memory changed since the last palette sent with a draw (GCRECOMP_GPU_XFORM)
     uint32_t light_gen_ = 0;  // counts the rebuilds of light_ (what the GL side was sent)
+    uint32_t recent_copies_[4] = {};  // the destinations of the last EFB copies to a texture, newest first (0: none): the pictures of the scene the game draws back
     uint32_t mat_words_[2] = {};
     float mat_cache_[2][4] = {};
     bool mat_valid_ = false;
@@ -1163,6 +1169,14 @@ private:
         const State& s = g_state;
         CopyRequest r;
         r.to_xfb = (value >> 14) & 1;
+        if (r.to_xfb) r.stamp_ns = std::chrono::steady_clock::now().time_since_epoch().count();
+        if (!r.to_xfb) {
+            uint32_t dest, bytes;
+            if (renderer::copy_destination(s, value, &dest, &bytes) && dest != recent_copies_[0]) {
+                for (int i = 3; i > 0; --i) recent_copies_[i] = recent_copies_[i - 1];
+                recent_copies_[0] = dest;
+            }
+        }
         if (!r.to_xfb && g_two_stage && sguard::enabled()) {
             uint32_t dest, bytes;  // the store guard (gp_guard.h): the guest must not store there before the GL thread has written the copy
             if (renderer::copy_destination(s, value, &dest, &bytes)) sguard::add_copy(dest, bytes);
@@ -1295,11 +1309,69 @@ private:
 
     void dump_state() const { std::fputs(state_text().c_str(), stderr); }
 
+    // The depth-of-field pass of the field maps: after the scene's copy to a texture, the game draws that copy back over the picture as full-screen
+    // quads, a little larger than the picture and half transparent, each tested against the scene's depth (compare on, no write), so what is behind
+    // a depth is drawn again, offset and blended: the blur behind the characters. The world map draws its copy back with the depth test off.
+    bool is_depth_blur_pass(Primitive prim, uint32_t count) const {
+        const State& s = g_state;
+        if (prim != kQuads || count != 4 || s.xf[0x1026] == 0) return false;
+        const uint32_t z = s.bp[0x40];
+        if ((z & 1) == 0 || (z & 0x10) != 0 || ((z >> 1) & 7) == 7) return false;  // the depth test on, not always passing, and no depth write
+        return is_scene_copy(0);                                                    // map 0 is a copy of the scene
+    }
+
+    // Whether texture map `m` holds a copy of the scene the game made (EFB to texture) a little while ago.
+    bool is_scene_copy(uint32_t m) const {
+        const State& s = g_state;
+        const uint32_t addr = (s.bp[(m < 4 ? 0x94u : 0xB0u) + m] & 0x1FFFFF) << 5;
+        for (uint32_t c : recent_copies_)
+            if (c != 0 && c == addr) return true;
+        return false;
+    }
+
+    // The widescreen picture shapes narrow the 2D layers to a 4:3 picture in the middle of a wide window. What the game draws over the whole picture as a backdrop is not
+    // narrowed, so it fills the window instead of leaving the scene's sides uncovered: any draw textured with a copy of the scene (the save menu's
+    // background, the shards and the ripples of the battle transitions, the results screen), and an untextured one that reaches the picture's left or right
+    // edge (a fade, a tint, the lines of a gradient veil). Movies and other pictures, textured with something else, stay 4:3.
+    bool keeps_full_width(uint32_t count, const Layout& l, const uint8_t* data) const {
+        const State& s = g_state;
+        if (s.xf[0x1026] == 0 || l.pos == kNone || l.pmidx || l.pos_dec == nullptr) return false;
+        const uint32_t tref = s.bp[0x28];
+        if ((tref & 0x40) != 0) return is_scene_copy(tref & 7);  // stage 0 reads a texture
+        if (count > 64) return false;
+        const uint32_t base_pos_mtx = s.matidx_a & 0x3F;
+        uint32_t skip = 0;
+        for (int i = 0; i < 8; ++i) skip += l.texmidx[i] ? 1u : 0u;
+        const float a = s.xf_float(0x1020), b = s.xf_float(0x1021);  // orthographic: x_ndc = a * x + b
+        float lo = 1e30f, hi = -1e30f;
+        for (uint32_t v = 0; v < count; ++v) {
+            const uint8_t* p = data + size_t(v) * l.size + skip;
+            if (l.pos == kIndex8) p = g_mem.gp_ptr(s.array_base[0]) + size_t(*p) * s.array_stride[0];
+            else if (l.pos == kIndex16) p = g_mem.gp_ptr(s.array_base[0]) + size_t(be16(p)) * s.array_stride[0];
+            float pos[3];
+            l.pos_dec(p, l.pos_scale, pos);
+            const float x = pos[0] * s.xf_float(base_pos_mtx * 4) + pos[1] * s.xf_float(base_pos_mtx * 4 + 1) + pos[2] * s.xf_float(base_pos_mtx * 4 + 2) + s.xf_float(base_pos_mtx * 4 + 3);
+            const float ndc = a * x + b;
+            lo = std::min(lo, ndc), hi = std::max(hi, ndc);
+        }
+        return lo <= -0.99f || hi >= 0.99f;
+    }
+
     void draw(Primitive prim, uint32_t count, const Layout& l, const uint8_t* data) {
         if (count == 0) return;
         ++g_stats.draws;
         g_stats.vertices += count;
         if (!g_graphics) return;
+        if (g_remove_depth_blur.load(std::memory_order_relaxed) && is_depth_blur_pass(prim, count)) return;
+        float wide = g_projection_x_scale.load(std::memory_order_relaxed);  // widescreen: the x scale of the projection, 1 = the game's own
+        if (wide != 1.0f) {
+            // A draw into a part of the picture (the minimap, a portrait) or into a render target the game copies to a texture is not widened, whether its
+            // projection is perspective or orthographic: only what covers the whole picture shows more at the sides. The world map's monsters render
+            // their shadow into a 400x400 viewport with an orthographic projection; narrowing that as a 2D layer squeezed the silhouette the ground then
+            // samples, and the shadow landed beside the monster.
+            if (2.0f * std::fabs(g_state.xf_float(0x101A)) < 600.0f) wide = 1.0f;
+            else if (keeps_full_width(count, l, data)) wide = 1.0f;
+        }
         static uint32_t parse_sample_counter = 0;
         bench::ScopedNs timer(g_render_stats.parse_ns, (++parse_sample_counter & (bench::ScopedNs::kSample - 1)) == 0);  // one draw in eight, counted eight times
 
@@ -1368,10 +1440,10 @@ private:
             }
             // The header is a function of the register state (s.gen counts every BP / XF write) and of the palette: while those are those of the
             // last draw's, so is the header, and it is not built.
-            const bool unchanged = xlast_valid_ && !xhdr_stale_ && xgen_ == s.gen && xgen_pm_ == xpm && (!xpm || xgen_pserial_ == g_pserial);
+            const bool unchanged = xlast_valid_ && !xhdr_stale_ && xgen_ == s.gen && xgen_wide_ == wide && xgen_pm_ == xpm && (!xpm || xgen_pserial_ == g_pserial);
             if (!unchanged) {
-                const uint32_t hdr = xform_constants(s, base_pos_mtx, base_tex_mtx, xpm ? xform_palette_index(g_pserial) : -1, xhdr_);
-                xgen_ = s.gen, xgen_pm_ = xpm, xgen_pserial_ = g_pserial;
+                const uint32_t hdr = xform_constants(s, base_pos_mtx, base_tex_mtx, xpm ? xform_palette_index(g_pserial) : -1, wide, xhdr_);
+                xgen_ = s.gen, xgen_wide_ = wide, xgen_pm_ = xpm, xgen_pserial_ = g_pserial;
                 xhdr_stale_ = false;
                 if (!xlast_valid_ || xlast_n_ != hdr || std::memcmp(xlast_, xhdr_, size_t(hdr) * 16) != 0) {
                     std::memcpy(xlast_, xhdr_, size_t(hdr) * 16);
@@ -1392,9 +1464,9 @@ private:
         stress_point();
 
         // Projection (XF 0x1020..0x1026).
-        const float p0 = s.xf_float(0x1020), p1 = s.xf_float(0x1021), p2 = s.xf_float(0x1022),
-                    p3 = s.xf_float(0x1023), p4 = s.xf_float(0x1024), p5 = s.xf_float(0x1025);
         const bool ortho = s.xf[0x1026] != 0;
+        const float p0 = s.xf_float(0x1020) * wide, p1 = s.xf_float(0x1021) * wide, p2 = s.xf_float(0x1022),
+                    p3 = s.xf_float(0x1023), p4 = s.xf_float(0x1024), p5 = s.xf_float(0x1025);
         // Viewport depth mapping (XF 0x101C zRange, 0x101F far).
         const float z_range = s.xf_float(0x101C), far_z = s.xf_float(0x101F);
 
@@ -1797,6 +1869,7 @@ private:
         call.stride = stride;
         call.gpu_light = gpu_lit;
         call.xform = xform;
+        call.narrow = s.xf[0x1026] != 0 ? wide : 1.0f;
         call.has_nrm = xform && lit;
         call.has_pm = xpm;
         call.new_palette = xpal;
@@ -1874,6 +1947,7 @@ bool start_pipeline(size_t ring_bytes, int stages) {
         qh.acquire = &renderer::acquire_context;
         qh.release = &renderer::release_context;
         qh.idle = &renderer::idle_tick;
+        qh.poll = &renderer::interp_poll;
         if (!queue::start(qh, size_t(32) << 20)) {
             delete g_gl_state;
             g_gl_state = nullptr;

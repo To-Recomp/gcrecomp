@@ -95,6 +95,9 @@ struct DrawCall {
     bool xform = false, has_nrm = false, has_pm = false, new_palette = false;
     uint32_t ns = 0, xvec4 = 0, xsent = 0, hserial = 0, pserial = 0;
     const float* xdata = nullptr;
+    // Widescreen: the x scale a 2D layer was narrowed by (1 = it was not, or it is a 3D scene). The game's scissor box is in the pixels of its own picture, so for a narrowed
+    // layer it is narrowed too, about the centre: the world map's minimap is clipped by one.
+    float narrow = 1.0f;
     // Which vertex array the draw needs: the texcoord sets (0..8), +9 when the shader lights it, 18 + (matrix index ? 18 : 0) + (normal ? 9 : 0) + sets
     // for a transformed one (54 in all).
     int layout() const { return xform ? 18 + (has_pm ? 18 : 0) + (has_nrm ? 9 : 0) + int(ns) : int(ntex()) + (gpu_light ? 9 : 0); }
@@ -106,6 +109,7 @@ struct CopyRequest {
     int x, y, w, h;
     // The frame timeline (bench.h): the stream position of this copy, when the parse thread began the frame and met the copy.
     uint64_t stream_end = 0, parse_first_ns = 0, parse_end_ns = 0;
+    int64_t stamp_ns = 0;  // when the parse thread met a copy to the XFB (steady clock): the game's own frame timing, for the frame interpolation
     bool diag = false;  // a diagnostic bundle is recording this frame (diag.h): the renderer keeps the EFB picture of the copy
 };
 
@@ -115,6 +119,10 @@ extern State g_state;
 extern Stats g_stats;
 extern RenderStats g_render_stats;  // written by the renderer
 extern std::atomic<uint64_t> g_frames;
+// The player's "widen the view" option: the x scale of every perspective projection (1 = the game's own), set by the renderer from the aspect.
+extern std::atomic<float> g_projection_x_scale;
+// The player's "remove the depth blur" option: the draws of the field maps' depth-of-field pass are dropped (gp_parser.cpp, is_depth_blur_pass).
+extern std::atomic<bool> g_remove_depth_blur;
 extern bool g_graphics;
 extern std::string (*g_timeline_text)();
 
@@ -146,11 +154,30 @@ void feed(const uint8_t* data, size_t n);
 // normal matrix, [6] p0..p3, [7] p4, p5, the far depth and the depth range of the viewport, [8] orthographic, the number of texgens, 16777215, and
 // where the palette is (`palette_index`, -1 for a draw without matrix indices, whose position and normal matrices are then in [0..5]; with indices they are
 // zero, so that draws of one object send one header); then per texgen 4 vec4s: row and projective, and the 3 rows of its matrix. Returns the vec4s written.
-uint32_t xform_constants(const State& s, uint32_t base_pos_mtx, const uint32_t base_tex_mtx[8], int palette_index, float* d);
+uint32_t xform_constants(const State& s, uint32_t base_pos_mtx, const uint32_t base_tex_mtx[8], int palette_index, float wide, float* d);
 // The matrix palette (kXformPaletteVec4 vec4s): XF words 0..263 and the normal matrices from 0x400.
 void xform_palette(const State& s, float* d);
 
 namespace renderer {
+// The refresh rates (Hz) the overlay offers for the frame interpolation: the usual ones from 90 to 360, a fixed list.
+std::vector<int> display_refresh_rates();
+// What the overlay's detailed statistics show of the renderer. A figure that cannot be measured is negative (a size or a count, zero).
+struct Snapshot {
+    double game_fps = 0.0;          // the game's own frames a second
+    int internal_w = 0, internal_h = 0;  // what is drawn
+    int window_w = 0, window_h = 0;      // the part of the window the picture fills
+    double gpu_busy = -1.0;         // the share of the time the graphics card spent on the game's frames (0..1)
+    double gpu_ms_per_frame = -1.0; // its time for one of the game's frames
+    double draws_per_frame = -1.0;  // draw calls given to GL for one of the game's frames
+    size_t textures = 0;            // the textures kept
+    double interp_rate = 1.0;       // pictures shown for one of the game's frames (1 = no interpolation)
+    int target_hz = 0;
+    int64_t vram_total_mb = -1, vram_free_mb = -1;
+};
+// From the GL thread only.
+Snapshot stats_snapshot();
+// The GL thread's timed work (the pictures the frame interpolation shows between the game's frames): called before each record and while idle; returns the microseconds until it is next due, or -1.
+int interp_poll();
 bool init(int window_w, int window_h, const char* screenshot_dir, int max_screenshots);
 void shutdown();
 // Room for the vertices of the next draw(): count * `stride` floats (kVertexFloats unless the renderer asked for compact vertices), which the parser fills and passes as DrawCall::vertices.

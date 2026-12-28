@@ -7,7 +7,15 @@
 #include <string>
 
 #include "gcrecomp/runtime.h"
-#include "test_env.h"
+
+#ifdef _WIN32
+// The CRT has no setenv/unsetenv; an empty value removes the variable there.
+static void set_env(const char* name, const char* value) { _putenv_s(name, value); }
+static void unset_env(const char* name) { _putenv_s(name, ""); }
+#else
+static void set_env(const char* name, const char* value) { setenv(name, value, 1); }
+static void unset_env(const char* name) { unsetenv(name); }
+#endif
 
 using namespace gcrecomp;
 
@@ -36,7 +44,7 @@ int main() {
     CHECK(patches_list() == "uncap_field_fps");
     set_env("GCRECOMP_PATCHES", "other");
     CHECK(patches_list() == "other");       // the variable replaces the game's default
-#ifndef _WIN32   // the Windows CRT cannot hold an empty variable: setting one removes it
+#ifndef _WIN32   // an empty variable cannot exist in the Windows CRT
     set_env("GCRECOMP_PATCHES", "");
     CHECK(patches_list().empty());          // an empty variable turns the default off
 #endif

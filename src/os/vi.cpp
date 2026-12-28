@@ -67,7 +67,7 @@ bool note_register_write(const uint8_t* block, uint32_t addr, uint32_t len) {
     auto period = field_period(config);
     if (period == kFieldPeriodPal && pal_at_60hz()) period = kFieldPeriodNtsc;
     RetraceTimer& t = retrace_timer();
-    if (t.period() == period) return false;
+    if (t.base_period() == period) return false;
     t.set_period(period);
     return true;
 }

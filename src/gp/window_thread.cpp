@@ -4,6 +4,10 @@
 #include <cstdio>
 #include <utility>
 
+#if defined(__linux__)
+#include <pthread.h>
+#endif
+
 namespace gcrecomp::gp {
 
 namespace {
@@ -70,6 +74,9 @@ SDL_Window* WindowThread::start(const char* title, int width, int height, SDL_Wi
 }
 
 void WindowThread::main(const std::string& title, int width, int height, SDL_WindowFlags flags, const std::function<void()>& prepare) {
+#if defined(__linux__)
+    pthread_setname_np(pthread_self(), "gp-window");  // the name the statistics and the process tools show
+#endif
     auto fail = [&](const char* what) {
         const std::string why = std::string(what) + ": " + SDL_GetError();
         SDL_Quit();

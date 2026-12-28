@@ -26,6 +26,8 @@
 #include "gcrecomp/gx/gx.h"
 #include "gcrecomp/runtime.h"
 #include "efb_copy.h"
+#include "gcrecomp/vi.h"
+#include "movie_filter.h"
 #include "efb_gpu_copy.h"
 #include "gl_loader.h"
 #include "gp_decode.h"
@@ -39,6 +41,7 @@
 #include "gcrecomp/audio/audio_sink.h"
 #include "gcrecomp/gp/bindings.h"
 #include "gp_guard.h"
+#include "runtime_features.h"
 #include "overlay_glue.h"
 #include "window_thread.h"
 #include "card_image.h"
@@ -108,18 +111,43 @@ uint64_t g_frame_gl_first_ns = 0;  // the first draw of the frame in progress (G
 uint64_t g_presented = 0;  // frames presented, counted by the thread that draws (the parser's g_frames may be ahead of it)
 bool g_closed = false;
 std::mutex g_overlay_mutex;                 // the overlay (Dear ImGui) is fed events by the window thread and drawn by the render thread
+std::atomic<bool> g_free_running{false};   // fast-forward: V-Sync would hold the game back to the refresh rate
+std::atomic<bool> g_speed_muted{false};    // another speed with the sound off (settings speed/audio)
 std::atomic<int> g_want_swap{-1};           // the swap interval the settings ask for (applied by whoever owns the GL context)
 int g_have_swap = 0;                        // the one set
 settings::Store* g_store = nullptr;
 settings::Values g_applied;                 // the settings last applied to the window and the sink
 bool g_applied_valid = false;
+bool g_applied_muted = false;
 audio::AudioSink* g_audio_target = nullptr;  // the sink the audio settings were last applied to
+std::atomic<settings::TextureFilter> g_texture_filter{settings::TextureFilter::Game};  // the `[graphics]` options, set by apply_settings()
+std::atomic<int> g_anisotropy{1};
+std::atomic<settings::Scaling> g_scaling{settings::Scaling::Smooth};
+std::atomic<bool> g_integer_scale{false};
+std::atomic<int> g_scale_wanted{1};  // `[graphics] internal_scale`; g_scale follows it between two frames
+std::atomic<settings::AntiAliasing> g_anti_aliasing{settings::AntiAliasing::Off};
+std::atomic<float> g_sharpen{0.0f};
+std::atomic<bool> g_movie_deinterlace{true};
+std::atomic<bool> g_movie_upscale{false};
+std::atomic<int> g_target_hz{0};
+std::atomic<bool> g_gpu_stats{false};  // the detailed statistics are shown: the GPU time of each game frame is measured (a timer query)
+float g_max_anisotropy = 1.0f;  // what the driver offers (GL_EXT_texture_filter_anisotropic); 1: none
 std::atomic<settings::Aspect> g_aspect{settings::Aspect::Stretch};  // without settings (tests, tools) the picture fills the window, as it always did
 bool g_overlay_was_visible = false;
 std::chrono::steady_clock::time_point g_last_reload = std::chrono::steady_clock::now();
-double g_fps = 0.0;  // presented frames per second, measured over half a second
+double g_fps = 0.0;  // pictures presented per second (the interpolated ones included), measured over half a second
 int g_fps_frames = 0;
 std::chrono::steady_clock::time_point g_fps_since = std::chrono::steady_clock::now();
+
+// The frame rate shown is the pictures put on the screen a second, those the frame interpolation makes included (not the game's own frames).
+static void count_presented_picture() {
+    ++g_fps_frames;
+    if (const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_fps_since).count(); dt >= 0.5) {
+        g_fps = g_fps_frames / dt;
+        g_fps_frames = 0;
+        g_fps_since = std::chrono::steady_clock::now();
+    }
+}
 
 // Where the picture goes in the window: the largest box of the chosen shape that fits, centred, or all of the window.
 struct PresentRect {
@@ -128,13 +156,7 @@ struct PresentRect {
 PresentRect g_present_rect = {0, 0, 0, 0};
 
 PresentRect present_rect_for(settings::Aspect aspect, int window_w, int window_h) {
-    double shape = 0.0;  // width / height of the box; 0 = the whole window
-    switch (aspect) {
-        case settings::Aspect::Fit: shape = 4.0 / 3.0; break;
-        case settings::Aspect::Wide16x9: shape = 16.0 / 9.0; break;
-        case settings::Aspect::Wide21x9: shape = 21.0 / 9.0; break;
-        case settings::Aspect::Stretch: break;
-    }
+    const double shape = settings::aspect_shape(aspect);  // width / height of the box; 0 = the whole window
     if (shape == 0.0 || window_w <= 0 || window_h <= 0) return {0, 0, window_w, window_h};
     int w = window_w, h = int(std::lround(window_w / shape));
     if (h > window_h) {
@@ -142,6 +164,19 @@ PresentRect present_rect_for(settings::Aspect aspect, int window_w, int window_h
         w = int(std::lround(window_h * shape));
     }
     return {(window_w - w) / 2, (window_h - h) / 2, w, h};
+}
+// The largest whole multiple of the picture (w x h pixels, shown in a box of the aspect's shape) that fits the box `box`, centred in it.
+// A box smaller than the picture is kept as it is.
+PresentRect whole_multiple(const PresentRect& box, int w, int h, settings::Aspect aspect) {
+    if (w <= 0 || h <= 0) return box;
+    // A picture shown wider than its own shape (16:9) is a multiple of its width, stretched: the height step stays that of the box.
+    const bool wide = aspect != settings::Aspect::Fit && aspect != settings::Aspect::Stretch;
+    const double shape = wide ? settings::aspect_shape(aspect) : double(w) / h;
+    const int step_w = wide ? int(std::lround(h * shape)) : w;
+    const int n = std::min(box.w / step_w, box.h / h);
+    if (n < 1) return box;
+    const int nw = step_w * n, nh = h * n;
+    return {box.x + (box.w - nw) / 2, box.y + (box.h - nh) / 2, nw, nh};
 }
 const char* g_shot_dir = nullptr;
 int g_shot_max = 0;
@@ -307,6 +342,8 @@ out vec4 v_c1;
 out vec3 v_uv[8];
 void main() {
     gl_Position = a_pos;
+    gl_ClipDistance[0] = 1.0;
+    gl_ClipDistance[1] = 1.0;
     v_c0 = a_c0;
     v_c1 = a_c1;
     v_uv[0] = a_uv0; v_uv[1] = a_uv1; v_uv[2] = a_uv2; v_uv[3] = a_uv3;
@@ -441,6 +478,10 @@ void main() {
         precise float depth = xdiv(P1.z + zgc * P1.w, F.z);
         precise float zc = (2.0 * depth - 1.0) * cw;
         gl_Position = vec4(cx, cy, zc, cw);
+        // widescreen: a narrowed 2D layer (F.x = 2 + the narrowing, see xform_constants) keeps the clipping of the guest's own picture: what lies outside its 640 pixels is cut.
+        float lim = F.x > 1.5 ? F.x - 2.0 : 1.0;
+        gl_ClipDistance[0] = lim * cw - cx;
+        gl_ClipDistance[1] = cx + lim * cw;
         if (u_nfactors > 0) {
             vec3 r0, r1, r2;  // the rows of the normal matrix
             if (pm) {
@@ -479,6 +520,8 @@ void main() {
         return;
     }
     gl_Position = a_pos;
+    gl_ClipDistance[0] = 1.0;
+    gl_ClipDistance[1] = 1.0;
     if (u_gpu_light != 0) {
         for (int f = 0; f < u_nfactors; ++f) g_factor[f] = light_factor(f, a_view, a_nrm);
         v_c0 = lit_channel(0, a_c0);
@@ -735,6 +778,8 @@ const char* kPresentVertexShader = R"(#version 330 core
 void main() {
     vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
     gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+    gl_ClipDistance[0] = 1.0;
+    gl_ClipDistance[1] = 1.0;
 }
 )";
 
@@ -765,9 +810,10 @@ uniform sampler2D u_efb;
 uniform ivec2 u_origin;  // EFB texel (GL rows) of the copy's top-left pixel; rows of the copy go down from there
 uniform ivec2 u_size;    // the copied rectangle in texels
 uniform ivec2 u_mode;    // x: 1 when the copy is half scaled (2x2 box filter); y: 0 RGB565, 1 RGBA8
+uniform int u_scale;     // the EFB texture is this many times the native size: the copy reads the native pixel's central sample
 out vec4 o_color;
 uvec4 texel(int x, int y) {
-    return uvec4(round(texelFetch(u_efb, ivec2(u_origin.x + min(x, u_size.x - 1), u_origin.y - min(y, u_size.y - 1)), 0) * 255.0));
+    return uvec4(round(texelFetch(u_efb, ivec2(u_origin.x + min(x, u_size.x - 1), u_origin.y - min(y, u_size.y - 1)) * u_scale + u_scale / 2, 0) * 255.0));
 }
 void main() {
     ivec2 f = ivec2(gl_FragCoord.xy);
@@ -781,6 +827,82 @@ void main() {
         c = uvec4((c.r >> 3) * 255u / 31u, (c.g >> 2) * 255u / 63u, (c.b >> 3) * 255u / 31u, 255u);
     }
     o_color = vec4(c) / 255.0;
+}
+)";
+
+// Presents the copied EFB region with a scaling filter the blit does not have. Pixel positions are in texels of the (scaled) EFB, GL rows.
+//   mode 1, sharp bilinear: the texels stay whole except for a one-output-pixel ramp at their edges (crisp, no uneven pixels, no blur);
+//   mode 2, bicubic (Catmull-Rom): smoother than bilinear, keeps edges.
+const char* kScaleFragmentShader = R"(#version 330 core
+uniform sampler2D u_efb;
+uniform vec4 u_rect;   // the copied rectangle in EFB texels: x, y of its lowest line, width, height
+uniform vec4 u_dst;    // picture width and height in the output
+uniform vec4 u_view;   // x, y of the picture's lower-left corner in the output
+uniform int u_mode;
+out vec4 o_color;
+void main() {
+    vec2 p = u_rect.xy + (gl_FragCoord.xy - u_view.xy) / u_dst.xy * u_rect.zw;
+    vec2 inv = 1.0 / vec2(textureSize(u_efb, 0));
+    vec2 lo = u_rect.xy, hi = u_rect.xy + u_rect.zw;
+    if (u_mode == 1) {
+        vec2 scale = max(u_dst.xy / u_rect.zw, vec2(1.0));
+        vec2 fl = floor(p), cd = fract(p) - 0.5;
+        vec2 range = 0.5 - 0.5 / scale;
+        vec2 q = fl + (cd - clamp(cd, -range, range)) * scale + 0.5;
+        o_color = vec4(texture(u_efb, clamp(q, lo + 0.5, hi - 0.5) * inv).rgb, 1.0);
+        return;
+    }
+    vec2 pos = p - 0.5;
+    vec2 ip = floor(pos), f = pos - ip;
+    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    vec2 w3 = f * f * (-0.5 + 0.5 * f);
+    float wx[4] = float[4](w0.x, w1.x, w2.x, w3.x);
+    float wy[4] = float[4](w0.y, w1.y, w2.y, w3.y);
+    ivec2 imin = ivec2(lo), imax = ivec2(hi) - 1;
+    vec3 c = vec3(0.0);
+    for (int j = 0; j < 4; ++j)
+        for (int i = 0; i < 4; ++i)
+            c += wx[i] * wy[j] * texelFetch(u_efb, clamp(ivec2(ip) + ivec2(i - 1, j - 1), imin, imax), 0).rgb;
+    o_color = vec4(clamp(c, 0.0, 1.0), 1.0);
+}
+)";
+
+// The finished picture's last pass: FXAA (the short luma-edge version of FXAA 3.11) and a contrast-adaptive sharpening (AMD CAS' formula).
+const char* kPostFragmentShader = R"(#version 330 core
+uniform sampler2D u_pic;
+uniform vec4 u_params;  // x: 1 when the anti-aliasing is on; y: sharpening, 0..1; z, w: where the picture's corner is in the output
+out vec4 o_color;
+float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+void main() {
+    vec2 size = vec2(textureSize(u_pic, 0));
+    vec2 inv = 1.0 / size;
+    vec2 uv = (gl_FragCoord.xy - u_params.zw) * inv;
+    vec3 m = texture(u_pic, uv).rgb;
+    vec3 c = m;
+    if (u_params.x > 0.5) {
+        vec3 nw = texture(u_pic, uv + vec2(-1.0, -1.0) * inv).rgb, ne = texture(u_pic, uv + vec2(1.0, -1.0) * inv).rgb;
+        vec3 sw = texture(u_pic, uv + vec2(-1.0, 1.0) * inv).rgb, se = texture(u_pic, uv + vec2(1.0, 1.0) * inv).rgb;
+        float lnw = luma(nw), lne = luma(ne), lsw = luma(sw), lse = luma(se), lm = luma(m);
+        float lmin = min(lm, min(min(lnw, lne), min(lsw, lse))), lmax = max(lm, max(max(lnw, lne), max(lsw, lse)));
+        vec2 dir = vec2(-((lnw + lne) - (lsw + lse)), (lnw + lsw) - (lne + lse));
+        float reduce = max((lnw + lne + lsw + lse) * (0.25 / 8.0), 1.0 / 128.0);
+        dir = clamp(dir / (min(abs(dir.x), abs(dir.y)) + reduce), -8.0, 8.0) * inv;
+        vec3 a = 0.5 * (texture(u_pic, uv + dir * (1.0 / 3.0 - 0.5)).rgb + texture(u_pic, uv + dir * (2.0 / 3.0 - 0.5)).rgb);
+        vec3 b = a * 0.5 + 0.25 * (texture(u_pic, uv + dir * -0.5).rgb + texture(u_pic, uv + dir * 0.5).rgb);
+        float lb = luma(b);
+        c = (lb < lmin || lb > lmax) ? a : b;
+    }
+    if (u_params.y > 0.0) {
+        vec3 n = texture(u_pic, uv + vec2(0.0, 1.0) * inv).rgb, s = texture(u_pic, uv + vec2(0.0, -1.0) * inv).rgb;
+        vec3 e = texture(u_pic, uv + vec2(1.0, 0.0) * inv).rgb, w = texture(u_pic, uv + vec2(-1.0, 0.0) * inv).rgb;
+        vec3 mn = min(min(min(n, s), min(e, w)), c), mx = max(max(max(n, s), max(e, w)), c);
+        vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, 1e-4), 0.0, 1.0));
+        vec3 k = amp * mix(-0.125, -0.2, u_params.y);
+        c = clamp((k * (n + s + e + w) + c) / (1.0 + 4.0 * k), 0.0, 1.0);
+    }
+    o_color = vec4(c, 1.0);
 }
 )";
 
@@ -803,9 +925,10 @@ GLuint compile(GLenum type, const char* source) {
 struct SamplerParams {
     GLint wrap_s = 0, wrap_t = 0, mag = 0, min = 0;
     float lod_bias = 0, min_lod = 0, max_lod = 0;
+    float aniso = 1;
     bool operator==(const SamplerParams& o) const {
         return wrap_s == o.wrap_s && wrap_t == o.wrap_t && mag == o.mag && min == o.min && lod_bias == o.lod_bias &&
-               min_lod == o.min_lod && max_lod == o.max_lod;
+               min_lod == o.min_lod && max_lod == o.max_lod && aniso == o.aniso;
     }
 };
 
@@ -854,7 +977,22 @@ struct PendingReadback {
 std::vector<PendingReadback> g_pending;
 std::vector<GLuint> g_pbo_free;
 GLuint g_copy_program = 0, g_copy_fbo = 0;
-GLint g_copy_origin_loc = -1, g_copy_size_loc = -1, g_copy_mode_loc = -1;
+GLint g_copy_origin_loc = -1, g_copy_size_loc = -1, g_copy_mode_loc = -1, g_copy_scale_loc = -1;
+// Internal resolution: g_color and g_depth are kEfbWidth x kEfbHeight times g_scale. What the game reads back (EFB copies to memory, the
+// diagnostics) is the native-size picture: read_efb_region shrinks the part asked for into g_native_fbo first.
+int g_scale = 1;
+GLuint g_native_fbo = 0, g_native_color = 0, g_native_depth = 0;
+// The finished picture goes through a texture of the picture's size when the anti-aliasing or the sharpening is on, then to the window.
+GLuint g_post_fbo = 0, g_post_tex = 0;
+int g_post_w = 0, g_post_h = 0;
+GLuint g_scale_program = 0, g_post_program = 0;
+struct ScaleLocations {
+    GLint rect = -1, dst = -1, view = -1, mode = -1;
+} g_scale_loc;
+struct PostLocations {
+    GLint params = -1;
+} g_post_loc;
+int g_present_dst_x = 0, g_present_dst_y = 0;  // where the present pass draws: the window's picture rectangle, or the origin of the post texture
 bool g_copy_sync = std::getenv("GP_EFB_COPY_SYNC") != nullptr;
 std::atomic<std::thread::id> g_gl_thread;  // the thread that made the GL context current: only it may call GL
 
@@ -1058,6 +1196,21 @@ SamplerParams wanted_sampler(uint32_t mode0, uint32_t mode1, uint32_t levels) {
     want.lod_bias = lod_bias_of(mode0);
     want.min_lod = min_lod_of(mode1);
     want.max_lod = max_lod_of(mode1);
+    // The player's graphics options (settings `[graphics]`): one filter for every texture, and anisotropic filtering.
+    switch (g_texture_filter.load(std::memory_order_relaxed)) {
+        case settings::TextureFilter::Linear:
+            want.mag = GL_LINEAR;
+            if (want.min == GL_NEAREST) want.min = GL_LINEAR;
+            else if (want.min == GL_NEAREST_MIPMAP_NEAREST || want.min == GL_NEAREST_MIPMAP_LINEAR) want.min = GL_LINEAR_MIPMAP_LINEAR;
+            break;
+        case settings::TextureFilter::Nearest:
+            want.mag = GL_NEAREST;
+            if (want.min == GL_LINEAR) want.min = GL_NEAREST;
+            else if (want.min != GL_NEAREST) want.min = GL_NEAREST_MIPMAP_NEAREST;
+            break;
+        case settings::TextureFilter::Game: break;
+    }
+    want.aniso = float(g_anisotropy.load(std::memory_order_relaxed));
     return want;
 }
 
@@ -1072,6 +1225,7 @@ void apply_sampler(int map, GLuint id, SamplerParams& cache, bool& valid, const 
     glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, want.lod_bias);
     glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MIN_LOD, want.min_lod);
     glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_LOD, want.max_lod);
+    if (g_max_anisotropy > 1.0f) glTexParameterf(GL_TEXTURE_2D, 0x84FE /* GL_TEXTURE_MAX_ANISOTROPY */, std::min(want.aniso, g_max_anisotropy));
     cache = want;
     valid = true;
 }
@@ -1156,7 +1310,17 @@ GLuint texture_for_map(const State& s, int map) {
         t.decoded = true;
         t.decoded_data = t.data_hash;
         t.decoded_tlut = tlut;
-        const std::vector<uint8_t> rgba = decode_level(0);
+        std::vector<uint8_t> rgba = decode_level(0);
+        // The pictures of a movie (one big RGBA8 texture the game rewrites for every frame) go through the player's movie options first.
+        uint32_t tex_w = w, tex_h = h;
+        std::vector<uint8_t> enlarged;
+        if (movie::is_movie_texture(fmt, w, h, levels, indexed)) {
+            if (g_movie_deinterlace.load(std::memory_order_relaxed)) movie::deinterlace(rgba, w, h);
+            if (g_movie_upscale.load(std::memory_order_relaxed)) {
+                movie::upscale2x(rgba, w, h, enlarged);
+                tex_w = w * 2, tex_h = h * 2;
+            }
+        }
         ++g_render_stats.tex_decodes;
         g_render_stats.tex_decoded_texels += size_t(w) * h;
         if (indexed) ++g_render_stats.tex_indexed_decodes;
@@ -1188,7 +1352,7 @@ GLuint texture_for_map(const State& s, int map) {
         if (pic->id == 0) glGenTextures(1, &pic->id);
         edit_unit_texture(map, pic->id);
         glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, tex_w, tex_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, enlarged.empty() ? rgba.data() : enlarged.data());
         for (uint32_t level = 1; level < levels; ++level) {
             const std::vector<uint8_t> mip = decode_level(level);
             glTexImage2D(GL_TEXTURE_2D, level, GL_RGBA8, mip_dim(w, level), mip_dim(h, level), 0, GL_RGBA,
@@ -1252,6 +1416,7 @@ struct UniformShadow {
 // else that changes this state (EFB copies, the early-Z replay) must reset it: invalidate_shadow(). -1 / false: unknown.
 struct Shadow {
     int scissor_on = -1;
+    float scissor_narrow = 1.0f;  // the narrowing the applied scissor was made with
     bool scissor_valid = false, viewport_valid = false, blend_func_valid = false, blend_eq_valid = false, logic_valid = false;
     GLint scissor[4] = {}, viewport[4] = {};
     int cull = -1;  // 0: culling off, else the GL face mode
@@ -1283,6 +1448,82 @@ void invalidate_shadow() {
     g_applied_gen = ~0u;
 }
 
+// Leaves GL_READ_FRAMEBUFFER on a framebuffer where the native-size EFB region (x, gl_y of its lowest row, w, h; GL rows) can be read with
+// glReadPixels: the EFB itself, or at an internal scale above 1 a native-size copy of that region (nearest, the central sample of each pixel).
+// GL_DRAW_FRAMEBUFFER stays the EFB. `mask` is GL_COLOR_BUFFER_BIT or GL_DEPTH_BUFFER_BIT.
+void read_efb_region(int x, int gl_y, int w, int h, GLbitfield mask) {
+    if (g_scale == 1) {
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, g_fbo);
+        return;
+    }
+    if (!g_native_fbo) {
+        glGenFramebuffers(1, &g_native_fbo);
+        glGenRenderbuffers(1, &g_native_color);
+        glGenRenderbuffers(1, &g_native_depth);
+        glBindRenderbuffer(GL_RENDERBUFFER, g_native_color);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, kEfbWidth, kEfbHeight);
+        glBindRenderbuffer(GL_RENDERBUFFER, g_native_depth);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, kEfbWidth, kEfbHeight);
+        glBindFramebuffer(GL_FRAMEBUFFER, g_native_fbo);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, g_native_color);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, g_native_depth);
+    }
+    const int S = g_scale;
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, g_fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_native_fbo);
+    glDisable(GL_SCISSOR_TEST);  // the callers have invalidated the shadow: apply_state sets the scissor again
+    glBlitFramebuffer(x * S, gl_y * S, (x + w) * S, (gl_y + h) * S, x, gl_y, x + w, gl_y + h, mask, GL_NEAREST);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_fbo);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, g_native_fbo);
+}
+
+// Gives the EFB `scale` times its native size (a frame boundary: the contents are cleared, the game draws the next frame whole).
+void resize_efb(int scale) {
+    edit_unit_texture(kEfbUnit, g_color);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, kEfbWidth * scale, kEfbHeight * scale, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    bind_unit_texture(kEfbUnit, g_white);
+    glBindRenderbuffer(GL_RENDERBUFFER, g_depth);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, kEfbWidth * scale, kEfbHeight * scale);
+    glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        std::fprintf(stderr, "[GL] a %dx internal resolution does not fit this GPU: back to 1x\n", scale);
+        g_scale_wanted = 1;
+        if (scale != 1) resize_efb(1);
+        return;
+    }
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glDepthMask(GL_TRUE);
+    glClearColor(0, 0, 0, 1);
+    glClearDepth(1.0);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    g_scale = scale;
+    g_efb_bound = true;
+    invalidate_shadow();
+    std::fprintf(stderr, "[GL] internal resolution %dx (%dx%d)\n", scale, kEfbWidth * scale, kEfbHeight * scale);
+}
+
+// The texture (and its framebuffer) the finished picture is drawn into before the post pass; w x h = the picture's rectangle in the window.
+bool ensure_post_target(int w, int h) {
+    if (!g_post_program || w <= 0 || h <= 0) return false;
+    if (!g_post_fbo) glGenFramebuffers(1, &g_post_fbo);
+    if (!g_post_tex) glGenTextures(1, &g_post_tex);
+    if (g_post_w != w || g_post_h != h) {
+        edit_unit_texture(kEfbUnit, g_post_tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        bind_unit_texture(kEfbUnit, g_white);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_post_fbo);
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_post_tex, 0);
+        g_post_w = w;
+        g_post_h = h;
+    }
+    return true;
+}
+
 template <size_t N>
 bool same(const GLint (&a)[N], const GLint (&b)[N]) {
     return std::memcmp(a, b, sizeof a) == 0;
@@ -1290,10 +1531,40 @@ bool same(const GLint (&a)[N], const GLint (&b)[N]) {
 
 void apply_register_state(const State& s);
 
+// The game's scissor box, narrowed about the centre of its 640 pixels like the layer it clips (DrawCall::narrow).
+float g_cur_narrow = 1.0f;
+void apply_scissor(const State& s) {
+    const uint32_t tl = s.bp[0x20], br = s.bp[0x21];
+    int sx = int((tl >> 12) & 0x7FF) - 342, sy = int(tl & 0x7FF) - 342;
+    int sx2 = int((br >> 12) & 0x7FF) - 342, sy2 = int(br & 0x7FF) - 342;
+    if (g_cur_narrow != 1.0f) {
+        const float c = float(kEfbWidth) / 2.0f;
+        sx = int(std::floor(c + (float(sx) - c) * g_cur_narrow));
+        sx2 = int(std::ceil(c + (float(sx2 + 1) - c) * g_cur_narrow)) - 1;
+    }
+    const int sw = sx2 - sx + 1, sh = sy2 - sy + 1;
+    if (g_sh.scissor_on != 1) {
+        flush_batch(kWhyState);
+        glEnable(GL_SCISSOR_TEST);
+        g_sh.scissor_on = 1;
+    }
+    if (sw > 0 && sh > 0) {
+        const GLint sc[4] = {sx * g_scale, (kEfbHeight - (sy + sh)) * g_scale, sw * g_scale, sh * g_scale};
+        if (!g_sh.scissor_valid || !same(g_sh.scissor, sc)) {
+            flush_batch(kWhyState);
+            glScissor(sc[0], sc[1], sc[2], sc[3]);
+            std::memcpy(g_sh.scissor, sc, sizeof sc);
+            g_sh.scissor_valid = true;
+        }
+    }
+}
+
 void apply_state(const State& s) {
     // GP_APPLY_ALWAYS=1: translate the register state for every draw (to compare pictures with and without the skip).
     static const bool always = std::getenv("GP_APPLY_ALWAYS") != nullptr;
     if (always || s.gen != g_applied_gen) apply_register_state(s);
+    else if (g_sh.scissor_narrow != g_cur_narrow) apply_scissor(s);  // the same registers, another layer's narrowing
+    g_sh.scissor_narrow = g_cur_narrow;
     // Textures: bind the maps the stages use; the others get the white texture. (The samplers u_tex0..7 are set to
     // their units once, in init.)
     for (int m = 0; m < 8; ++m) {
@@ -1326,7 +1597,8 @@ void apply_register_state(const State& s) {
     const float x_off = float((s.bp[0x59] & 0x3FF) * 2), y_off = float(((s.bp[0x59] >> 10) & 0x3FF) * 2);
     const float vx = xo - wd - x_off, vy = yo + ht - y_off, vw = 2.0f * wd, vh = -2.0f * ht;
     if (vw > 0 && vh > 0) {
-        const GLint vp[4] = {int(vx), int(kEfbHeight - (vy + vh)), int(vw), int(vh)};
+        const int S = g_scale;
+        const GLint vp[4] = {int(vx) * S, int(kEfbHeight - (vy + vh)) * S, int(vw) * S, int(vh) * S};
         if (!g_sh.viewport_valid || !same(g_sh.viewport, vp)) {
             flush_batch(kWhyState);
             glViewport(vp[0], vp[1], vp[2], vp[3]);
@@ -1335,24 +1607,7 @@ void apply_register_state(const State& s) {
         }
     }
 
-    const uint32_t tl = s.bp[0x20], br = s.bp[0x21];
-    const int sx = int((tl >> 12) & 0x7FF) - 342, sy = int(tl & 0x7FF) - 342;
-    const int sx2 = int((br >> 12) & 0x7FF) - 342, sy2 = int(br & 0x7FF) - 342;
-    const int sw = sx2 - sx + 1, sh = sy2 - sy + 1;
-    if (g_sh.scissor_on != 1) {
-        flush_batch(kWhyState);
-        glEnable(GL_SCISSOR_TEST);
-        g_sh.scissor_on = 1;
-    }
-    if (sw > 0 && sh > 0) {
-        const GLint sc[4] = {sx, kEfbHeight - (sy + sh), sw, sh};
-        if (!g_sh.scissor_valid || !same(g_sh.scissor, sc)) {
-            flush_batch(kWhyState);
-            glScissor(sc[0], sc[1], sc[2], sc[3]);
-            std::memcpy(g_sh.scissor, sc, sizeof sc);
-            g_sh.scissor_valid = true;
-        }
-    }
+    apply_scissor(s);
 
     // GP_CULL=none: debugging aid, disables face culling.
     static const bool no_cull = std::getenv("GP_CULL") && !std::strcmp(std::getenv("GP_CULL"), "none");
@@ -1588,7 +1843,7 @@ void diag_capture_efb(const CopyRequest& r, const State& s) {
     const int w = std::min(r.w, kEfbWidth - x), h = std::min(r.h, kEfbHeight - y);
     if (w <= 0 || h <= 0) return;
     std::vector<uint8_t> rgba(size_t(w) * h * 4);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, g_fbo);
+    read_efb_region(x, kEfbHeight - (y + h), w, h, GL_COLOR_BUFFER_BIT);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glReadPixels(x, kEfbHeight - (y + h), w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
     diag::Image im;
@@ -1626,13 +1881,15 @@ void write_screenshot() {
         return v ? std::max(1, std::atoi(v)) : 1;
     }();
     const std::vector<std::string> requested = input::take_shot_requests();
-    const bool periodic = presented++ % every == 0 && g_shot_dir && !(g_shot_max && g_shot_count >= g_shot_max);
+    const bool periodic = presented++ % every == 0 && g_shot_dir && g_shot_max >= 0 && !(g_shot_max > 0 && g_shot_count >= g_shot_max);
     const bool sig = input::wants_signature();
-    if (!periodic && requested.empty() && !sig) {
+    const bool capture = features::wants_frame();  // a screenshot or a recording of the player's (features.h)
+    if (!periodic && requested.empty() && !sig && !capture) {
         input::notify_frame(nullptr);
         return;
     }
     const std::vector<uint8_t> px = read_window_rgb();
+    if (capture) features::on_frame(px.data(), g_window_w, g_window_h);
     if (sig) {
         const input::FrameSignature s = input::frame_signature(px.data(), g_window_w, g_window_h);
         input::notify_frame(&s);
@@ -1657,7 +1914,7 @@ void write_screenshot() {
         if (shot_depth) {
             std::vector<uint32_t> depth(size_t(kEfbWidth) * kEfbHeight);
             glPixelStorei(GL_PACK_ALIGNMENT, 4);
-            glBindFramebuffer(GL_READ_FRAMEBUFFER, g_fbo);
+            read_efb_region(0, 0, kEfbWidth, kEfbHeight, GL_DEPTH_BUFFER_BIT);
             glReadPixels(0, 0, kEfbWidth, kEfbHeight, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, depth.data());
             for (uint32_t& d : depth) d >>= 8;
             std::snprintf(path, sizeof(path), "%s/frame_%04d.depth", g_shot_dir, g_shot_count);
@@ -1713,6 +1970,10 @@ static bool init_window_and_gl(int window_w, int window_h, const char* screensho
     diag::set_default_dir(screenshot_dir);
     std::fprintf(stderr, "[GL] %s, %s\n", reinterpret_cast<const char*>(glGetString(GL_RENDERER)),
                  reinterpret_cast<const char*>(glGetString(GL_VERSION)));
+    if (SDL_GL_ExtensionSupported("GL_EXT_texture_filter_anisotropic") || SDL_GL_ExtensionSupported("GL_ARB_texture_filter_anisotropic")) {
+        { GLint n = 1; glGetIntegerv(0x84FF /* GL_MAX_TEXTURE_MAX_ANISOTROPY */, &n); g_max_anisotropy = float(n); }
+        std::fprintf(stderr, "[GL] anisotropic filtering up to x%g\n", g_max_anisotropy);
+    }
 
     glGenFramebuffers(1, &g_fbo);
     glGenTextures(1, &g_color);
@@ -1903,6 +2164,7 @@ static bool init_window_and_gl(int window_w, int window_h, const char* screensho
             g_copy_origin_loc = glGetUniformLocation(g_copy_program, "u_origin");
             g_copy_size_loc = glGetUniformLocation(g_copy_program, "u_size");
             g_copy_mode_loc = glGetUniformLocation(g_copy_program, "u_mode");
+            g_copy_scale_loc = glGetUniformLocation(g_copy_program, "u_scale");
             glUseProgram(g_copy_program);
             glUniform1i(glGetUniformLocation(g_copy_program, "u_efb"), kEfbUnit);
             glUseProgram(g_active);
@@ -1910,6 +2172,47 @@ static bool init_window_and_gl(int window_w, int window_h, const char* screensho
         }
     }
 
+    // The scaling and post passes of the present (sharp bilinear, bicubic; anti-aliasing, sharpening): when one does not build, its option does nothing.
+    {
+        const GLuint vs2 = compile(GL_VERTEX_SHADER, kPresentVertexShader);
+        auto build = [&](const char* source) -> GLuint {
+            const GLuint fs2 = compile(GL_FRAGMENT_SHADER, source);
+            if (!vs2 || !fs2) return 0;
+            const GLuint prog = glCreateProgram();
+            glAttachShader(prog, vs2);
+            glAttachShader(prog, fs2);
+            glLinkProgram(prog);
+            GLint ok = 0;
+            glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+            if (!ok) {
+                return 0;
+            }
+            return prog;
+        };
+        g_scale_program = build(kScaleFragmentShader);
+        if (g_scale_program) {
+            g_scale_loc.rect = glGetUniformLocation(g_scale_program, "u_rect");
+            g_scale_loc.dst = glGetUniformLocation(g_scale_program, "u_dst");
+            g_scale_loc.view = glGetUniformLocation(g_scale_program, "u_view");
+            g_scale_loc.mode = glGetUniformLocation(g_scale_program, "u_mode");
+            glUseProgram(g_scale_program);
+            glUniform1i(glGetUniformLocation(g_scale_program, "u_efb"), kEfbUnit);
+        } else {
+            std::fprintf(stderr, "[GL] the sharp bilinear and bicubic scaling did not build: those options act as smooth\n");
+        }
+        g_post_program = build(kPostFragmentShader);
+        if (g_post_program) {
+            g_post_loc.params = glGetUniformLocation(g_post_program, "u_params");
+            glUseProgram(g_post_program);
+            glUniform1i(glGetUniformLocation(g_post_program, "u_pic"), kEfbUnit);
+        } else {
+            std::fprintf(stderr, "[GL] the anti-aliasing and sharpening pass did not build: those options do nothing\n");
+        }
+        glUseProgram(g_active);
+    }
+
+    glEnable(0x3000);  // GL_CLIP_DISTANCE0 and 1: every vertex shader writes them (the transformed 2D layers of the widescreen shapes use them)
+    glEnable(0x3001);
     glGenVertexArrays(1, &g_vao);
     glGenBuffers(1, &g_vbo);
     glBindVertexArray(g_vao);
@@ -2107,6 +2410,7 @@ void shutdown() {
     g_mem.read_guard_hook = nullptr;
     g_mem.guard_count = 0;
     print_feature_use();
+    features::stop();
     overlay_glue::stop();
     if (g_context) SDL_GL_DestroyContext(g_context);
     g_context = nullptr;
@@ -2585,10 +2889,11 @@ float* vertex_storage(Primitive primitive, uint32_t count, uint32_t stride, int 
 }
 
 void draw(const DrawCall& call, const State& s) {
+    g_cur_narrow = call.narrow;
     // GP_SKIP_DRAW=1: the draws are parsed and decoded but not given to GL (isolates the cost of the renderer and the GPU).
     static const bool skip_draw = std::getenv("GP_SKIP_DRAW") != nullptr;
     if (skip_draw) return;
-    if (bench::g_timing && !g_frame_gl_first_ns) {
+    if ((bench::g_timing || g_gpu_stats.load(std::memory_order_relaxed)) && !g_frame_gl_first_ns) {
         g_frame_gl_first_ns = bench::now_ns();
         g_gpu_timer.begin();
     }
@@ -2707,7 +3012,7 @@ static void present_filtered(const CopyRequest& r, const State& s, const CopyFil
     glDisable(GL_COLOR_LOGIC_OP);
     glUniform4f(g_present_loc.rect, float(r.x), float(kEfbHeight - (r.y + r.h)), float(r.w), float(r.h));
     glUniform4f(g_present_loc.misc, float(g_present_rect.w), float(g_present_rect.h), float(above), float(below));
-    glUniform4f(g_present_loc.view, float(g_present_rect.x), float(g_present_rect.y), 0.0f, 0.0f);
+    glUniform4f(g_present_loc.view, float(g_present_dst_x), float(g_present_dst_y), 0.0f, 0.0f);
     glUniform4f(g_present_loc.weights, float(f.above) / 64.0f, float(f.centre) / 64.0f, float(f.below) / 64.0f, 0.0f);
     glDrawArrays(GL_TRIANGLES, 0, 3);
     bind_unit_texture(kEfbUnit, g_white);  // the draws' sampler for this unit must not read the texture they render to
@@ -2769,6 +3074,7 @@ static bool copy_to_gpu(const EfbCopyParams& p, uint32_t addr, uint32_t extent) 
     glUniform2i(g_copy_origin_loc, p.x, kEfbHeight - 1 - p.y);
     glUniform2i(g_copy_size_loc, p.w, p.h);
     glUniform2i(g_copy_mode_loc, p.half_scale ? 1 : 0, p.format == uint8_t(EfbCopyFormat::RGBA8) ? 1 : 0);
+    glUniform1i(g_copy_scale_loc, g_scale);
     glDrawArrays(GL_TRIANGLES, 0, 3);
     bind_unit_texture(kEfbUnit, g_white);
     glBindVertexArray(g_vao_layout[g_layout]);
@@ -2784,7 +3090,7 @@ static bool copy_to_gpu(const EfbCopyParams& p, uint32_t addr, uint32_t extent) 
     } else {
         glGenBuffers(1, &pbo);
     }
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, g_fbo);
+    read_efb_region(p.x, kEfbHeight - (p.y + p.h), p.w, p.h, GL_COLOR_BUFFER_BIT);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
     glBufferData(GL_PIXEL_PACK_BUFFER, GLsizeiptr(size_t(p.w) * p.h * 4), nullptr, GL_STREAM_READ);
@@ -2868,9 +3174,9 @@ static bool copy_efb_to_memory(const State& s, uint32_t copy_cmd) {
         !(p.y_scale && p.y_scale_reg != 0) && filter.identity() && copy_is_packed(p) && copy_to_gpu(p, addr, extent))
         return true;
     const int rows = p.h + above + below;
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, g_fbo);
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
     const int gl_y = kEfbHeight - (p.y + p.h + below);
+    read_efb_region(p.x, gl_y, p.w, p.depth ? p.h : rows, p.depth ? GL_DEPTH_BUFFER_BIT : GL_COLOR_BUFFER_BIT);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
     // Read-back buffers kept between copies (a frame makes several): no allocation and no zero fill per copy.
     static std::vector<uint8_t> rgba;
     static std::vector<uint32_t> depth;
@@ -2902,6 +3208,460 @@ static bool copy_efb_to_memory(const State& s, uint32_t copy_cmd) {
 
 static void apply_swap_interval();
 
+// ---- Frame interpolation (docs/FEATURES.md, "Frame interpolation") ----
+// With `refresh_target = "N Hz"` the pictures shown fill the refresh rate of the display: the game makes about 60 a second, so N / 60 pictures are shown per frame
+// of the game (2.4 for 144 Hz: two or three, in turn), each at its time between the frame and the one before, made from both. A picture in between comes
+// from a motion search on the finished pictures (the window's, after the post pass): the pictures are reduced to a quarter of their size, each block of
+// 3 x 3 texels of the new one is looked for in the old one within 3 texels (a motion vector per texel of the reduced picture), and the picture at fraction t is
+// drawn from both frames, each moved by its part of the vector. Where the two disagree after the move (something that appears, a cut) the nearer frame is
+// shown unchanged: no ghosts. The real picture is never shown by itself, the last of the pictures of a frame is the one nearest to it: one frame of latency.
+const char* kInterpDownFragmentShader = R"(#version 330 core
+uniform sampler2D u_pic;
+out vec4 o_color;
+void main() {
+    vec2 inv = 1.0 / vec2(textureSize(u_pic, 0));
+    vec2 c = floor(gl_FragCoord.xy) * 4.0 + 2.0;  // the 4 x 4 block of the picture this texel stands for, by four bilinear taps of 2 x 2
+    o_color = 0.25 * (texture(u_pic, (c + vec2(-1.0, -1.0)) * inv) + texture(u_pic, (c + vec2(1.0, -1.0)) * inv) +
+                      texture(u_pic, (c + vec2(-1.0, 1.0)) * inv) + texture(u_pic, (c + vec2(1.0, 1.0)) * inv));
+}
+)";
+
+const char* kInterpSearchFragmentShader = R"(#version 330 core
+uniform sampler2D u_new;   // the reduced newer picture
+uniform sampler2D u_old;   // the reduced older one
+out vec4 o_color;
+const int R = 3;
+void main() {
+    ivec2 size = textureSize(u_new, 0);
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    float best = 1e9;
+    ivec2 bd = ivec2(0);
+    for (int dy = -R; dy <= R; ++dy) {
+        for (int dx = -R; dx <= R; ++dx) {
+            float sad = 0.0;
+            for (int by = -1; by <= 1; ++by) {
+                for (int bx = -1; bx <= 1; ++bx) {
+                    ivec2 q = clamp(p + ivec2(bx, by), ivec2(0), size - 1);
+                    ivec2 o = clamp(q - ivec2(dx, dy), ivec2(0), size - 1);
+                    vec3 a = texelFetch(u_new, q, 0).rgb, b = texelFetch(u_old, o, 0).rgb;
+                    sad += abs(a.r - b.r) + abs(a.g - b.g) + abs(a.b - b.b);
+                }
+            }
+            sad += 0.02 * float(abs(dx) + abs(dy));  // a still picture stays still
+            if (sad < best) { best = sad; bd = ivec2(dx, dy); }
+        }
+    }
+    o_color = vec4(vec2(bd + R) / float(2 * R), clamp(best / 27.0 * 4.0, 0.0, 1.0), 1.0);
+}
+)";
+
+const char* kInterpMixFragmentShader = R"(#version 330 core
+uniform sampler2D u_old;   // the older full picture
+uniform sampler2D u_new;   // the newer one
+uniform sampler2D u_mv;    // the motion vectors, one per 4 x 4 texels
+uniform vec4 u_params;     // x: t, the fraction between the two; z, w: where the picture's corner is in the output
+out vec4 o_color;
+const int R = 3;
+vec2 motion(ivec2 t, ivec2 msize) {
+    return (texelFetch(u_mv, clamp(t, ivec2(0), msize - 1), 0).rg * float(2 * R)) - float(R);
+}
+void main() {
+    ivec2 psize = textureSize(u_new, 0), msize = textureSize(u_mv, 0);
+    vec2 uv = (gl_FragCoord.xy - u_params.zw) / vec2(psize);
+    // The vector at this point, from the four nearest texels of the reduced picture (bilinear), in texels of the reduced picture.
+    vec2 lp = (gl_FragCoord.xy - u_params.zw) / 4.0 - 0.5;
+    ivec2 i0 = ivec2(floor(lp));
+    vec2 f = lp - vec2(i0);
+    vec2 d = mix(mix(motion(i0, msize), motion(i0 + ivec2(1, 0), msize), f.x), mix(motion(i0 + ivec2(0, 1), msize), motion(i0 + ivec2(1, 1), msize), f.x), f.y);
+    vec2 duv = d * 4.0 / vec2(psize);
+    float t = u_params.x;
+    vec3 a = texture(u_old, uv - duv * t).rgb;
+    vec3 b = texture(u_new, uv + duv * (1.0 - t)).rgb;
+    float err = dot(abs(a - b), vec3(1.0 / 3.0));
+    vec3 plain = t < 0.5 ? texture(u_old, uv).rgb : texture(u_new, uv).rgb;
+    o_color = vec4(mix(mix(a, b, t), plain, smoothstep(0.06, 0.2, err)), 1.0);
+}
+)";
+
+constexpr int kInterpSlots = 3;  // the newest picture, the one before, and the one the next frame will be copied into (pictures between the last two may still be waiting)
+
+struct Interp {
+    GLuint down = 0, search = 0, mix = 0;
+    GLuint pic[kInterpSlots] = {}, pic_fbo[kInterpSlots] = {}, low[kInterpSlots] = {}, low_fbo[kInterpSlots] = {}, mv[kInterpSlots] = {}, mv_fbo[kInterpSlots] = {};
+    int w = 0, h = 0, lw = 0, lh = 0;
+    int newest = -1;        // the slot of the newest picture
+    bool have_old = false;  // the slot before it holds the frame before
+    double carry = 0.0;     // the part of a display refresh already elapsed when the frame began (0..1)
+    struct Pending {
+        int old, cur;  // the slots of the two frames the picture is made from
+        float t;       // its time between them
+    } pend[16];
+    int npend = 0, ipend = 0;  // the pictures waiting to be shown: pend[ipend..npend)
+    PresentRect rect{0, 0, 0, 0};  // where they go in the window
+    std::chrono::steady_clock::time_point next_due{}, last_swap{};
+    double tick = 1.0 / 144.0;  // seconds between two pictures
+    bool tried = false, usable = false;
+    GLint mix_params = -1;
+    double period = 1.0 / 60.0;  // seconds this frame of the game spans
+} g_interp;
+
+static void interp_texture(GLuint tex, int w, int h) {
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+}
+
+static bool interp_init() {
+    Interp& I = g_interp;
+    if (I.tried) return I.usable;
+    I.tried = true;
+    const GLuint vs = compile(GL_VERTEX_SHADER, kPresentVertexShader);
+    auto build = [&](const char* source) -> GLuint {
+        const GLuint fs = compile(GL_FRAGMENT_SHADER, source);
+        if (!vs || !fs) return 0;
+        const GLuint prog = glCreateProgram();
+        glAttachShader(prog, vs);
+        glAttachShader(prog, fs);
+        glLinkProgram(prog);
+        GLint ok = 0;
+        glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+        return ok ? prog : 0;
+    };
+    I.down = build(kInterpDownFragmentShader);
+    I.search = build(kInterpSearchFragmentShader);
+    I.mix = build(kInterpMixFragmentShader);
+    if (!I.down || !I.search || !I.mix || !g_present_vao) {
+        std::fprintf(stderr, "[GL] the frame interpolation passes did not build: the option does nothing\n");
+        glUseProgram(g_active);
+        return false;
+    }
+    glUseProgram(I.down);
+    glUniform1i(glGetUniformLocation(I.down, "u_pic"), 0);
+    glUseProgram(I.search);
+    glUniform1i(glGetUniformLocation(I.search, "u_new"), 0);
+    glUniform1i(glGetUniformLocation(I.search, "u_old"), 1);
+    glUseProgram(I.mix);
+    glUniform1i(glGetUniformLocation(I.mix, "u_old"), 0);
+    glUniform1i(glGetUniformLocation(I.mix, "u_new"), 1);
+    glUniform1i(glGetUniformLocation(I.mix, "u_mv"), 2);
+    I.mix_params = glGetUniformLocation(I.mix, "u_params");
+    glUseProgram(g_active);
+    glGenTextures(kInterpSlots, I.pic);
+    glGenTextures(kInterpSlots, I.low);
+    glGenTextures(kInterpSlots, I.mv);
+    glGenFramebuffers(kInterpSlots, I.pic_fbo);
+    glGenFramebuffers(kInterpSlots, I.low_fbo);
+    glGenFramebuffers(kInterpSlots, I.mv_fbo);
+    I.usable = true;
+    return true;
+}
+
+// (Re)creates the pictures for a rectangle of w x h; false when the GPU cannot make them.
+static bool interp_size(int w, int h) {
+    Interp& I = g_interp;
+    if (I.w == w && I.h == h) return true;
+    const int lw = (w + 3) / 4, lh = (h + 3) / 4;
+    for (int i = 0; i < kInterpSlots; ++i) {
+        interp_texture(I.pic[i], w, h);
+        interp_texture(I.low[i], lw, lh);
+        interp_texture(I.mv[i], lw, lh);
+    }
+    bool ok = true;
+    for (int i = 0; i < kInterpSlots; ++i) {
+        const GLuint targets[3][2] = {{I.pic_fbo[i], I.pic[i]}, {I.low_fbo[i], I.low[i]}, {I.mv_fbo[i], I.mv[i]}};
+        for (const auto& t : targets) {
+            glBindFramebuffer(GL_FRAMEBUFFER, t[0]);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t[1], 0);
+            ok = ok && glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+        }
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    I.w = w, I.h = h, I.lw = lw, I.lh = lh;
+    I.have_old = false;  // the older pictures are of another size
+    I.npend = I.ipend = 0;
+    if (!ok) {
+        std::fprintf(stderr, "[GL] the frame interpolation targets do not fit this GPU: the option does nothing\n");
+        I.w = I.h = 0;
+    }
+    return ok;
+}
+
+static void interp_pass_state() {
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_COLOR_LOGIC_OP);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glBindVertexArray(g_present_vao);
+}
+
+static void interp_bind(int unit, GLuint tex) {
+    glActiveTexture(GL_TEXTURE0 + unit);
+    glBindTexture(GL_TEXTURE_2D, tex);
+}
+
+// The refresh rates (Hz) the overlay offers for the interpolation: the usual ones of gaming displays from 90 up to 360. A fixed list: the display's own modes are not
+// reliable (SDL reports only the desktop's current rate under Wayland). With V-Sync on the pictures are held to the display's current rate (see interp_hz).
+std::vector<int> display_refresh_rates() { return {90, 100, 120, 144, 165, 180, 200, 240, 280, 300, 360}; }
+
+// The rate (Hz) the pictures are shown at: the target, held to the display's current refresh rate with V-Sync on (a swap then waits for the refresh).
+static double interp_hz() {
+    double hz = g_target_hz.load();
+    if (g_have_swap != 0) {
+        const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(g_window));
+        if (mode && mode->refresh_rate > 1.0f) hz = std::min<double>(hz, mode->refresh_rate);
+    }
+    return hz;
+}
+
+// How many pictures to show per frame of the game: the display's rate over the game's. 1 = nothing is added (the option is off, the target is below 1.5 times the
+// game's rate, the game is fast-forwarded or slowed, or the queue is not the two-stage one that can show pictures in between).
+static double interp_rate() {
+    if (g_target_hz.load() < 90 || g_free_running.load() || g_present_rect.w < 16 || g_present_rect.h < 16 || !gcrecomp::gp::queue::active()) return 1.0;
+    const double n = std::min(interp_hz() * g_interp.period, 8.0);
+    return n < 1.5 ? 1.0 : n;
+}
+
+// The figures the overlay's detailed statistics show, from the GL thread (the overlay is drawn there). Rates are measured between two calls.
+Snapshot stats_snapshot() {
+    Snapshot out;
+    static auto last = std::chrono::steady_clock::now();
+    static uint64_t last_frames = g_presented, last_draws = g_render_stats.gl_draws, last_gpu_ns = g_render_stats.gpu_ns, last_gpu_frames = g_render_stats.gpu_frames;
+    static Snapshot kept;  // what the previous call measured, kept when the two calls are too close for a rate
+    const auto now = std::chrono::steady_clock::now();
+    const double wall = std::chrono::duration<double>(now - last).count();
+    if (wall >= 0.2) {
+        const uint64_t frames = g_presented - last_frames;
+        kept.game_fps = double(frames) / wall;
+        kept.draws_per_frame = frames ? double(g_render_stats.gl_draws - last_draws) / double(frames) : -1.0;
+        const uint64_t gpu_frames = g_render_stats.gpu_frames - last_gpu_frames;
+        const uint64_t gpu_ns = g_render_stats.gpu_ns - last_gpu_ns;
+        kept.gpu_ms_per_frame = gpu_frames ? double(gpu_ns) * 1e-6 / double(gpu_frames) : -1.0;
+        kept.gpu_busy = gpu_frames ? std::min(double(gpu_ns) * 1e-9 / wall, 1.0) : -1.0;
+        last = now, last_frames = g_presented, last_draws = g_render_stats.gl_draws, last_gpu_ns = g_render_stats.gpu_ns, last_gpu_frames = g_render_stats.gpu_frames;
+    }
+    out = kept;
+    out.internal_w = kEfbWidth * g_scale, out.internal_h = kEfbHeight * g_scale;
+    out.window_w = g_present_rect.w, out.window_h = g_present_rect.h;
+    out.textures = g_textures.size();
+    out.interp_rate = interp_rate();
+    out.target_hz = g_target_hz.load();
+    // Video memory, in KB: the dedicated memory's size from NVX_gpu_memory_info (NVIDIA's driver, and Mesa's), and what is free of it from AMD's ATI_meminfo when
+    // the driver has it (Mesa: the device memory only) or else from NVX's "current available" (on NVIDIA's driver; Mesa counts the system memory the card can use
+    // in it, which would make the figure meaningless). The figures are those of the whole card, not of this program alone.
+    static int vram_ext = -1;  // bit 0: NVX_gpu_memory_info, bit 1: ATI_meminfo
+    if (vram_ext < 0) {
+        vram_ext = 0;
+        GLint n = 0;
+        glGetIntegerv(GL_NUM_EXTENSIONS, &n);
+        for (GLint i = 0; i < n; ++i) {
+            const char* e = reinterpret_cast<const char*>(glGetStringi(GL_EXTENSIONS, GLuint(i)));
+            if (e && !std::strcmp(e, "GL_NVX_gpu_memory_info")) vram_ext |= 1;
+            else if (e && !std::strcmp(e, "GL_ATI_meminfo")) vram_ext |= 2;
+        }
+    }
+    GLint total = 0, free_kb = -1;
+    if (vram_ext & 1) {
+        glGetIntegerv(0x9047 /* GPU_MEMORY_INFO_DEDICATED_VIDMEM_NVX */, &total);
+        if (!(vram_ext & 2)) {
+            GLint avail = 0;
+            glGetIntegerv(0x9049 /* GPU_MEMORY_INFO_CURRENT_AVAILABLE_VIDMEM_NVX */, &avail);
+            free_kb = avail;
+        }
+    }
+    if (vram_ext & 2) {
+        GLint v[4] = {};
+        glGetIntegerv(0x87FC /* TEXTURE_FREE_MEMORY_ATI */, v);
+        if (v[0] > 0) free_kb = v[0];
+    }
+    if (total > 0) out.vram_total_mb = total / 1024;
+    if (free_kb >= 0) out.vram_free_mb = free_kb / 1024;
+    while (glGetError() != GL_NO_ERROR) {}  // a driver that lies about an extension must not leave an error for the renderer's own checks
+    return out;
+}
+
+static const char* const dump_dir = std::getenv("GCRECOMP_INTERP_DUMP");  // GCRECOMP_INTERP_DUMP=dir (docs/DEBUGGING.md): the pictures made, as PPM files
+static const long dump_after = std::getenv("GCRECOMP_INTERP_DUMP_AFTER") ? std::atol(std::getenv("GCRECOMP_INTERP_DUMP_AFTER")) : 0;
+
+// Shows one waiting picture: made from its two frames at its time, then the overlay, then the swap. Called on the GL thread between two records of the stream,
+// so what the renderer remembers about the framebuffer, the program and the units is forgotten afterwards.
+static void interp_show(const Interp::Pending& p) {
+    Interp& I = g_interp;
+    flush_batch(kWhyOther);  // the draws queued so far use the state this changes
+    interp_pass_state();
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glViewport(I.rect.x, I.rect.y, I.rect.w, I.rect.h);
+    glUseProgram(I.mix);
+    interp_bind(0, I.pic[p.old]);
+    interp_bind(1, I.pic[p.cur]);
+    interp_bind(2, I.mv[p.cur]);
+    glUniform4f(I.mix_params, p.t, 0.0f, float(I.rect.x), float(I.rect.y));
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    if (dump_dir && *dump_dir && long(g_presented) >= dump_after) {
+        static int dumped = 0;
+        if (dumped < 90) {
+            const std::vector<uint8_t> px = read_window_rgb();
+            char path[512];
+            std::snprintf(path, sizeof path, "%s/interp_%03d_t%03d.ppm", dump_dir, dumped++, int(p.t * 100 + 0.5f));
+            if (FILE* f = std::fopen(path, "wb")) {
+                std::fprintf(f, "P6\n%d %d\n255\n", g_window_w, g_window_h);
+                std::fwrite(px.data(), 1, px.size(), f);
+                std::fclose(f);
+            }
+        }
+    }
+    count_presented_picture();
+    {
+        std::lock_guard<std::mutex> overlay_lock(g_overlay_mutex);
+        glActiveTexture(GL_TEXTURE0);
+        overlay_glue::draw(g_window_w, g_window_h, g_fps);
+    }
+    apply_swap_interval();
+    SDL_GL_SwapWindow(g_window);
+    I.last_swap = std::chrono::steady_clock::now();
+    SDL_GetWindowSizeInPixels(g_window, &g_window_w, &g_window_h);
+    // What the renderer remembers is no longer true.
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    for (int u = 0; u < 3; ++u) g_bound[u] = ~0u;
+    g_active_unit = -1;
+    g_efb_bound = false;
+    invalidate_shadow();
+    glUseProgram(g_active);
+    glBindVertexArray(g_vao_layout[g_layout]);
+}
+
+int interp_poll() {
+    Interp& I = g_interp;
+    if (I.ipend >= I.npend) return -1;
+    auto now = std::chrono::steady_clock::now();
+    if (now < I.next_due) return int(std::chrono::duration_cast<std::chrono::microseconds>(I.next_due - now).count());
+    interp_show(I.pend[I.ipend++]);
+    now = std::chrono::steady_clock::now();
+    const auto tick = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(I.tick));
+    if (g_have_swap != 0) {
+        // The swap came back at a refresh: the next picture is due one refresh later, a little early so that its swap waits only a moment.
+        I.next_due = now + tick - std::chrono::microseconds(700);
+    } else {
+        I.next_due = std::max(I.next_due + tick, now - tick);  // no V-Sync: a steady grid, catching up a little when late
+    }
+    if (I.ipend >= I.npend) return -1;
+    return std::max(0, int(std::chrono::duration_cast<std::chrono::microseconds>(I.next_due - now).count()));
+}
+
+// Called with the real picture drawn in the window's back buffer. Keeps it as the newest frame and, with the previous one, makes the pictures between them that
+// interp_poll shows over the next frame. Returns true when the real picture is not to be shown by the caller (the pictures replace it).
+static bool interp_present(const PresentRect& rect, int64_t stamp_ns) {
+    Interp& I = g_interp;
+    // The time this frame of the game spans, from when the game made it (the parse thread's stamp), rounded to whole fields. Taken at the XFB copy, it does not
+    // depend on how long this thread takes: the pictures are shown between the records, so the game is not made to wait for them.
+    const auto now = std::chrono::steady_clock::now();
+    const double field = std::chrono::duration<double>(vi::retrace_timer().base_period()).count();
+    {
+        static int64_t last_stamp = 0;
+        const double gap = last_stamp != 0 && stamp_ns > last_stamp ? double(stamp_ns - last_stamp) * 1e-9 : field;
+        I.period = field * std::clamp(std::round(gap / field), 1.0, 4.0);
+        last_stamp = stamp_ns;
+    }
+    // How long ago the game made this frame: more than three frames means this thread is far behind, and what is waiting is dropped.
+    const double lag = stamp_ns != 0 ? double(now.time_since_epoch().count() - stamp_ns) * 1e-9 : 0.0;
+    const bool behind = lag > 3.0 * I.period;
+    const double n = interp_rate();
+    const bool on = n > 1.0;
+    {
+        // GCRECOMP_INTERP_TRACE=1: once a second, the frames of the game reaching here, how often this thread was behind, the mean lag and period, the rate.
+        static const bool trace = std::getenv("GCRECOMP_INTERP_TRACE") != nullptr;
+        static auto since = now;
+        static int frames = 0, behinds = 0, shown = 0;
+        static double lag_sum = 0, period_sum = 0;
+        if (trace) {
+            static bool listed = false;
+            if (!listed) {
+                listed = true;
+                const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(g_window));
+                std::fprintf(stderr, "[interp] display now %dx%d at %.2f Hz", mode ? mode->w : 0, mode ? mode->h : 0, mode ? mode->refresh_rate : 0.0f);
+            }
+            ++frames, behinds += behind ? 1 : 0, lag_sum += lag, period_sum += I.period;
+            if (now - since >= std::chrono::seconds(1)) {
+                std::fprintf(stderr, "[interp] %d game frames/s, behind %d, lag %.1f ms, period %.1f ms, rate x%.2f, waiting %d\n", frames, behinds, lag_sum / frames * 1e3,
+                             period_sum / frames * 1e3, n, I.npend - I.ipend);
+                since = now, frames = behinds = shown = 0, lag_sum = period_sum = 0;
+            }
+        }
+    }
+    if (!on) {
+        I.have_old = false;
+        I.npend = I.ipend = 0;
+        I.carry = 0.0;
+        return false;
+    }
+    if (!interp_init() || !interp_size(rect.w, rect.h)) {
+        g_interp.npend = g_interp.ipend = 0;
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        for (int u = 0; u < 3; ++u) g_bound[u] = ~0u;
+        g_active_unit = -1;
+        glUseProgram(g_active);
+        glBindVertexArray(g_vao_layout[g_layout]);
+        return false;
+    }
+    const int cur = (I.newest + 1) % kInterpSlots;  // the slot for this frame: the one the oldest pictures were made from
+    // The real picture, copied from the back buffer, and its reduced copy.
+    interp_pass_state();
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    glReadBuffer(GL_BACK);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, I.pic_fbo[cur]);
+    glBlitFramebuffer(rect.x, rect.y, rect.x + rect.w, rect.y + rect.h, 0, 0, rect.w, rect.h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glBindFramebuffer(GL_FRAMEBUFFER, I.low_fbo[cur]);
+    glViewport(0, 0, I.lw, I.lh);
+    glUseProgram(I.down);
+    interp_bind(0, I.pic[cur]);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    bool deferred = false;
+    if (I.have_old) {
+        const int old = I.newest;
+        // The motion from the older frame to this one.
+        glBindFramebuffer(GL_FRAMEBUFFER, I.mv_fbo[cur]);
+        glViewport(0, 0, I.lw, I.lh);
+        glUseProgram(I.search);
+        interp_bind(0, I.low[cur]);
+        interp_bind(1, I.low[old]);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        // What waits from before: pictures made from the slot this frame overwrites are dropped (the thread is far behind), the others are shown first.
+        int kept = 0;
+        for (int i = I.ipend; i < I.npend; ++i)
+            if (!behind && I.pend[i].old != cur && I.pend[i].cur != cur) I.pend[kept++] = I.pend[i];
+        // At most one picture may be left waiting: more would be a lag (this phase would last for ever) that the oldest ones, skipped, give back.
+        const int drop = std::max(0, kept - 1);
+        for (int i = drop; i < kept; ++i) I.pend[i - drop] = I.pend[i];
+        I.npend = kept - drop, I.ipend = 0;
+        // The refreshes of the display that fall between the previous frame (time 0) and this one (time 1): the j-th is at (j - carry) / n, `carry` being the part
+        // of a refresh already elapsed when the frame before ended.
+        const int p = behind ? 1 : std::max(1, int(I.carry + n + 1e-6));
+        for (int j = 1; j <= p && I.npend < 16; ++j)
+            I.pend[I.npend++] = {old, cur, float(behind ? 1.0 : std::min(1.0, (double(j) - I.carry) / n))};
+        I.carry = behind ? 0.0 : std::clamp(I.carry + n - double(p), 0.0, 0.999999);
+        I.rect = rect;
+        I.tick = 1.0 / interp_hz();
+        if (I.next_due < now) I.next_due = now;
+        deferred = true;
+    }
+    I.newest = cur;
+    I.have_old = true;
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    for (int u = 0; u < 3; ++u) g_bound[u] = ~0u;
+    g_active_unit = -1;
+    glUseProgram(g_active);
+    glBindVertexArray(g_vao_layout[g_layout]);
+    glViewport(rect.x, rect.y, rect.w, rect.h);
+    return deferred;
+}
+
 void copy_efb(const CopyRequest& r, const State& s) {
     flush_batch();  // the copy reads what the queued draws make
     if (r.diag) diag_capture_efb(r, s);
@@ -2927,6 +3687,11 @@ void copy_efb(const CopyRequest& r, const State& s) {
             g_gpu_timer.end();
             g_gpu_timer.poll();
         }
+        else if (g_gpu_stats.load(std::memory_order_relaxed)) {
+            g_frame_gl_first_ns = 0;
+            g_gpu_timer.end();
+            g_gpu_timer.poll();
+        }
         // Blit the copied EFB region to the window and present.
         bench::ScopedNs timer(g_render_stats.swap_ns);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, g_fbo);
@@ -2937,15 +3702,60 @@ void copy_efb(const CopyRequest& r, const State& s) {
         glClearColor(0, 0, 0, 1);
         glClear(GL_COLOR_BUFFER_BIT);
         g_present_rect = present_rect_for(g_aspect, g_window_w, g_window_h);
-        glViewport(g_present_rect.x, g_present_rect.y, g_present_rect.w, g_present_rect.h);
-        const int sy0 = kEfbHeight - (r.y + r.h), sy1 = kEfbHeight - r.y;
+        if (g_integer_scale.load()) g_present_rect = whole_multiple(g_present_rect, r.w, r.h, g_aspect);
+        const int S = g_scale;
+        const int sy0 = (kEfbHeight - (r.y + r.h)) * S, sy1 = (kEfbHeight - r.y) * S;
         const CopyFilter filter = copy_filter_of(s, (s.bp[0x43] & 7) == 3);
-        if (filter.identity() || !g_present_program) {
-            glBlitFramebuffer(r.x, sy0, r.x + r.w, sy1, g_present_rect.x, g_present_rect.y, g_present_rect.x + g_present_rect.w,
-                              g_present_rect.y + g_present_rect.h, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        // The picture goes to the window, or first to a texture of its size when the post pass (anti-aliasing, sharpening) follows.
+        const bool post = g_post_program && (g_anti_aliasing.load() != settings::AntiAliasing::Off || g_sharpen.load() > 0.0f) &&
+                          ensure_post_target(g_present_rect.w, g_present_rect.h);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, g_fbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, post ? g_post_fbo : 0);
+        g_present_dst_x = post ? 0 : g_present_rect.x;
+        g_present_dst_y = post ? 0 : g_present_rect.y;
+        glViewport(g_present_dst_x, g_present_dst_y, g_present_rect.w, g_present_rect.h);
+        const settings::Scaling scaling = g_scaling.load();
+        const bool shader_scaling = g_scale_program && (scaling == settings::Scaling::SharpBilinear || scaling == settings::Scaling::Bicubic);
+        if (filter.identity() || !g_present_program || S > 1) {  // (the copy filter, a debugging option, is only for the native size)
+            if (shader_scaling) {
+                glUseProgram(g_scale_program);
+                glBindVertexArray(g_present_vao);
+                bind_unit_texture(kEfbUnit, g_color);
+                glDisable(GL_BLEND);
+                glDisable(GL_DEPTH_TEST);
+                glDisable(GL_CULL_FACE);
+                glDisable(GL_COLOR_LOGIC_OP);
+                glUniform4f(g_scale_loc.rect, float(r.x * S), float(sy0), float(r.w * S), float(r.h * S));
+                glUniform4f(g_scale_loc.dst, float(g_present_rect.w), float(g_present_rect.h), 0.0f, 0.0f);
+                glUniform4f(g_scale_loc.view, float(g_present_dst_x), float(g_present_dst_y), 0.0f, 0.0f);
+                glUniform1i(g_scale_loc.mode, scaling == settings::Scaling::SharpBilinear ? 1 : 2);
+                glDrawArrays(GL_TRIANGLES, 0, 3);
+                bind_unit_texture(kEfbUnit, g_white);
+                glBindVertexArray(g_vao_layout[g_layout]);
+                glUseProgram(g_active);
+            } else {
+                glBlitFramebuffer(r.x * S, sy0, (r.x + r.w) * S, sy1, g_present_dst_x, g_present_dst_y, g_present_dst_x + g_present_rect.w,
+                                  g_present_dst_y + g_present_rect.h, GL_COLOR_BUFFER_BIT, scaling == settings::Scaling::Sharp ? GL_NEAREST : GL_LINEAR);
+            }
         } else {
             ++g_use.filtered_copies;
             present_filtered(r, s, filter);
+        }
+        if (post) {
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+            glViewport(g_present_rect.x, g_present_rect.y, g_present_rect.w, g_present_rect.h);
+            glUseProgram(g_post_program);
+            glBindVertexArray(g_present_vao);
+            bind_unit_texture(kEfbUnit, g_post_tex);
+            glDisable(GL_BLEND);
+            glDisable(GL_DEPTH_TEST);
+            glDisable(GL_CULL_FACE);
+            glDisable(GL_COLOR_LOGIC_OP);
+            glUniform4f(g_post_loc.params, g_anti_aliasing.load() != settings::AntiAliasing::Off ? 1.0f : 0.0f, g_sharpen.load(), float(g_present_rect.x), float(g_present_rect.y));
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            bind_unit_texture(kEfbUnit, g_white);
+            glBindVertexArray(g_vao_layout[g_layout]);
+            glUseProgram(g_active);
         }
         write_screenshot();
         if (r.diag) {
@@ -2954,23 +3764,21 @@ void copy_efb(const CopyRequest& r, const State& s) {
             win.h = g_window_h;
             win.rgb = read_window_rgb();
         }
+        const bool deferred = interp_present(g_present_rect, r.stamp_ns);
         // The overlay (settings, frame rate) goes over the picture, after the screenshot and the diagnostic capture so
         // that those show the game alone. It restores the GL state it touches; the renderer's own state is
         // re-established by the next draw (the shadow was invalidated above).
-        ++g_fps_frames;
-        if (const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_fps_since).count(); dt >= 0.5) {
-            g_fps = g_fps_frames / dt;
-            g_fps_frames = 0;
-            g_fps_since = std::chrono::steady_clock::now();
+        if (!deferred) {  // (with the frame interpolation the pictures, shown by interp_poll, replace it)
+            count_presented_picture();
+            {
+                std::lock_guard<std::mutex> overlay_lock(g_overlay_mutex);
+                overlay_glue::draw(g_window_w, g_window_h, g_fps);
+            }
+            apply_swap_interval();
+            SDL_GL_SwapWindow(g_window);
+            if (bench::g_timing) bench::frames::swapped();
+            SDL_GetWindowSizeInPixels(g_window, &g_window_w, &g_window_h);
         }
-        {
-            std::lock_guard<std::mutex> overlay_lock(g_overlay_mutex);
-            overlay_glue::draw(g_window_w, g_window_h, g_fps);
-        }
-        apply_swap_interval();
-        SDL_GL_SwapWindow(g_window);
-        if (bench::g_timing) bench::frames::swapped();
-        SDL_GetWindowSizeInPixels(g_window, &g_window_w, &g_window_h);
     }
     if (!r.to_xfb && !copy_efb_to_memory(s, s.bp[0x52])) {
         uint32_t dest, bytes;  // written now: the store guard's hold on the destination ends
@@ -2986,7 +3794,10 @@ void copy_efb(const CopyRequest& r, const State& s) {
         glClearDepth((z & 0xFFFFFF) / 16777215.0);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     }
-    if (r.to_xfb) ++g_presented;
+    if (r.to_xfb) {
+        ++g_presented;
+        if (const int want = g_scale_wanted.load(); want != g_scale) resize_efb(want);  // the frame is done: the next one is drawn at the new size
+    }
 }
 
 // Applies what the settings say to the window, the swap interval, the stick dead zone and, once the game has
@@ -3000,20 +3811,38 @@ static void apply_settings() {
     if (!g_applied_valid || v.video.vsync != g_applied.video.vsync)
         g_want_swap.store(v.video.vsync && (!bench::g_timing || bench_vsync) ? 1 : 0);  // applied where the GL context is (apply_swap_interval)
     g_aspect = v.video.aspect;
+    g_texture_filter = v.graphics.texture_filter;
+    g_anisotropy = v.graphics.anisotropy;
+    g_scaling = v.graphics.scaling;
+    g_scale_wanted = v.graphics.internal_scale;
+    g_anti_aliasing = v.graphics.anti_aliasing;
+    g_sharpen = v.graphics.sharpen;
+    // The widescreen choices of the picture shape: a wide window shows more at the sides of the 3D scenes (the perspective projections are narrowed by 4:3 over
+    // the window's shape) instead of stretching the 4:3 picture.
+    g_projection_x_scale = settings::aspect_widens(v.video.aspect) ? (4.0f / 3.0f) / float(settings::aspect_shape(v.video.aspect)) : 1.0f;
+    g_remove_depth_blur = v.graphics.remove_depth_blur;
+    g_movie_deinterlace = v.graphics.movie_deinterlace;
+    g_movie_upscale = v.graphics.movie_upscale;
+    g_target_hz = v.graphics.target_hz;
+    g_gpu_stats = v.video.stats == settings::Stats::Detailed;
+    g_integer_scale = v.graphics.integer_scale;
     input::set_stick_deadzone(v.input.stick_deadzone);
+    input::set_overlay_pad(input::parse_pad_names(v.overlay.pad));
     audio::AudioSink* sink = ai_hle_sink();
-    if (sink && (sink != g_audio_target || !g_applied_valid || v.audio != g_applied.audio)) {
-        sink->set_volume(v.audio.volume * v.audio.volume);  // the slider is perceptual: the gain is its square
+    const bool muted = g_speed_muted.load();
+    if (sink && (sink != g_audio_target || !g_applied_valid || v.audio != g_applied.audio || muted != g_applied_muted)) {
+        sink->set_volume(muted ? 0.0f : v.audio.volume * v.audio.volume);  // the slider is perceptual: the gain is its square
         if (sink != g_audio_target || !g_applied_valid || v.audio.device != g_applied.audio.device) sink->set_device(v.audio.device);
         g_audio_target = sink;
     }
     g_applied = v;
+    g_applied_muted = muted;
     g_applied_valid = true;
 }
 
 // The swap interval the settings ask for, set by the thread that owns the GL context.
 static void apply_swap_interval() {
-    const int want = g_want_swap.load();
+    const int want = g_free_running.load() ? 0 : g_want_swap.load();
     if (want >= 0 && want != g_have_swap) {
         SDL_GL_SetSwapInterval(want);
         g_have_swap = want;
@@ -3037,6 +3866,7 @@ void idle_tick() {
 void attach_settings(settings::Store& store, const char* manifest) {
     g_store = &store;
     overlay_glue::start(g_window, store, manifest ? manifest : "");
+    features::start(store);
     apply_settings();
 }
 
@@ -3049,6 +3879,7 @@ bool pump_events() {
             taken = overlay_glue::process_event(e);
         }
         if (taken) return;  // the overlay is open: the game's input does not see it
+        features::handle_event(e);
         input::handle_event(e);
     });
     input::update();
@@ -3067,8 +3898,12 @@ bool pump_events() {
             if (visible && !g_overlay_was_visible) input::reload_bindings();
         }
         g_overlay_was_visible = visible;
+        // Speed keys, cheats; the sound and the V-Sync follow the speed.
+        const features::Effects fx = features::tick(g_store->values(), visible);
+        g_free_running = fx.free_running;
+        const bool was_muted = g_speed_muted.exchange(fx.muted);
         // The audio sink appears when the game first uses it: apply its settings then, not only when they change.
-        if (g_store->values() != g_applied || (ai_hle_sink() && ai_hle_sink() != g_audio_target)) apply_settings();
+        if (g_store->values() != g_applied || (ai_hle_sink() && ai_hle_sink() != g_audio_target) || was_muted != fx.muted) apply_settings();
         if (quit) g_closed = true;
     }
     return !g_closed;

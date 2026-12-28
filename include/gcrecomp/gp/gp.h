@@ -20,7 +20,8 @@ struct Config {
     int window_height = 960;
     // When set, every presented frame is also written as <dir>/frame_NNNN.ppm (for tests).
     const char* screenshot_dir = nullptr;
-    // Stop writing screenshots after this many frames (0 = unlimited).
+    // Stop writing screenshots after this many frames (0 = unlimited; negative = none of the periodic ones: only the shots a script asks for, and the diagnostic
+    // bundles, are written). A frame is 3 to 4 MB, so a program for players must not leave this at 0.
     int max_screenshots = 0;
     // TOML file with the keyboard mapping (see src/gp/input.h); null or missing = defaults.
     const char* input_config = nullptr;
@@ -31,6 +32,17 @@ struct Config {
     // The game's recomplauncher.json: the settings overlay (To-Recomp/overlay) reads it to know what to show and edit.
     // Null or empty: the TOREC_MANIFEST environment variable, else no overlay.
     const char* manifest = nullptr;
+    // The disc's game id (6 characters, e.g. "GQSFAF"): the cheats are looked up by it. Needed only when the game does not
+    // copy the disc header to the start of RAM; null or empty otherwise.
+    const char* game_id = nullptr;
+    // The cheats that come with the game: INI texts (Dolphin's format) by game id, 4 or 6 characters (`game_id` of an entry matches the disc's id or its first 4).
+    // Their codes are listed first, marked built in, and cannot be deleted. Null / 0: none.
+    struct BuiltinCheats {
+        const char* game_id;
+        const char* ini;
+    };
+    const BuiltinCheats* builtin_cheats = nullptr;
+    size_t builtin_cheat_count = 0;
 };
 
 // Creates the window and GL context and installs the write-gather pipe sink. Returns false when no

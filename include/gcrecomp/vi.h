@@ -64,9 +64,17 @@ public:
 
     explicit RetraceTimer(std::chrono::nanoseconds period = kFieldPeriodNtsc) : period_(period.count()) {}
 
-    std::chrono::nanoseconds period() const { return std::chrono::nanoseconds(period_.load(std::memory_order_relaxed)); }
+    // The field length the game sees: the video mode's, shortened or stretched by the speed (set_speed).
+    std::chrono::nanoseconds period() const {
+        return std::chrono::nanoseconds(int64_t(double(period_.load(std::memory_order_relaxed)) / speed_.load(std::memory_order_relaxed)));
+    }
+    // The video mode's field length, whatever the speed.
+    std::chrono::nanoseconds base_period() const { return std::chrono::nanoseconds(period_.load(std::memory_order_relaxed)); }
     // Changes the field length from the current field on (the field in progress keeps its start).
     void set_period(std::chrono::nanoseconds p) { period_.store(p.count(), std::memory_order_relaxed); }
+    // 2.0: retraces come twice as often (the game runs twice as fast); 0.5: half as often. Applies from the field in progress.
+    void set_speed(double factor) { speed_.store(factor > 0.0 ? factor : 1.0, std::memory_order_relaxed); }
+    double speed() const { return speed_.load(std::memory_order_relaxed); }
 
     // Begins the first field at `now` (the first retrace is one period later). Idempotent.
     void start(Clock::time_point now) {
@@ -107,7 +115,7 @@ public:
         if (!started_ || now < field_start_) return {1, 1};
         double phase = std::chrono::duration<double>(now - field_start_) / period();
         if (phase >= 1.0) phase = 0.999999;
-        const double lines = period() == kFieldPeriodPal ? kLinesPerFieldPal : kLinesPerField;
+        const double lines = base_period() == kFieldPeriodPal ? kLinesPerFieldPal : kLinesPerField;
         double line = phase * lines;
         uint32_t v = 1 + uint32_t(line);
         uint32_t h = 1 + uint32_t((line - uint32_t(line)) * kHalfLinesPerLine);
@@ -115,7 +123,8 @@ public:
     }
 
 private:
-    std::atomic<int64_t> period_;  // ns
+    std::atomic<int64_t> period_;  // ns, the video mode's
+    std::atomic<double> speed_{1.0};
     bool started_ = false;
     Clock::time_point field_start_{};
     uint64_t count_ = 0;

@@ -684,6 +684,26 @@ void test_retrace_period_selection() {
     CHECK(n == 50);
     auto be = t.beam(t.next() - nanoseconds(1000));
     CHECK(be.vcount > vi::kLinesPerField);  // 313 lines in a PAL field
+
+    // The speed (fast-forward, slow motion) shortens or stretches the field, never the video mode: a mode change under a
+    // speed keeps the speed, and a PAL field still has 313 lines at 4 times the rate.
+    vi::RetraceTimer s(vi::kFieldPeriodPal);
+    CHECK(s.speed() == 1.0 && s.period() == vi::kFieldPeriodPal);
+    s.set_speed(4.0);
+    CHECK(s.period() == vi::kFieldPeriodPal / 4 && s.base_period() == vi::kFieldPeriodPal);
+    s.set_period(vi::kFieldPeriodNtsc);
+    CHECK(s.period() == vi::kFieldPeriodNtsc / 4 && s.base_period() == vi::kFieldPeriodNtsc);
+    s.set_period(vi::kFieldPeriodPal);
+    s.start(t0);
+    CHECK(s.beam(s.next() - nanoseconds(1000)).vcount > vi::kLinesPerField);
+    n = 0;
+    for (int ms = 0; ms <= 1000; ++ms)
+        if (s.take(t0 + std::chrono::milliseconds(ms))) ++n;
+    CHECK(n == 200);  // 50 fields a second, four times as fast
+    s.set_speed(0.5);
+    CHECK(s.period() == vi::kFieldPeriodPal * 2);
+    s.set_speed(0.0);  // nonsense falls back to normal
+    CHECK(s.speed() == 1.0);
 }
 
 void test_retrace_timer_model() {

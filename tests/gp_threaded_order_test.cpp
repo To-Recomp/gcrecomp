@@ -52,6 +52,7 @@ bool pump_events() { return true; }
 void acquire_context() {}
 void release_context() {}
 void idle_tick() {}
+int interp_poll() { return -1; }
 }  // namespace gcrecomp::gp::renderer
 
 using Bytes = std::vector<uint8_t>;

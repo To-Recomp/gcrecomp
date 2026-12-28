@@ -81,6 +81,7 @@ void consumer_loop() {
                     }
                     g.done_cv.notify_all();
                 } else if (rec->type != kPad) {
+                    if (g.hooks.poll) g.hooks.poll();
                     g.hooks.handle(rec);
                 }
                 tail += size;
@@ -95,6 +96,8 @@ void consumer_loop() {
             last_idle = now;
             if (g.hooks.idle) g.hooks.idle();
         }
+        const int wanted_us = g.hooks.poll ? g.hooks.poll() : -1;  // something timed (the interpolated pictures) is waiting: do not sleep past it
+        if (wanted_us >= 0) sleep_us = std::clamp(wanted_us, 20, sleep_us);
         for (int i = 0; i < 100 && g.head.load(std::memory_order_relaxed) == head; ++i) cpu_relax();
         if (g.head.load(std::memory_order_relaxed) == head) {
             // The lock is taken before the flag is set and the queue looked at again: a producer that sees the flag locks too, so
