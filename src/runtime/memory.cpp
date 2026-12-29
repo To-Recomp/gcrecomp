@@ -29,6 +29,7 @@
 #endif
 #include "gcrecomp/interrupts.h"
 #include "gcrecomp/hw/dsp.h"
+#include "gcrecomp/hw/hollywood.h"
 #include "gcrecomp/threads.h"
 #include "gcrecomp/vi.h"
 #include <algorithm>
@@ -48,7 +49,14 @@ static inline bool is_dsp_reg(uint32_t addr) {
     return addr - DspInterface::kBase < DspInterface::kSize;
 }
 
-static constexpr uint32_t kPhysMask = 0x03FFFFFF;  // cached and uncached mirrors of the same RAM compare equal
+// Wii: the Flipper register blocks also answer at 0xCD00xxxx (VI 0xCD002000, PI 0xCD003000, DSP 0xCD005000, SI 0xCD006400,
+// EXI 0xCD006800, AI 0xCD006C00): folded onto the 0xCC00xxxx registers the rest of the runtime knows. Offsets below 0x1000 are
+// the IPC registers (hollywood.h), which do not fold.
+static inline uint32_t hw_fold(uint32_t addr) {
+    return (addr & 0xFFFF0000u) == 0xCD000000u && (addr & 0xFFFFu) >= 0x1000u ? 0xCC000000u | (addr & 0xFFFFu) : addr;
+}
+
+static constexpr uint32_t kPhysMask = 0x1FFFFFFF;  // cached and uncached mirrors of the same RAM compare equal
 
 // GCRECOMP_WATCH=0xADDR:LEN[,0xADDR:LEN...]; GCRECOMP_WATCH_MAX=N limits the lines printed (default 64).
 static void parse_watch(Memory& m) {
@@ -107,8 +115,10 @@ void Memory::watch_hit(uint32_t addr, uint32_t len, uint64_t value) {
     std::fprintf(stderr, "\n");
 }
 
-bool Memory::init(uint32_t size) {
-    ram_size = size;
+bool Memory::init(uint32_t size, uint32_t mem2) {
+    mem1_size = size;
+    mem2_size = mem2;
+    ram_size = mem2 ? MEM2_OFFSET + mem2 : size;
     ram_end = MAIN_RAM_BASE + ram_size;
 
     free(page_stamp);
@@ -118,7 +128,8 @@ bool Memory::init(uint32_t size) {
         fprintf(stderr, "[Memory] Failed to allocate %u MB\n", ram_size / (1024 * 1024));
         return false;
     }
-    printf("[Memory] Allocated %u MB main RAM\n", ram_size / (1024 * 1024));
+    if (mem2) printf("[Memory] Allocated %u MB MEM1 + %u MB MEM2\n", mem1_size / (1024 * 1024), mem2_size / (1024 * 1024));
+    else printf("[Memory] Allocated %u MB main RAM\n", ram_size / (1024 * 1024));
     parse_watch(*this);
     return true;
 }
@@ -134,9 +145,9 @@ void Memory::shutdown() {
 
 // Maps a guest address of RAM (cached, uncached or physical) to its offset; false when it is not RAM.
 static bool ram_offset(const Memory& m, uint32_t addr, uint32_t& off) {
-    if (addr >= Memory::MAIN_RAM_BASE && addr < m.ram_end) off = addr - Memory::MAIN_RAM_BASE;
-    else if (addr >= Memory::UNCACHED_BASE && addr - Memory::UNCACHED_BASE < m.ram_size) off = addr - Memory::UNCACHED_BASE;
-    else if (addr < m.ram_size) off = addr;
+    if (addr >= Memory::MAIN_RAM_BASE && m.ram_valid(addr - Memory::MAIN_RAM_BASE)) off = addr - Memory::MAIN_RAM_BASE;
+    else if (addr >= Memory::UNCACHED_BASE && m.ram_valid(addr - Memory::UNCACHED_BASE)) off = addr - Memory::UNCACHED_BASE;
+    else if (m.ram_valid(addr)) off = addr;
     else return false;
     return true;
 }
@@ -178,8 +189,11 @@ void Memory::tick_slow(uint32_t addr) const {
     if ((op_count & 0x3FFFF) == 0) {
         Memory* self = const_cast<Memory*>(this);
         sched::poll(nullptr, self);
-        if (sched::interrupts_enabled()) ai_poll(&g_ctx, self);
-        dsp_poll(&g_ctx, self);
+        // The handlers run on the context of the guest thread that is running, not on the main thread's.
+        PPCContext* ctx = sched::current_context();
+        if (!ctx) ctx = &g_ctx;
+        if (sched::interrupts_enabled()) ai_poll(ctx, self);
+        dsp_poll(ctx, self);
     }
 }
 
@@ -187,8 +201,8 @@ void Memory::guard_read_slow(uint32_t off, uint32_t len) const {
     if (!read_guard_hook) return;
     // The page bits first, without the lock: translate_impl() comes here for every host pointer while a copy is pending.
     {
-        const uint32_t pg = off >> PAGE_SHIFT, last = (off + len - 1) >> PAGE_SHIFT;
-        if (!guard_overflow.load(std::memory_order_relaxed) && last < 512 * 64 &&
+        const uint32_t pg = guard_page(off), last = guard_page(off + len - 1);
+        if (!guard_overflow.load(std::memory_order_relaxed) && last < GUARD_PAGES &&
             !((guard_pages[pg >> 6].load(std::memory_order_relaxed) >> (pg & 63)) & 1) &&
             !(last != pg && ((guard_pages[last >> 6].load(std::memory_order_relaxed) >> (last & 63)) & 1)))
             return;
@@ -210,34 +224,46 @@ void Memory::guard_store_slow(uint32_t off, uint32_t len) {
 }
 
 uint8_t* Memory::translate_impl(uint32_t addr, bool count) {
+    addr = hw_fold(addr);
     if (count) tick(addr);
     if (guard_count.load(std::memory_order_relaxed)) {
         // Any of the RAM mirrors: one byte at the address (a host pointer's reader may read on, which the hook cannot know).
-        if (addr >= MAIN_RAM_BASE && addr < ram_end) guard_read_slow(addr - MAIN_RAM_BASE, 1);
-        else if (addr >= UNCACHED_BASE && addr < UNCACHED_BASE + ram_size) guard_read_slow(addr - UNCACHED_BASE, 1);
-        else if (addr < ram_size) guard_read_slow(addr, 1);
+        if (addr >= MAIN_RAM_BASE && ram_valid(addr - MAIN_RAM_BASE)) guard_read_slow(addr - MAIN_RAM_BASE, 1);
+        else if (addr >= UNCACHED_BASE && ram_valid(addr - UNCACHED_BASE)) guard_read_slow(addr - UNCACHED_BASE, 1);
+        else if (ram_valid(addr)) guard_read_slow(addr, 1);
     }
     // Cached region: 0x80000000 - 0x80000000+ram_size
-    if (addr >= MAIN_RAM_BASE && addr < ram_end) {
+    if (addr >= MAIN_RAM_BASE && ram_valid(addr - MAIN_RAM_BASE)) {
         return ram + (addr - MAIN_RAM_BASE);
     }
-    // Uncached region: 0xC0000000 - 0xC0000000+ram_size (same physical memory)
-    if (addr >= UNCACHED_BASE && addr < UNCACHED_BASE + ram_size) {
+    // Uncached region: 0xC0000000 + the physical offset (same memory; MEM2 at 0xD0000000)
+    if (addr >= UNCACHED_BASE && ram_valid(addr - UNCACHED_BASE)) {
         return ram + (addr - UNCACHED_BASE);
     }
-    // Physical address: 0x00000000 - ram_size (some init code uses physical addrs)
-    if (addr < ram_size) {
+    // Physical address: MEM1 at 0, MEM2 at 0x10000000 (some init code uses physical addrs)
+    if (ram_valid(addr)) {
         return ram + addr;
     }
     // Hardware registers: 0xCC000000 - 0xCC00FFFF
     if (addr >= HW_REG_BASE && addr < HW_REG_BASE + HW_REG_SIZE) {
         return hw_regs + (addr - HW_REG_BASE);
     }
+    // The locked cache, used as a 16 KB scratchpad: 0xE0000000 - 0xE0003FFF
+    if (in_locked_cache(addr)) return const_cast<uint8_t*>(locked_cache) + (addr & (LOCKED_CACHE_SIZE - 1));
     // Out of range - rate-limit warnings
     static uint32_t bad_count = 0;
     if (bad_count < 10) {
         bad_count++;
-        fprintf(stderr, "[Memory] Bad address: 0x%08X (occurrence #%u)\n", addr, bad_count);
+        fprintf(stderr, "[Memory] Bad address: 0x%08X (occurrence #%u) LR=0x%08X", addr, bad_count, g_ctx.lr);
+        print_call_chain(stderr);
+        fprintf(stderr, "\n");
+        if (bad_count == 1) {  // the guest registers of the faulting function
+            fprintf(stderr, "[Memory] registers:");
+            for (int i = 0; i < 32; ++i) fprintf(stderr, "%s r%d=%08X", i % 8 ? "" : "\n  ", i, g_ctx.r[i]);
+            fprintf(stderr, "\n  lr=%08X ctr=%08X\n", g_ctx.lr, g_ctx.ctr);
+            sched::dump_threads();
+        }
+        if (bad_count == 1 && g_trace_enabled.load()) trace_dump_recent(1500);  // a recompile with --trace: the way to the first bad address
     }
     return ram; // Don't crash, return base (will produce wrong results but won't segfault)
 }
@@ -260,10 +286,24 @@ static void vi_beam_read(const uint8_t* hw_regs, uint32_t addr) {
 
 // Big-endian reads (GameCube byte order)
 uint8_t Memory::read8_slow(uint32_t addr) const {
+    if (GCRECOMP_LIKELY(in_locked_cache(addr))) {
+        tick(addr);
+        return locked_cache[addr & (LOCKED_CACHE_SIZE - 1)];
+    }
+    addr = hw_fold(addr);
+    if (hollywood::owns(addr)) return uint8_t(hollywood::read(addr, 1));
     return *translate(addr);
 }
 
 uint16_t Memory::read16_slow(uint32_t addr) const {
+    if (GCRECOMP_LIKELY(in_locked_cache(addr)) && (addr & (LOCKED_CACHE_SIZE - 1)) <= LOCKED_CACHE_SIZE - 2) {
+        tick(addr);
+        uint16_t v;
+        std::memcpy(&v, locked_cache + (addr & (LOCKED_CACHE_SIZE - 1)), 2);
+        return big16(v);
+    }
+    addr = hw_fold(addr);
+    if (hollywood::owns(addr)) return uint16_t(hollywood::read(addr, 2));
     // Spin-detection: when a HW reg is read >100K times in a row from
     // the same address, the game is polling for something. Print the
     // value so we can identify which bits it expects to change.
@@ -293,6 +333,14 @@ uint16_t Memory::read16_slow(uint32_t addr) const {
 }
 
 uint32_t Memory::read32_slow(uint32_t addr) const {
+    if (GCRECOMP_LIKELY(in_locked_cache(addr)) && (addr & (LOCKED_CACHE_SIZE - 1)) <= LOCKED_CACHE_SIZE - 4) {
+        tick(addr);
+        uint32_t v;
+        std::memcpy(&v, locked_cache + (addr & (LOCKED_CACHE_SIZE - 1)), 4);
+        return big32(v);
+    }
+    addr = hw_fold(addr);
+    if (hollywood::owns(addr)) return hollywood::read(addr, 4);
     if (is_dsp_reg(addr)) return g_dsp.read(addr - DspInterface::kBase, 4);
     vi_beam_read(hw_regs, addr);
     // HW register HLE for reads
@@ -319,6 +367,9 @@ uint32_t Memory::read32_slow(uint32_t addr) const {
             static uint32_t pi_pulse_tick = 0;
             if (++pi_pulse_tick % 64 == 1) p[3] |= 0x04;
             else p[3] &= ~0x04;
+            // Wii: the Hollywood (IPC) interrupt.
+            if (hollywood::interrupt_pending()) p[2] |= 0x40;
+            else p[2] &= ~0x40;
         }
 
         // SI: Report TCINT (transfer complete) for SI poll commands.
@@ -434,20 +485,41 @@ void (*g_gp_sync)() = nullptr;
 static constexpr uint32_t kWgpAddr = 0xCC008000;
 
 void Memory::write8_slow(uint32_t addr, uint8_t val) {
+    if (GCRECOMP_LIKELY(in_locked_cache(addr)) && watch_count == 0) {
+        tick(addr);
+        locked_cache[addr & (LOCKED_CACHE_SIZE - 1)] = val;
+        return;
+    }
+    addr = hw_fold(addr);
     guard_range(addr, 1);
     watch_check(addr, 1, val);
     if (addr == kWgpAddr && g_wgp_write) {
         g_wgp_write(1, val);
         return;
     }
+    if (hollywood::owns(addr)) {
+        hollywood::write(addr, val, 1);
+        return;
+    }
     *translate(addr) = val;
 }
 
 void Memory::write16_slow(uint32_t addr, uint16_t val) {
+    if (GCRECOMP_LIKELY(in_locked_cache(addr)) && (addr & (LOCKED_CACHE_SIZE - 1)) <= LOCKED_CACHE_SIZE - 2 && watch_count == 0) {
+        tick(addr);
+        const uint16_t v = big16(val);
+        std::memcpy(locked_cache + (addr & (LOCKED_CACHE_SIZE - 1)), &v, 2);
+        return;
+    }
+    addr = hw_fold(addr);
     guard_range(addr, 2);
     watch_check(addr, 2, val);
     if (addr == kWgpAddr && g_wgp_write) {
         g_wgp_write(2, val);
+        return;
+    }
+    if (hollywood::owns(addr)) {
+        hollywood::write(addr, val, 2);
         return;
     }
     if (is_dsp_reg(addr)) {
@@ -466,10 +538,21 @@ void Memory::write16_slow(uint32_t addr, uint16_t val) {
 }
 
 void Memory::write32_slow(uint32_t addr, uint32_t val) {
+    if (GCRECOMP_LIKELY(in_locked_cache(addr)) && (addr & (LOCKED_CACHE_SIZE - 1)) <= LOCKED_CACHE_SIZE - 4 && watch_count == 0) {
+        tick(addr);
+        const uint32_t v = big32(val);
+        std::memcpy(locked_cache + (addr & (LOCKED_CACHE_SIZE - 1)), &v, 4);
+        return;
+    }
+    addr = hw_fold(addr);
     guard_range(addr, 4);
     watch_check(addr, 4, val);
     if (addr == kWgpAddr && g_wgp_write) {
         g_wgp_write(4, val);
+        return;
+    }
+    if (hollywood::owns(addr)) {
+        hollywood::write(addr, val, 4);
         return;
     }
     if (is_dsp_reg(addr)) {

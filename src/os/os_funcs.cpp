@@ -29,6 +29,7 @@
 
 #include "gcrecomp/bench.h"
 #include "gcrecomp/runtime.h"
+#include "gcrecomp/hw/hollywood.h"
 #include "gcrecomp/interrupts.h"
 #include "gcrecomp/hw/gc_hw.h"
 #include "gcrecomp/hw/os_defs.h"
@@ -116,6 +117,7 @@ static void deliver_interrupts(PPCContext* ctx, Memory* mem) {
     sched::poll(ctx, mem);
     ai_poll(ctx, mem);
     dsp_poll(ctx, mem);
+    hollywood::ipc_poll(ctx, mem);
 }
 
 // __OSSetInterruptHandler(OSInterruptType type, OSInterruptHandler handler) -> previous handler.
@@ -742,6 +744,11 @@ void take_opened_disc_files(std::vector<std::string>& out) {
     g_opened_files.clear();
 }
 
+void note_opened_disc_file(const std::string& path) {
+    std::lock_guard<std::mutex> lk(g_opened_mu);
+    g_opened_files.push_back(path);
+}
+
 // The disc's file system is case-insensitive; the host's usually is not (the game asks for "s/se.snd"
 // where the extracted disc has "S/se.snd"). Returns `path` below `root` with each component matched
 // ignoring case, or an empty string when there is no such file.
@@ -824,10 +831,7 @@ static bool open_disc_file(const char* path, uint32_t info_addr, Memory* mem) {
         }();
         if (trace_heap) dump_guest_heaps(path, &g_ctx, trace_heap >= 2);
     }
-    {
-        std::lock_guard<std::mutex> lk(g_opened_mu);
-        g_opened_files.push_back(path);
-    }
+    note_opened_disc_file(path);
     return true;
 }
 
@@ -1086,8 +1090,9 @@ void init_low_memory(Memory* mem, const GameConfig& config) {
     mem->write32(hw::OS_SIMULATED_MEM_SIZE, config.ram_size);
 
     // Clock speeds (the game reads these for timing calculations)
-    mem->write32(hw::OS_BUS_CLOCK, hw::BUS_CLOCK_HZ);
-    mem->write32(hw::OS_CPU_CLOCK, hw::CPU_CLOCK_HZ);
+    const bool wii = config.mem2_size != 0;
+    mem->write32(hw::OS_BUS_CLOCK, wii ? hw::WII_BUS_CLOCK_HZ : hw::BUS_CLOCK_HZ);
+    mem->write32(hw::OS_CPU_CLOCK, wii ? hw::WII_CPU_CLOCK_HZ : hw::CPU_CLOCK_HZ);
 
     // Arena bounds (initial -- the game's OSInit will adjust these). The high bound is where the FST starts, as on a
     // console; GCRECOMP_ARENA_HI=0xADDR overrides it (experiments, docs/DEBUGGING.md).
@@ -1142,12 +1147,35 @@ void init_low_memory(Memory* mem, const GameConfig& config) {
     // RAM end (use configured size, not hardcoded MEM1_SIZE)
     mem->write32(hw::OS_RAM_END, hw::MEM1_BASE + config.ram_size);
 
+    if (wii) {
+        // What the IOS leaves for a title: MEM1 and MEM2 sizes and arenas, the IOS's own heap at the top of MEM2.
+        mem->write32(hw::WII_MEM1_SIZE_INFO, config.ram_size);
+        mem->write32(hw::WII_MEM1_SIM_SIZE, config.ram_size);
+        mem->write32(hw::WII_MEM1_END, hw::MEM1_BASE + config.ram_size);
+        mem->write32(hw::WII_MEM1_ARENA_LO, 0);
+        mem->write32(hw::WII_MEM1_ARENA_HI, arena_hi);
+        mem->write32(hw::WII_MEM2_SIZE_INFO, config.mem2_size);
+        mem->write32(hw::WII_MEM2_SIM_SIZE, config.mem2_size);
+        // GCRECOMP_MEM2_ARENA_HI=0xADDR: where the MEM2 arena ends; the IOS heap (IPC buffers, 128 KB) follows it and the usable MEM2 ends
+        // after that. 
+        uint32_t mem2_hi = hw::WII_MEM2_ARENA_DEFAULT_HI;
+        if (const char* e = std::getenv("GCRECOMP_MEM2_ARENA_HI"); e && *e) mem2_hi = (uint32_t)std::strtoul(e, nullptr, 0);
+        const uint32_t mem2_end = mem2_hi + (hw::WII_MEM2_USABLE_END - hw::WII_MEM2_ARENA_DEFAULT_HI);
+        mem->write32(hw::WII_MEM2_END, mem2_end);
+        mem->write32(hw::WII_MEM2_ARENA_LO, hw::WII_MEM2_ARENA_DEFAULT_LO);
+        mem->write32(hw::WII_MEM2_ARENA_HI, mem2_hi);
+        mem->write32(hw::WII_IOS_HEAP_LO, mem2_hi);
+        mem->write32(hw::WII_IOS_HEAP_HI, mem2_end);
+        mem->write32(hw::WII_HOLLYWOOD_VERSION, 0x11);
+        mem->write32(hw::WII_IOS_VERSION, 0x0009001F);
+    }
+
     printf("[OS] Low memory initialized.\n");
     printf("[OS]   Game ID:     %s\n", id_str);
     printf("[OS]   Console:     0x%08X\n", config.console_type);
     printf("[OS]   RAM:         %u MB\n", config.ram_size / (1024 * 1024));
-    printf("[OS]   Bus clock:   %u MHz\n", hw::BUS_CLOCK_HZ / 1000000);
-    printf("[OS]   CPU clock:   %u MHz\n", hw::CPU_CLOCK_HZ / 1000000);
+    printf("[OS]   Bus clock:   %u MHz\n", mem->read32(hw::OS_BUS_CLOCK) / 1000000);
+    printf("[OS]   CPU clock:   %u MHz\n", mem->read32(hw::OS_CPU_CLOCK) / 1000000);
     printf("[OS]   Arena:       0x%08X - 0x%08X\n",
            mem->read32(hw::OS_ARENA_LO), mem->read32(hw::OS_ARENA_HI));
 }
@@ -1367,6 +1395,7 @@ RecompiledFunc lookup_dvd_func(const char* name);  // src/os/dvd_funcs.cpp
 RecompiledFunc lookup_gx_func(const char* name);   // src/os/gx_funcs.cpp
 RecompiledFunc lookup_pad_func(const char* name);  // src/os/pad_funcs.cpp
 RecompiledFunc lookup_thread_func(const char* name);  // src/os/thread_funcs.cpp
+RecompiledFunc lookup_wpad_func(const char* name);    // src/os/wpad_funcs.cpp
 
 static std::vector<std::pair<std::string, RecompiledFunc>>& game_hle() {
     static std::vector<std::pair<std::string, RecompiledFunc>> v;
@@ -1390,6 +1419,7 @@ RecompiledFunc lookup_os_func(const char* name) {
     if (RecompiledFunc f = lookup_dvd_func(name)) return f;
     if (RecompiledFunc f = lookup_gx_func(name)) return f;
     if (RecompiledFunc f = lookup_pad_func(name)) return f;
+    if (RecompiledFunc f = lookup_wpad_func(name)) return f;
     return lookup_thread_func(name);
 }
 

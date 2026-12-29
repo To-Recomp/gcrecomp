@@ -348,6 +348,7 @@ int main(int argc, char** argv) {
     // ---- Build CFG ----
     printf("\n[*] Building control flow graph...\n");
     CFG cfg;
+    cfg.split_tail_calls = true;
     cfg.scan_targets(dol);
 
     // Promote every symbol-map function entry to a CFG entry. Static
@@ -518,6 +519,10 @@ int main(int argc, char** argv) {
             emitter.block_addrs = func.block_addrs;
             emitter.syms = &syms;
             emitter.func_map = &cfg.functions;
+            // The blocks are laid out by address. A function that tail-jumps into code below its own entry owns that code as
+            // a block, and execution would start there: enter at the real entry.
+            if (!func.block_addrs.empty() && func.block_addrs.front() != addr)
+                fprintf(current_file, "    goto label_%08X;\n", addr);
             for (uint32_t block_addr : func.block_addrs) {
                 auto& block = func.blocks[block_addr];
                 emitter.current_block = &block;

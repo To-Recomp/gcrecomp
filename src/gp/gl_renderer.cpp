@@ -1884,11 +1884,22 @@ void write_screenshot() {
     const bool periodic = presented++ % every == 0 && g_shot_dir && g_shot_max >= 0 && !(g_shot_max > 0 && g_shot_count >= g_shot_max);
     const bool sig = input::wants_signature();
     const bool capture = features::wants_frame();  // a screenshot or a recording of the player's (features.h)
-    if (!periodic && requested.empty() && !sig && !capture) {
+    // GP_FRAME_HASH=1: one `[framehash] <n> <hash>` line per presented frame (FNV-1a of the window's pixels), to tell whether two
+    // builds draw the same pictures (the same movie frames, say) without keeping screenshots. Costs a read-back of every frame.
+    static const bool log_hash = [] {
+        const char* v = std::getenv("GP_FRAME_HASH");
+        return v && *v && *v != '0';
+    }();
+    if (!periodic && requested.empty() && !sig && !capture && !log_hash) {
         input::notify_frame(nullptr);
         return;
     }
     const std::vector<uint8_t> px = read_window_rgb();
+    if (log_hash) {
+        uint64_t h = 1469598103934665603ull;
+        for (uint8_t b : px) h = (h ^ b) * 1099511628211ull;
+        std::fprintf(stderr, "[framehash] %llu %016llx\n", (unsigned long long)(presented - 1), (unsigned long long)h);
+    }
     if (capture) features::on_frame(px.data(), g_window_w, g_window_h);
     if (sig) {
         const input::FrameSignature s = input::frame_signature(px.data(), g_window_w, g_window_h);

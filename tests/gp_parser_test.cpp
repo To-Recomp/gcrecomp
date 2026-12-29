@@ -198,7 +198,7 @@ static void test_cp_registers() {
     append(s, cp(0x70 + 3, 0xA0A0A0A0));
     append(s, cp(0x80 + 7, 0xB0B0B0B0));
     append(s, cp(0x90 + 0, 0xC0C0C0C0));
-    append(s, cp(0xA0 + 4, 0xFF123456));  // array base: masked to 26 bits
+    append(s, cp(0xA0 + 4, 0xFF123456));  // array base: masked to 29 bits (MEM2 keeps bit 28)
     append(s, cp(0xB0 + 4, 0x1234));      // array stride: 8 bits
     append(s, cp(0xA0 + 15, 0x00000040));
     append(s, cp(0xB0 + 15, 0x7));
@@ -211,7 +211,7 @@ static void test_cp_registers() {
     CHECK_EQ(g_state.vat[1][7], 0xB0B0B0B0u);
     CHECK_EQ(g_state.vat[2][0], 0xC0C0C0C0u);
     CHECK_EQ(g_state.vat[0][0], 0);
-    CHECK_EQ(g_state.array_base[4], 0x03123456);
+    CHECK_EQ(g_state.array_base[4], 0x1F123456);
     CHECK_EQ(g_state.array_stride[4], 0x34);
     CHECK_EQ(g_state.array_base[15], 0x40);
     CHECK_EQ(g_state.array_stride[15], 7);

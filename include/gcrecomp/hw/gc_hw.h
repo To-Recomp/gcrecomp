@@ -164,6 +164,36 @@ constexpr uint32_t OS_CONSOLE_TDEV         = 0x10000003;  // TDEV unit
 constexpr uint32_t OS_CONSOLE_RETAIL_HW2   = 0x00000003;  // Later retail revision
 
 // =============================================================================
+// Wii (Broadway / Hollywood) low memory
+// =============================================================================
+// Written by the IOS and the boot code before a title starts; the Revolution SDK's OSInit reads them back.
+// Reference: WiiBrew "Memory Map", Dolphin's Boot (SetupWiiMemory).
+constexpr uint32_t WII_CPU_CLOCK_HZ    = 729000000;  // Broadway
+constexpr uint32_t WII_BUS_CLOCK_HZ    = 243000000;  // Hollywood front-side bus
+constexpr uint32_t WII_MEM2_SIZE       = 0x04000000; // 64 MB
+constexpr uint32_t OS_CONSOLE_WII_RETAIL = 0x00000023; // production unit (0x20) of the Wii hardware family
+constexpr uint32_t WII_MEM1_SIZE_INFO  = 0x80003100; // physical MEM1 size
+constexpr uint32_t WII_MEM1_SIM_SIZE   = 0x80003104; // simulated MEM1 size
+constexpr uint32_t WII_MEM1_END        = 0x80003108; // end of MEM1
+constexpr uint32_t WII_MEM1_ARENA_LO   = 0x8000310C; // 0: the SDK starts the arena after the DOL (OSInit)
+constexpr uint32_t WII_MEM1_ARENA_HI   = 0x80003110; // 0: the SDK takes the FST address (0x80000034)
+constexpr uint32_t WII_MEM2_SIZE_INFO  = 0x80003118; // physical MEM2 size
+constexpr uint32_t WII_MEM2_SIM_SIZE   = 0x8000311C; // simulated MEM2 size
+constexpr uint32_t WII_MEM2_END        = 0x80003120; // end of the MEM2 the title may use (the IOS keeps the rest)
+constexpr uint32_t WII_MEM2_ARENA_LO   = 0x80003124;
+constexpr uint32_t WII_MEM2_ARENA_HI   = 0x80003128;
+constexpr uint32_t WII_IOS_HEAP_LO     = 0x80003130; // the IOS's shared heap (IPC buffers)
+constexpr uint32_t WII_IOS_HEAP_HI     = 0x80003134;
+constexpr uint32_t WII_HOLLYWOOD_VERSION = 0x80003138;
+constexpr uint32_t WII_IOS_VERSION     = 0x80003140; // IOS number << 16 | revision
+constexpr uint32_t WII_MEM2_ARENA_DEFAULT_LO = 0x90002000;
+// The arena ends at 0x93600000 and the IOS heap (the IPC buffers, 128 KB) follows it. A console is commonly described with the arena ending at
+// 0x933E0000, but RT4J (Japan) sizes its last MEM2 heap from the arena and needs 5 MB there for a 3.7 MB font plus what is allocated
+// before it, which that does not give (docs/platforms.md of tosdnw-recomp). Nothing in the games read so far depends on the exact value.
+constexpr uint32_t WII_MEM2_ARENA_DEFAULT_HI = 0x93600000;
+constexpr uint32_t WII_MEM2_USABLE_END = 0x93620000;
+
+// =============================================================================
 // BP (Blitting Processor) Register Addresses
 // =============================================================================
 //

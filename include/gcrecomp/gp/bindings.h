@@ -48,6 +48,9 @@ std::vector<int> parse_pad_names(const std::string& joined);
 bool any_key_down(const std::vector<int>& scancodes);
 bool any_pad_input_down(const std::vector<int>& inputs);
 
+// The factor the input script's last `speed` command set (docs/INPUT_SCRIPT.md); 0 when no script set one.
+double script_speed();
+
 // Asks for a diagnostic bundle of the next presented frame (the F10 key does the same); false when one is already pending.
 bool request_diagnostic_bundle(const std::string& name);
 

@@ -66,6 +66,15 @@ int main() {
 
     audio::NullSink sink;
     sink.open(32000);
+    // The sink's priming silence (default 45 ms) would come before the first block this test looks for, and the default lead
+    // (15 ms) queues three of its 160-frame blocks, the test wants four.
+#ifdef _WIN32
+    _putenv_s("GCRECOMP_AI_PRIME_MS", "0");
+    _putenv_s("GCRECOMP_AI_LEAD_MS", "40");
+#else
+    setenv("GCRECOMP_AI_PRIME_MS", "0", 1);
+    setenv("GCRECOMP_AI_LEAD_MS", "40", 1);
+#endif
     ai_hle_reset(&sink);
 
     call("AIInit");

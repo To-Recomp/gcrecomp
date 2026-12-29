@@ -54,6 +54,11 @@ void run_callback() {
     PPCContext saved = *g_ai.ctx;
     const bool was_enabled = sched::interrupts_exchange(false);  // as in an interrupt handler
     g_func_table.call(g_ai.callback, g_ai.ctx, g_ai.mem);
+    // The AX frame the callback started ends before the next block would (a few hundred microseconds of DSP time against
+    // 3 or 5 ms), and the SDK starts a frame only when the previous one has ended: deliver that interrupt now, not after
+    // the poll. When a late guest makes one poll start several blocks, the later callbacks would otherwise find the frame
+    // still open, skip theirs and leave the DMA replaying an old buffer (heard as stutter; on a slow machine 40 % of the frames).
+    dsp_deliver_pending(g_ai.ctx, g_ai.mem);
     *g_ai.ctx = saved;
     sched::interrupts_exchange(was_enabled);
 }
@@ -63,11 +68,21 @@ const uint8_t* read_guest(Memory* mem, uint32_t address, uint32_t bytes) {
     return mem->translate(Memory::MAIN_RAM_BASE | address);
 }
 
-void trace_stats(std::chrono::steady_clock::time_point now) {
+bool audio_trace_enabled() {
     static const bool enabled = [] {
         const char* v = std::getenv("GCRECOMP_AUDIO_TRACE");
         return v && *v && std::strcmp(v, "0") != 0;
     }();
+    return enabled;
+}
+
+void trace_stats(std::chrono::steady_clock::time_point now) {
+    // GCRECOMP_AUDIO_STATS=1: only this once-a-second line; GCRECOMP_AUDIO_TRACE=1 also prints at every AIInitDMA of a new size or caller.
+    static const bool stats_only = [] {
+        const char* v = std::getenv("GCRECOMP_AUDIO_STATS");
+        return v && *v && std::strcmp(v, "0") != 0;
+    }();
+    const bool enabled = stats_only || audio_trace_enabled();
     static auto last = now;
     if (!enabled || now - last < std::chrono::seconds(1)) return;
     last = now;
@@ -80,6 +95,16 @@ void trace_stats(std::chrono::steady_clock::time_point now) {
                  g_ai.ai->dma_length(), g_ai.ai->dma_address(), audio::ai_sample_rate_hz(g_ai.ai->sample_rate_id()),
                  g_ai.sink->queued_frames());
     g_ai.ai->reset_max_gap();
+}
+
+// The scheduler's tick for the DMA (sched::set_ai_timer): advance it at once and say when the next block is due.
+int64_t ai_tick(PPCContext* ctx, Memory* mem) {
+    if (!g_ai.ai || !g_ai.ai->dma_enabled()) return -1;
+    if (g_ai.in_poll) return 1000000;
+    g_ai.last_poll = {};
+    ai_poll(ctx, mem);
+    dsp_deliver_pending(ctx, mem);  // as the poll points do: the AX frame the AI callback started
+    return g_ai.ai ? g_ai.ai->next_poll_delay_ns() : -1;
 }
 
 void ensure_ai(Memory* mem) {
@@ -106,6 +131,9 @@ void ensure_ai(Memory* mem) {
     }
     g_ai.ai = std::make_unique<audio::AudioInterface>(
         *g_ai.sink, [mem](uint32_t address, uint32_t bytes) { return read_guest(mem, address, bytes); }, run_callback);
+    if (const char* lead = std::getenv("GCRECOMP_AI_LEAD_MS"); lead && *lead) g_ai.ai->set_lead_ms(uint32_t(std::atoi(lead)));
+    if (const char* prime = std::getenv("GCRECOMP_AI_PRIME_MS"); prime && *prime) g_ai.ai->set_prime_ms(uint32_t(std::atoi(prime)));
+    sched::set_ai_timer(ai_tick);
 }
 
 // AIInit(u8* stack)
@@ -131,6 +159,19 @@ void mirror_registers(Memory* mem, bool enable) {
 // AIInitDMA(u32 address, u32 length)
 void ai_init_dma(PPCContext* ctx, Memory* mem) {
     ensure_ai(mem);
+    if (audio_trace_enabled()) {
+        // the first calls and every change of the block size or caller: who feeds the DMA, with what
+        static uint32_t last_len = 0, last_lr = 0, calls = 0;
+        if (calls++ < 8 || ctx->r[4] != last_len || ctx->lr != last_lr) {
+            const uint8_t* p = read_guest(mem, ctx->r[3] & 0x1FFFFFFF, ctx->r[4]);
+            size_t nonzero = 0;
+            for (uint32_t i = 0; p && i < ctx->r[4]; ++i) nonzero += p[i] != 0;
+            std::fprintf(stderr, "[AI] AIInitDMA(0x%08X, %u) from lr 0x%08X: %zu non-zero bytes\n", ctx->r[3], ctx->r[4],
+                         ctx->lr, nonzero);
+        }
+        last_len = ctx->r[4];
+        last_lr = ctx->lr;
+    }
     g_ai.ai->init_dma(ctx->r[3], ctx->r[4]);
     mirror_registers(mem, g_ai.ai->dma_enabled());
 }
@@ -142,6 +183,7 @@ void ai_start_dma(PPCContext* ctx, Memory* mem) {
     mirror_registers(mem, true);
     g_ai.last_poll = {};
     ai_poll(ctx, mem);
+    sched::ai_notify(0);
 }
 
 void ai_stop_dma(PPCContext*, Memory* mem) {
@@ -204,6 +246,8 @@ const Entry kTable[] = {
 };
 
 }  // namespace
+
+double audio_dump_seconds() { return audio::wav_dump_seconds(); }
 
 void ai_hle_reset(audio::AudioSink* sink) {
     g_ai = AiState{};

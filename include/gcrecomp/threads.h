@@ -38,8 +38,14 @@ uint64_t timebase_now();
 // guest thread. Sets the state and returns the previous one.
 bool interrupts_exchange(bool enabled);
 
-// The current guest thread's interrupt state, without changing it.
+// Whether the running guest thread takes interrupts now: it has them enabled and is not inside a scheduler call.
+// (The poll every 256K memory operations can fire in the middle of reschedule(), which holds the scheduler lock; a
+// handler run there would take that lock again.)
 bool interrupts_enabled();
+
+// The register context of the guest thread the calling host thread runs, or null on a host thread that runs no guest code
+// (before the first scheduler call: the main thread's own context).
+PPCContext* current_context();
 
 // Starts delivering the VI retrace interrupt: called when the guest registers its handler for OS interrupt 24
 // (__OSSetInterruptHandler). The field clock starts here, unless a read of the beam position started it.
@@ -48,6 +54,21 @@ void retrace_arm();
 // that time instead of waiting for the next VI retrace, which is up to a whole field away. Also wakes the scheduler when every guest thread is
 // blocked (a game that waits for the callback would otherwise sit idle until the retrace).
 void dvd_notify(int64_t delay_ns);
+
+// A device (the Wii's IPC) has an interrupt for the guest: it runs `device_irq` (set_device_irq) as an interrupt at the next
+// point where the guest takes interrupts, on whichever guest thread runs, or on the idle path when every thread is
+// blocked waiting for it. `device_irq` returns true while the device still has an interrupt the guest has not taken (the
+// guest masked it, or its handler is not registered yet): it is tried again shortly.
+using DeviceIrqFn = bool (*)(PPCContext*, Memory*);
+void set_device_irq(DeviceIrqFn fn);
+void device_notify();
+// The audio interface (AI DMA) has blocks to start: `ai_timer` (set_ai_timer) runs as an interrupt, like the AI's own
+// 3 ms block interrupt, at the next point where the guest takes interrupts or on the idle path. It returns the delay in
+// nanoseconds to its next run, or a negative value when the DMA is off (ai_notify arms it again). Without it the DMA
+// is only advanced from the guest's polling points, a whole video field apart when the guest is busy.
+using AiTimerFn = int64_t (*)(PPCContext*, Memory*);
+void set_ai_timer(AiTimerFn fn);
+void ai_notify(int64_t delay_ns);
 // The retrace clock changed its field period (the guest programmed another video mode): recompute the next deadline.
 void retrace_period_changed();
 
@@ -71,6 +92,8 @@ void reset();
 
 // Number of guest threads currently known to the scheduler (the main thread included).
 size_t thread_count();
+// Prints every guest thread (state and, for sleepers, where they sleep) to stderr, for a watchdog report.
+void dump_threads();
 
 // ---- Replacements for the SDK functions (arguments in registers, as for any RecompiledFunc) ----------
 // Threads

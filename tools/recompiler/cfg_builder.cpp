@@ -305,7 +305,8 @@ void CFG::build_blocks(Function& func, const DOLFile& dol) {
                 if (insn.type == PPCInsnType::B && !insn.link) {
                     // Unconditional branch (not a call)
                     uint32_t target = insn.branch_target;
-                    if (dol.is_code(target) && !block_starts.count(target)) {
+                    const bool tail_call = split_tail_calls && target != func.entry && call_targets.count(target);
+                    if (!tail_call && dol.is_code(target) && !block_starts.count(target)) {
                         block_starts.insert(target);
                         work.push(target);
                     }
@@ -454,87 +455,116 @@ void CFG::build_blocks(Function& func, const DOLFile& dol) {
 //   bctr                  (dispatch)
 //
 // Inspired by ExpansionPak/GCRecompiler's jump table detection approach.
+namespace {
+
+// The constant `reg` holds just before the instruction at `before`: the nearest earlier write to it (in address order, back to
+// `entry`) that is a constant load (lis, addis, li/addi, ori, mr), followed through the registers it was built from. A
+// table base is built by a lis/addi pair, often far above the switch: the compiler keeps it in a callee-saved register.
+bool constant_of(uint32_t reg, uint32_t before, uint32_t entry, const DOLFile& dol, const std::set<uint32_t>& entries, uint32_t& out,
+                 const int (&skips)[3], int depth = 0) {
+    if (depth > 4) return false;
+    // The search goes back to the function's entry, and below it while the code is not another function's: a function can own
+    // blocks laid out under its entry (a tail jump into the code above its prologue), and the base is set there.
+    int skipped = 0;
+    for (uint32_t at = before, n = 0; n < 4096; ++n) {
+        at -= 4;
+        if (!dol.is_code(at)) return false;
+        if (at < entry && entries.count(at)) return false;
+        const uint32_t raw = dol.read32(at), op = PPC_OP(raw), rd = PPC_RD(raw), ra = PPC_RA(raw), imm = raw & 0xFFFF;
+        const int32_t simm = (int16_t)imm;
+        uint32_t v = 0;
+        // The nearest definition in address order is not always the one that reaches the switch (another path sets the same
+        // register to something else): `skips[depth]` definitions of the register are passed over at each level of the chain.
+        const bool defines = ((op == 15 || op == 14) && rd == reg) || (op == 24 && ra == reg) ||
+                             (op == 31 && PPC_XO(raw) == 444 && ra == reg && rd == ((raw >> 11) & 0x1F));
+        if (defines && skipped < skips[depth < 3 ? depth : 2]) { ++skipped; continue; }
+        if (op == 15 && rd == reg) {                                  // lis / addis
+            if (ra == 0) { out = imm << 16; return true; }
+            if (!constant_of(ra, at, entry, dol, entries, v, skips, depth + 1)) return false;
+            out = v + (imm << 16);
+            return true;
+        }
+        if (op == 14 && rd == reg) {                                  // li / addi
+            if (ra == 0) { out = (uint32_t)simm; return true; }
+            if (!constant_of(ra, at, entry, dol, entries, v, skips, depth + 1)) return false;
+            out = v + (uint32_t)simm;
+            return true;
+        }
+        if (op == 24 && ra == reg) {                                  // ori rA, rS, imm
+            if (!constant_of(rd, at, entry, dol, entries, v, skips, depth + 1)) return false;
+            out = v | imm;
+            return true;
+        }
+        if (op == 31 && PPC_XO(raw) == 444 && ra == reg && rd == ((raw >> 11) & 0x1F)) {  // mr rA, rS
+            return constant_of(rd, at, entry, dol, entries, out, skips, depth + 1);
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
 std::vector<uint32_t> CFG::detect_jump_table(const Function& func, uint32_t bctr_addr, const DOLFile& dol) {
-    (void)func;
     std::vector<uint32_t> targets;
     if (!experimental_cfg()) return targets;
 
-    // Read the run leading up to the bctr straight out of the image rather
-    // than from func.blocks. This is called both while block boundaries are
-    // still being discovered (func.blocks empty) and while the block holding
-    // the bctr is mid-construction and not yet inserted, so a window built
-    // from func.blocks never contains the bctr and detection always failed.
-    constexpr int kWindow = 24;
-    std::vector<PPCInsn> window;
-    for (int i = kWindow; i >= 0; i--) {
-        uint32_t at = bctr_addr - (uint32_t)i * 4;
-        if (at > bctr_addr || !dol.is_code(at)) { window.clear(); continue; }
-        window.push_back(ppc_disasm(dol.read32(at), at));
+    // The chain has to actually connect: the register moved to CTR must be the one lwzx loaded, and lwzx must be indexing a
+    // base built from constants. Matching the opcodes independently fires on any nearby lis, and a bogus table turns `bctr`
+    // into a goto to nowhere. The run is read straight out of the image rather than from func.blocks: this is called while
+    // the blocks are still being discovered.
+    constexpr uint32_t kLoadWindow = 8;    // mtctr and lwzx sit right before the bctr
+    constexpr uint32_t kBoundWindow = 64;  // the range check is a little above
+    uint32_t lwzx_at = 0, lwzx_rd = 32, lwzx_ra = 32, lwzx_rb = 32, mtctr_rs = 32;
+    for (uint32_t i = 1; i <= kLoadWindow; ++i) {
+        const uint32_t at = bctr_addr - i * 4;
+        if (!dol.is_code(at)) break;
+        const uint32_t raw = dol.read32(at), op = PPC_OP(raw), xo = PPC_XO(raw);
+        if (op == 31 && xo == 467 && PPC_SPR(raw) == 9) {
+            if (mtctr_rs == 32) mtctr_rs = PPC_RD(raw);               // mtctr rS (rS sits in the rD field)
+        } else if (op == 31 && xo == 23 && mtctr_rs != 32 && lwzx_rd == 32) {
+            lwzx_at = at; lwzx_rd = PPC_RD(raw); lwzx_ra = PPC_RA(raw); lwzx_rb = (raw >> 11) & 0x1F;
+        }
     }
-    if (window.empty()) return targets;
+    if (mtctr_rs == 32 || lwzx_rd == 32 || mtctr_rs != lwzx_rd) return targets;  // CTR not fed by the load
 
-    // Scan forward, tracking what each register holds. Backwards would meet
-    // the addi before the lis that feeds it, which is why the original pair
-    // match never completed.
-    uint32_t reg_val[32] = {0};
-    bool     reg_set[32] = {false};
+    // The compare that bounds the index (cmplwi / cmpwi rA, N) a little above.
     uint32_t table_count = 0;
-    bool     found_bounds = false;
-    // The chain has to actually connect: the register moved to CTR must be
-    // the one lwzx loaded, and lwzx must be indexing the base a lis/addi pair
-    // built. Matching the four opcodes independently -- as this did -- fires on
-    // any nearby lis, and a bogus table turns `bctr` into a goto to nowhere.
-    uint32_t lwzx_rd = 32, lwzx_ra = 32, lwzx_rb = 32;
-    uint32_t mtctr_rs = 32;
-
-    for (const PPCInsn& insn : window) {
-        const uint32_t raw = insn.raw;
-        const uint32_t op = PPC_OP(raw), xo = PPC_XO(raw);
-        const uint32_t rd = PPC_RD(raw), ra = PPC_RA(raw), rb = (raw >> 11) & 0x1F;
-        const uint32_t imm = raw & 0xFFFF;
-
-        if (op == 15 && ra == 0) {                    // lis rD, imm
-            reg_val[rd] = imm << 16; reg_set[rd] = true;
-        } else if (op == 14) {                        // addi rD, rA, simm
-            if (reg_set[ra]) {
-                reg_val[rd] = reg_val[ra] + (uint32_t)(int32_t)(int16_t)imm;
-                reg_set[rd] = true;
-            } else {
-                reg_set[rd] = false;
-            }
-        } else if (op == 24) {                        // ori rA, rS, imm
-            if (reg_set[rd]) { reg_val[ra] = reg_val[rd] | imm; reg_set[ra] = true; }
-            else             { reg_set[ra] = false; }
-        } else if (op == 31 && xo == 23) {            // lwzx rD, rA, rB
-            lwzx_rd = rd; lwzx_ra = ra; lwzx_rb = rb;
-        } else if (op == 31 && xo == 467 && PPC_SPR(raw) == 9) {  // mtctr rS
-            mtctr_rs = rd;                            // rS sits in the rD field
-        } else if (op == 10 || op == 11) {            // cmplwi / cmpwi rA, N
-            table_count = (op == 10) ? imm : (uint32_t)(int32_t)(int16_t)imm;
+    bool found_bounds = false;
+    for (uint32_t i = 1; i <= kBoundWindow && !found_bounds; ++i) {
+        const uint32_t at = bctr_addr - i * 4;
+        if (!dol.is_code(at)) break;
+        const uint32_t raw = dol.read32(at), op = PPC_OP(raw);
+        if (op == 10 || op == 11) {
+            table_count = (op == 10) ? (raw & 0xFFFF) : (uint32_t)(int32_t)(int16_t)(raw & 0xFFFF);
             found_bounds = true;
         }
     }
+    if (!found_bounds || table_count == 0 || table_count > 512) return targets;
 
-    if (mtctr_rs == 32 || lwzx_rd == 32 || !found_bounds) return targets;
-    if (mtctr_rs != lwzx_rd) return targets;          // CTR not fed by the load
-
-    // Whichever operand of the lwzx carries the table address.
-    uint32_t table_base = 0;
-    if (lwzx_ra < 32 && reg_set[lwzx_ra])      table_base = reg_val[lwzx_ra];
-    else if (lwzx_rb < 32 && reg_set[lwzx_rb]) table_base = reg_val[lwzx_rb];
-    else return targets;
-    const bool found_mtctr = true, found_lwzx = true, found_base = table_base != 0;
-
-    if (!found_mtctr || !found_lwzx || !found_base || !found_bounds) return targets;
-    if (table_count == 0 || table_count > 512) return targets;
-
-    // The compare bounds the index but its exact form (bgt vs bge) decides
-    // whether the last case is included, so read one extra entry and let the
-    // is_code check end the table.
-    for (uint32_t i = 0; i <= table_count; i++) {
-        uint32_t target = dol.read32(table_base + i * 4);
-        if (target == 0 || !dol.is_code(target)) break;
-        targets.push_back(target);
+    // Whichever operand of the lwzx carries the table address. The base register may have been set on several paths: the first
+    // combination of definitions that leads to a table of code addresses wins.
+    for (int s0 = 0; s0 < 3; ++s0)
+    for (int s1 = 0; s1 < 3; ++s1)
+    for (int s2 = 0; s2 < 3; ++s2) {
+        const int skips[3] = {s0, s1, s2};
+        const bool nearest = !(s0 || s1 || s2);
+        for (const uint32_t reg : {lwzx_ra, lwzx_rb}) {
+            uint32_t table_base = 0;
+            if (reg >= 32 || !constant_of(reg, lwzx_at, func.entry, dol, call_targets, table_base, skips) || table_base == 0) continue;
+            targets.clear();
+            // The compare bounds the index but its exact form (bgt vs bge) decides whether the last case is included, so read one
+            // extra entry and let the is_code check end the table.
+            for (uint32_t i = 0; i <= table_count; i++) {
+                uint32_t target = dol.read32(table_base + i * 4);
+                if (target == 0 || !dol.is_code(target)) break;
+                targets.push_back(target);
+            }
+            // A later definition is only trusted when the table is made of addresses around the switch.
+            if (!nearest)
+                for (uint32_t t : targets)
+                    if (t + 0x4000 < bctr_addr || t > bctr_addr + 0x8000) { targets.clear(); break; }
+            if (!targets.empty()) return targets;
+        }
     }
     return targets;
 }

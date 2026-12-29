@@ -89,6 +89,11 @@ struct GameConfig {
     //   - Wii MEM1:  24 MB (0x01800000) — Wii backward-compat mode
     uint32_t ram_size = 24 * 1024 * 1024;
 
+    // Wii: size of MEM2 (hw::WII_MEM2_SIZE, 64 MB). Non-zero makes init_low_memory() write the Wii's low memory (MEM2
+    // arena, IOS heap, console type, Broadway/Hollywood clocks) and `ram_size` is MEM1. 0 = GameCube. The same value
+    // goes to runtime_init(), which allocates MEM2.
+    uint32_t mem2_size = 0;
+
     // Console type written to OS_CONSOLE_TYPE in low memory.
     // Affects how the game initializes video, I/O, and debug output.
     // Common values (from gc_hw.h):
@@ -262,18 +267,37 @@ struct Memory {
     // continues to compile. For runtime-configured sizes, use the ram_size field.
     static constexpr uint32_t MAIN_RAM_SIZE    = DEFAULT_RAM_SIZE;
 
-    // Actual RAM size and derived end address (set by init())
+    // Wii: MEM2 follows the Wii's own physical map. MEM1 is at physical 0, MEM2 at physical 0x10000000, so the host buffer
+    // holds both at those offsets: cached 0x80000000 + off (MEM2 at 0x90000000), uncached 0xC0000000 + off (MEM2 at
+    // 0xD0000000), physical off. The buffer is one calloc'd span, so the pages between the two blocks are never touched
+    // and cost nothing; a guest access there is not caught on the inline path (it is on the slow path, `ram_valid`).
+    static constexpr uint32_t MEM2_OFFSET      = 0x10000000;
+    static constexpr uint32_t MEM2_BASE        = MAIN_RAM_BASE + MEM2_OFFSET;
+    static constexpr uint32_t UNCACHED_MEM2_BASE = UNCACHED_BASE + MEM2_OFFSET;
+
+    // Actual RAM size and derived end address (set by init()). `ram_size` is the size of the host span: for a console
+    // with MEM2 it runs up to the end of MEM2 (MEM2_OFFSET + mem2_size), not just MEM1 plus MEM2.
     uint32_t ram_size = DEFAULT_RAM_SIZE;
     uint32_t ram_end  = MAIN_RAM_BASE + DEFAULT_RAM_SIZE;
+    uint32_t mem1_size = DEFAULT_RAM_SIZE;  // MEM1 (or the only RAM of a GameCube)
+    uint32_t mem2_size = 0;                 // 0 on a GameCube
+    // True when `off` (a physical offset) is backed by MEM1 or MEM2.
+    bool ram_valid(uint32_t off) const { return off < mem1_size || (off >= MEM2_OFFSET && off < ram_size); }
 
     // Host-side backing buffer for emulated RAM
     uint8_t* ram = nullptr;
     // Hardware register space (absorbs reads/writes to 0xCC000000-0xCC00FFFF)
     alignas(8) uint8_t hw_regs[HW_REG_SIZE] = {};
+    // The locked cache, used as a 16 KB scratchpad at 0xE0000000 (the SDK's picture decoder and memory copies run in it): the
+    // *_slow accessors test for it first, so that an access costs a call and not the whole general path.
+    static constexpr uint32_t LOCKED_CACHE_BASE = 0xE0000000;
+    static constexpr uint32_t LOCKED_CACHE_SIZE = 0x4000;
+    static constexpr bool in_locked_cache(uint32_t addr) { return (addr & ~(LOCKED_CACHE_SIZE - 1)) == LOCKED_CACHE_BASE; }
+    alignas(16) uint8_t locked_cache[LOCKED_CACHE_SIZE] = {};
 
     // Allocate the backing buffer. Defaults to 24 MB (standard GameCube).
-    // Pass a larger size for Triforce (48 MB) or other variants.
-    bool init(uint32_t size = DEFAULT_RAM_SIZE);
+    // Pass a larger size for Triforce (48 MB) or other variants. `mem2` (Wii: 64 MB) adds a second block at MEM2_BASE.
+    bool init(uint32_t size = DEFAULT_RAM_SIZE, uint32_t mem2 = 0);
     // Free the backing buffer.
     void shutdown();
 
@@ -449,6 +473,14 @@ struct Memory {
     void (*read_guard_hook)(uint32_t off, uint32_t len) = nullptr;
     // One bit per page of RAM (up to 128 MB; guard_overflow when a range lies beyond) for the pages the ranges touch: a read that
     // is on none of them, nearly all of them, skips the out-of-line range test.
+    // The bits cover MEM1 below 64 MB, then MEM2's first 64 MB (guard_page()): a Wii's decoded video lives in MEM2, and an offset the
+    // bitmap does not cover costs every read of it the out-of-line range test.
+    static constexpr uint32_t GUARD_PAGES = 512 * 64;
+    static constexpr uint32_t guard_page(uint32_t off) {
+        return off < (GUARD_PAGES / 2) << PAGE_SHIFT ? off >> PAGE_SHIFT
+               : off < MEM2_OFFSET                   ? GUARD_PAGES
+                                                     : ((off - MEM2_OFFSET) >> PAGE_SHIFT) + GUARD_PAGES / 2;
+    }
     std::atomic<uint64_t> guard_pages[512] = {};
     std::atomic<bool> guard_overflow{false};
     void set_read_guard(const uint32_t* lo, const uint32_t* hi, uint32_t count) {
@@ -460,12 +492,12 @@ struct Memory {
             guard_lo[i] = lo[i];
             guard_hi[i] = hi[i];
             if (hi[i] <= lo[i]) continue;
-            const uint32_t last = (hi[i] - 1) >> PAGE_SHIFT;
-            if (last >= 512 * 64) {
-                overflow = true;
+            const uint32_t first = guard_page(lo[i]), last = guard_page(hi[i] - 1);
+            if (last >= GUARD_PAGES || last < first || last - first != ((hi[i] - 1) >> PAGE_SHIFT) - (lo[i] >> PAGE_SHIFT)) {
+                overflow = true;  // beyond the bitmap, or a range that spans MEM1 and MEM2
                 continue;
             }
-            for (uint32_t pg = lo[i] >> PAGE_SHIFT; pg <= last; ++pg) bits[pg >> 6] |= uint64_t(1) << (pg & 63);
+            for (uint32_t pg = first; pg <= last; ++pg) bits[pg >> 6] |= uint64_t(1) << (pg & 63);
         }
         for (uint32_t w = 0; w < 512; ++w) guard_pages[w].store(bits[w], std::memory_order_relaxed);
         guard_overflow.store(overflow, std::memory_order_relaxed);
@@ -475,8 +507,8 @@ struct Memory {
     void guard_read_slow(uint32_t off, uint32_t len) const;
     GCRECOMP_FORCE_INLINE void guard_read(uint32_t off, uint32_t len) const {
         if (GCRECOMP_UNLIKELY(guard_count.load(std::memory_order_relaxed) != 0)) {
-            const uint32_t pg = off >> PAGE_SHIFT, last = (off + len - 1) >> PAGE_SHIFT;
-            if (GCRECOMP_UNLIKELY(guard_overflow.load(std::memory_order_relaxed) || last >= 512 * 64 ||
+            const uint32_t pg = guard_page(off), last = guard_page(off + len - 1);
+            if (GCRECOMP_UNLIKELY(guard_overflow.load(std::memory_order_relaxed) || last >= GUARD_PAGES ||
                                   ((guard_pages[pg >> 6].load(std::memory_order_relaxed) >> (pg & 63)) & 1) ||
                                   (last != pg && ((guard_pages[last >> 6].load(std::memory_order_relaxed) >> (last & 63)) & 1))))
                 guard_read_slow(off, len);
@@ -712,6 +744,11 @@ void ai_poll(PPCContext* ctx, Memory* mem);
 // __OSSetInterruptHandler) at the same points as ai_poll. See hw/dsp.h.
 void dsp_poll(PPCContext* ctx, Memory* mem);
 
+// The same, for code that already runs as an interrupt (the scheduler's AI tick): the interrupted code's mask was checked
+// when the interrupt was taken, so it is not looked at again. The real DSP raises its interrupt within a millisecond of
+// the AX frame's mail; the AX library drops a frame when the next AI block comes before it.
+void dsp_deliver_pending(PPCContext* ctx, Memory* mem);
+
 // Drops all AI state and makes the AI replacements play into `sink` (not owned; null restores the default
 // choice of SDL3 or the null sink). For tests.
 namespace audio { class AudioSink; }
@@ -733,6 +770,8 @@ struct PadState {
     bool rumble = false;     // set by PADControlMotor, read by the window layer to drive the motor
 };
 extern PadState g_pad[4];
+// Buttons (PAD_BUTTON_* bits) a test harness holds on top of what the window layer reports: the window layer rewrites g_pad every frame.
+extern uint16_t g_pad_inject;
 extern FuncTable  g_func_table;
 
 // =============================================================================
@@ -769,7 +808,8 @@ void trace_dump_summary();
 // Initialize the runtime: allocate memory, reset CPU state, set up OS
 // low-memory globals, and register OS HLE function replacements.
 // Returns false on failure (e.g. memory allocation failed).
-bool runtime_init();
+// `mem2_size`: 0 for a GameCube, hw::WII_MEM2_SIZE for a Wii (adds MEM2 at 0x90000000, see Memory).
+bool runtime_init(uint32_t mem2_size = 0);
 
 // Shut down the runtime: free emulated memory.
 void runtime_shutdown();
@@ -805,6 +845,10 @@ void register_os_functions();
 // "DVDOpen", "memcpy"). Returns nullptr if the name is not a known OS
 // function. Used by the DOL/symbol-map loader to bind addresses.
 RecompiledFunc lookup_os_func(const char* name);
+
+// The hardware SPRs HID2 (920), WPAR (921), DMA_U (922), DMA_L (923): where the recompiler emits mfspr / mtspr of them.
+uint32_t ppc_mfspr(PPCContext* ctx, Memory* mem, uint32_t spr);
+void ppc_mtspr(PPCContext* ctx, Memory* mem, uint32_t spr, uint32_t value);
 // A game's own native replacement for a function the symbol map names (docs/ARCHITECTURE.md): consulted before the runtime's tables, so the game
 // project can serve a routine of its own (a decompressor, say) the way the runtime serves the SDK's. Call it before the first call of the function.
 void register_game_hle(const char* name, RecompiledFunc func);
@@ -816,8 +860,12 @@ void set_game_root(const std::string& path);
 
 // Moves the paths of the disc files the game opened (DVDOpen, DVDFastOpen; as the game wrote them)
 // since the last call into `out`, oldest first. Lets a host program (the scripted input) wait for the
-// game to open a file.
+// game to open a file. A Wii game opens nothing the host can see (its SDK parses the FST itself), so
+// /dev/di reports a file when a read starts in a file other than the previous read's: the same event.
 void take_opened_disc_files(std::vector<std::string>& out);
+/// Seconds of audio written to the GCRECOMP_DUMP_AUDIO file so far (negative: no dump); the scripted run logs it with the frame counter.
+double audio_dump_seconds();
+void note_opened_disc_file(const std::string& path);
 
 // Memory card in slot A. The card is reported only while `g_card_inserted` is true and an image path
 // is set. `path` is a raw memory card image (no header; 0x80000, 0x100000 or 0x200000 bytes). A

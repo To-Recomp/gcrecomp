@@ -46,6 +46,7 @@ if(GCRECOMP_BUILD_RUNTIME)
     add_library(gcrecomp_runtime STATIC
         src/runtime/ppc_context.cpp
         src/runtime/memory.cpp
+        src/runtime/spr.cpp
         src/runtime/func_table.cpp
         src/runtime/rel_modules.cpp
         src/runtime/diagnostics.cpp
@@ -61,8 +62,12 @@ if(GCRECOMP_BUILD_RUNTIME)
         src/os/card_funcs.cpp
         src/os/card_tools.cpp
         src/os/dvd_funcs.cpp
+        src/os/hollywood.cpp
+        src/os/ios.cpp
+        src/os/ios_devices.cpp
         src/os/gx_funcs.cpp
         src/os/pad_funcs.cpp
+        src/os/wpad_funcs.cpp
         src/os/thread_funcs.cpp
         src/os/threads.cpp
         src/os/vi.cpp
@@ -89,8 +94,19 @@ if(GCRECOMP_BUILD_RUNTIME)
         src/gx/d3d11/d3d11_shaders.cpp
     )
     target_include_directories(gcrecomp_gx PUBLIC include)
+    # The D3D11, XAudio2 and XInput import libraries come with MSVC and MinGW but not with Zig's package (a cross build
+    # with packaging/zig-toolchain.cmake): link what the toolchain has. The GP renderer and the SDL3 sinks do not use them,
+    # and a static library's unused members pull in nothing.
+    function(gcrecomp_link_if_found target)
+        foreach(lib ${ARGN})
+            find_library(GCRECOMP_WINLIB_${lib} ${lib})
+            if(GCRECOMP_WINLIB_${lib})
+                target_link_libraries(${target} PRIVATE ${lib})
+            endif()
+        endforeach()
+    endfunction()
     if(WIN32)
-        target_link_libraries(gcrecomp_gx PRIVATE d3d11 d3dcompiler dxgi)
+        gcrecomp_link_if_found(gcrecomp_gx d3d11 d3dcompiler dxgi)
     endif()
 
     # Audio (DSP ADPCM + mixer)
@@ -106,7 +122,7 @@ if(GCRECOMP_BUILD_RUNTIME)
     )
     target_include_directories(gcrecomp_audio PUBLIC include)
     if(WIN32)
-        target_link_libraries(gcrecomp_audio PRIVATE xaudio2)
+        gcrecomp_link_if_found(gcrecomp_audio xaudio2)
     endif()
 
     # Input (keyboard + XInput)
@@ -116,7 +132,7 @@ if(GCRECOMP_BUILD_RUNTIME)
     )
     target_include_directories(gcrecomp_input PUBLIC include)
     if(WIN32)
-        target_link_libraries(gcrecomp_input PRIVATE xinput)
+        gcrecomp_link_if_found(gcrecomp_input xinput)
     endif()
 
     # SDL3 (audio output and the GP window/GL context). Resolved, in order, from:
@@ -290,6 +306,19 @@ if(GCRECOMP_BUILD_TESTS AND GCRECOMP_BUILD_RUNTIME)
     add_executable(memory_stamp_test tests/memory_stamp_test.cpp)
     target_link_libraries(memory_stamp_test PRIVATE gcrecomp_runtime)
     add_test(NAME memory_stamp COMMAND memory_stamp_test)
+    add_executable(spr_test tests/spr_test.cpp)
+    target_link_libraries(spr_test PRIVATE gcrecomp_runtime)
+    add_test(NAME spr COMMAND spr_test)
+    add_executable(memory_mem2_test tests/memory_mem2_test.cpp)
+    target_link_libraries(memory_mem2_test PRIVATE gcrecomp_runtime)
+    add_test(NAME memory_mem2 COMMAND memory_mem2_test)
+    add_executable(wpad_test tests/wpad_test.cpp)
+    target_link_libraries(wpad_test PRIVATE gcrecomp_runtime)
+    add_test(NAME wpad COMMAND wpad_test)
+    add_test(NAME wpad_no_extension COMMAND wpad_test none)
+    add_executable(ios_test tests/ios_test.cpp)
+    target_link_libraries(ios_test PRIVATE gcrecomp_runtime)
+    add_test(NAME ios COMMAND ios_test)
 endif()
 
 # ===========================================================================
@@ -479,6 +508,9 @@ if(GCRECOMP_BUILD_TESTS)
     if(Python3_FOUND)
         add_test(NAME card_gci COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/card_gci_test.py $<TARGET_FILE:card_gci> ${CMAKE_SOURCE_DIR}/tools/card-check.py)
         add_test(NAME save_to_gci COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/save_to_gci_test.py ${CMAKE_SOURCE_DIR}/tools/save-to-gci.py)
+        add_test(NAME brsar_match COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/brsar_match_test.py ${CMAKE_SOURCE_DIR}/tools/brsar-match.py)
+        set_tests_properties(brsar_match PROPERTIES SKIP_RETURN_CODE 77)
+        add_test(NAME script_from_log COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/script_from_log_test.py ${CMAKE_SOURCE_DIR}/tools/script-from-log.py)
     endif()
     if(GCRECOMP_BUILD_RUNTIME)
         # Parser and vertex decoder against a recording renderer: no SDL, GL or disc.

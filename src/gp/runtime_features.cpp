@@ -440,6 +440,15 @@ Effects tick(const settings::Values& v, bool overlay_open) {
         const bool slow = input::any_key_down(sk) || input::any_pad_input_down(sp);
         if (fast) fx.speed = v.speed.fast;
         else if (slow) fx.speed = v.speed.slow;
+        else {  // GCRECOMP_SPEED=F: the factor of a run nobody watches (scripted playtests), 0.05 to 16
+            static const double env_speed = [] {
+                const char* e = std::getenv("GCRECOMP_SPEED");
+                const double f = e ? std::atof(e) : 1.0;
+                return f >= 0.05 && f <= 16.0 ? f : 1.0;
+            }();
+            const double scripted = input::script_speed();  // the script's `speed` command wins over the environment
+            fx.speed = scripted > 0 ? scripted : env_speed;
+        }
     }
     if (fx.speed != s.logged_speed) {
         s.logged_speed = fx.speed;

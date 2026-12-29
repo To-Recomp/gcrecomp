@@ -36,7 +36,7 @@ struct Observation {
     std::vector<std::string> files;         // disc files opened since the previous step, in order
 };
 
-enum class CmdKind { At, Press, Wait, WaitSeconds, WaitPresented, WaitFile, WaitChange, WaitStill, Shot, PressUntilFile, TraceFrame, Stick, StickUntilFile, Diag };
+enum class CmdKind { At, Press, Wait, WaitSeconds, WaitPresented, WaitFile, WaitChange, WaitStill, Shot, PressUntilFile, TraceFrame, Stick, StickUntilFile, Diag, Speed };
 
 struct Command {
     CmdKind kind = CmdKind::Wait;
@@ -59,12 +59,17 @@ public:
     // Parses `text`; commands are separated by ';', ',' or a newline, '#' starts a comment. Returns
     // false and sets `error` (naming the command) on a malformed script; the script is then empty.
     bool parse(const char* text, std::string& error);
+    // Parses `text` as `parse` does and adds its commands after the ones already there (run next, or at once when the script had
+    // finished). On an error nothing is added.
+    bool append(const char* text, std::string& error);
 
     // Runs every command that is ready, then returns the buttons held this frame.
     uint16_t step(const Observation& o);
     // The sticks held this frame, valid after step(): main stick and C-stick, SDK units (-128..127, y up).
     struct Sticks { int8_t x = 0, y = 0, sub_x = 0, sub_y = 0; };
     const Sticks& sticks() const { return sticks_; }
+    // The factor the last `speed` command set (the video retrace runs that many times faster); 0 until one ran.
+    double speed() const { return speed_; }
 
     bool empty() const { return cmds_.empty(); }
     bool finished() const { return pc_ >= cmds_.size(); }
@@ -98,6 +103,7 @@ private:
     size_t file_cursor_ = 0;  // index in the current Observation::files not yet consumed
     std::vector<Hold> holds_;
     Sticks sticks_;
+    double speed_ = 0;
     std::vector<std::string> shots_, diags_, log_;
     std::vector<int> traces_;
 };

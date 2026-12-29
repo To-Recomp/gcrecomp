@@ -77,6 +77,8 @@ struct State {
     int scheduler_disabled = 0;
     int irq_depth = 0;  // > 0 while an interrupt handler (alarm, VI retrace) runs
     bool retrace_armed = false;  // the guest registered a handler for the VI interrupt
+    int64_t dev_due = INT64_MAX;  // when a device interrupt (device_notify) is to be taken
+    int64_t ai_due = INT64_MAX;   // when the AI DMA is to be advanced (ai_notify), INT64_MAX: not armed
     int64_t dvd_due = INT64_MAX;  // when the queued DVD callbacks should run (dvd_notify), INT64_MAX: none
     std::vector<AlarmRec> alarms;
     int live_hosts = 0;
@@ -162,7 +164,13 @@ bool detached(const GThread& t) { return S().mem->read16(t.addr + thread_off::AT
 bool runnable(const GThread& t) { return !t.waiting && !t.exited && suspend_count(t) <= 0; }
 
 // Mirrors the scheduler's view into the guest's state field.
+struct BusyScope {  // the scheduler lock is held: the poll in guest memory accesses must not take interrupts
+    BusyScope() { ++t_busy; }
+    ~BusyScope() { --t_busy; }
+};
+
 void sync_all() {
+    BusyScope busy;
     State& s = S();
     for (auto& [addr, t] : s.threads) {
         if (addr == 0) continue;
@@ -213,6 +221,8 @@ void update_deadline() {
     for (auto& a : s.alarms) d = std::min(d, to_ns(deadline_for(a.fire)));
     if (s.retrace_armed && vi::retrace_timer().started()) d = std::min(d, to_ns(vi::retrace_timer().next()));
     d = std::min(d, s.dvd_due);
+    d = std::min(d, s.dev_due);
+    d = std::min(d, s.ai_due);
     g_deadline.store(d, std::memory_order_relaxed);
 }
 
@@ -318,6 +328,34 @@ void fire_dvd(Lock& lk) {
     update_deadline();
 }
 
+DeviceIrqFn g_device_irq = nullptr;
+
+// A device interrupt (device_notify): run as an interrupt, retried every millisecond while the guest has not taken it.
+void fire_device(Lock& lk) {
+    State& s = S();
+    if (s.dev_due == INT64_MAX || s.irq_depth || now_ns() < s.dev_due) return;
+    s.dev_due = INT64_MAX;
+    Memory* mem = s.mem;
+    bool again = false;
+    run_interrupt(lk, 0, 0, 0, [] {}, [&](PPCContext* c) { again = g_device_irq && g_device_irq(c, mem); });
+    if (again && s.dev_due == INT64_MAX) s.dev_due = now_ns() + 1000000;
+    update_deadline();
+}
+
+AiTimerFn g_ai_timer = nullptr;
+
+// The AI DMA's tick: run as an interrupt; the timer says when it wants the next one.
+void fire_ai(Lock& lk) {
+    State& s = S();
+    if (s.ai_due == INT64_MAX || s.irq_depth || now_ns() < s.ai_due) return;
+    s.ai_due = INT64_MAX;
+    Memory* mem = s.mem;
+    int64_t next = -1;
+    run_interrupt(lk, 0, 0, 0, [] {}, [&](PPCContext* c) { next = g_ai_timer ? g_ai_timer(c, mem) : -1; });
+    if (next >= 0 && s.ai_due == INT64_MAX) s.ai_due = now_ns() + next;
+    update_deadline();
+}
+
 // Every thread is blocked: wait for the next alarm or retrace (the idle thread of the real OS).
 void idle_wait(Lock& lk, GThread* self) {
     State& s = S();
@@ -343,6 +381,18 @@ void idle_wait(Lock& lk, GThread* self) {
     if (bench::g_timing) bench::g_idle_now.store(true, std::memory_order_relaxed);
     self->cv.wait_until(lk, until, [&] { return self->killed; });
     if (bench::g_timing) bench::g_idle_now.store(false, std::memory_order_relaxed);
+    // GCRECOMP_LATE_TRACE=ms: the idle wait ended more than that after its deadline (the host woke the thread late).
+    static const double late_ms = [] {
+        const char* e = std::getenv("GCRECOMP_LATE_TRACE");
+        return e && *e ? std::atof(e) : -1.0;
+    }();
+    if (late_ms >= 0 && d != kNoDeadline) {
+        static const auto t0 = Clock::now();
+        const double late = std::chrono::duration<double, std::milli>(Clock::now() - until).count();
+        if (late > late_ms)
+            std::fprintf(stderr, "[late] t=%.3f s idle wake %.2f ms after its deadline\n",
+                         std::chrono::duration<double>(until - t0).count(), late);
+    }
     if (site_count)
         bench::frames::idle_sites_hook(sites, site_count,
                                        uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - idle_start).count()));
@@ -368,6 +418,8 @@ void reschedule(Lock& lk) {
         if (!runnable(*self) || t_int_enabled) {
             fire_retrace(lk);
             fire_dvd(lk);
+            fire_device(lk);
+            fire_ai(lk);
             fire_alarms(lk);
             if (self->killed) throw Killed{};
         }
@@ -392,7 +444,7 @@ void reschedule(Lock& lk) {
 void sleep_on(Lock& lk, uint32_t queue) {
     State& s = S();
     s.cur->waiting = true;
-    if (bench::g_timing && bench::frames::idle_sites_hook && s.cur->ctx) {
+    if (s.cur->ctx) {
         // The return address of the call into the scheduler, and the one above it (PowerPC EABI: the back chain at 0(r1), the saved LR at 4 of that frame).
         GThread* c = s.cur;
         c->sleep_queue = queue;
@@ -448,6 +500,20 @@ void init_main(Memory* mem) {
     // scheduler sleeps on; request 1 ms for the lifetime of the process.
     static const bool timer_resolution = timeBeginPeriod(1) == TIMERR_NOERROR;
     (void)timer_resolution;
+    // Windows 11 stops honouring that request for a process whose window is hidden, covered or on a locked screen: the sleeps
+    // fall back to ~15 ms ticks, the AI/DSP polls arrive 12-15 ms late and the audio gets holes. Ask to keep the 1 ms resolution
+    // whatever the window's state (a Windows 10 ignores the flag).
+    static const bool keep_resolution = [] {
+#ifndef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+#define PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION 0x4
+#endif
+        PROCESS_POWER_THROTTLING_STATE st{};
+        st.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+        st.ControlMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+        st.StateMask = 0;
+        return SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &st, sizeof st) != 0;
+    }();
+    (void)keep_resolution;
 #endif
     State& s = S();
     s.mem = mem;
@@ -475,14 +541,16 @@ struct Op {
         ++t_busy;
     }
     ~Op() {
-        --t_busy;
+        // sync_all() writes guest memory under the lock, and the 256K-operation poll there must not take interrupts.
         if (!std::uncaught_exceptions()) sync_all();
+        --t_busy;
     }
 };
 
 // ---- Host threads ----------------------------------------------------------------------------------------
 
 [[noreturn]] void exit_current(Lock& lk, uint32_t value) {
+    BusyScope busy;
     State& s = S();
     GThread* self = s.cur;
     Memory* m = s.mem;
@@ -623,7 +691,9 @@ bool interrupts_exchange(bool enabled) {
     return prev;
 }
 
-bool interrupts_enabled() { return t_int_enabled; }
+bool interrupts_enabled() { return t_int_enabled && t_busy == 0; }
+
+PPCContext* current_context() { return t_guest ? t_guest->ctx : nullptr; }
 
 void retrace_arm() {
     Lock lk(S().m);
@@ -636,6 +706,23 @@ void dvd_notify(int64_t delay_ns) {
     Lock lk(S().m);
     const int64_t due = now_ns() + delay_ns;
     if (due < S().dvd_due) S().dvd_due = due;
+    update_deadline();
+}
+
+void set_device_irq(DeviceIrqFn fn) { g_device_irq = fn; }
+
+void set_ai_timer(AiTimerFn fn) { g_ai_timer = fn; }
+
+void ai_notify(int64_t delay_ns) {
+    Lock lk(S().m);
+    const int64_t due = now_ns() + delay_ns;
+    if (due < S().ai_due) S().ai_due = due;
+    update_deadline();
+}
+
+void device_notify() {
+    Lock lk(S().m);
+    S().dev_due = now_ns();
     update_deadline();
 }
 
@@ -676,6 +763,7 @@ void reset() {
     s.threads.clear();
     s.alarms.clear();
     s.retrace_armed = false;
+    s.ai_due = INT64_MAX;
     vi::retrace_timer().reset();
     update_deadline();
     s.cur = s.main = nullptr;
@@ -688,12 +776,34 @@ void reset() {
     t_int_enabled = true;
 }
 
+void dump_threads() {
+    Lock lk(S().m, std::try_to_lock);  // also called from a fault inside a scheduler call, which holds the lock
+    if (!lk.owns_lock()) {
+        std::fprintf(stderr, "[threads] the scheduler lock is held: no dump\n");
+        return;
+    }
+    for (const auto& [addr, t] : S().threads) {
+        std::fprintf(stderr, "[threads] 0x%08X prio %d entry 0x%08X %s%s%s", addr, priority(*t), t->func, S().cur == t.get() ? "RUNNING " : "",
+                     t->waiting ? "waiting " : "", t->exited ? "exited " : "");
+        if (t->waiting) std::fprintf(stderr, "queue 0x%08X lr 0x%08X up 0x%08X", t->sleep_queue, t->sleep_lr, t->sleep_up);
+        std::fprintf(stderr, " suspend %d", suspend_count(*t));
+        if (t->ctx) std::fprintf(stderr, " r1 0x%08X r27 0x%08X r28 0x%08X r29 0x%08X", t->ctx->r[1], t->ctx->r[27], t->ctx->r[28], t->ctx->r[29]);
+        std::fprintf(stderr, "\n");
+    }
+}
+
 size_t thread_count() {
     Lock lk(S().m);
     return S().threads.size();
 }
 
 // ---- Threads ---------------------------------------------------------------------------------------------
+
+// GCRECOMP_THREAD_TRACE=1: log OSCreateThread, OSResumeThread and OSSuspendThread with the guest thread, the target and the caller.
+bool thread_trace() {
+    static const bool on = std::getenv("GCRECOMP_THREAD_TRACE") != nullptr;
+    return on;
+}
 
 // OSCreateThread(thread, func, arg, stack_top, stack_size, priority, attr)
 void os_create_thread(PPCContext* ctx, Memory* mem) {
@@ -725,6 +835,7 @@ void os_create_thread(PPCContext* ctx, Memory* mem) {
     mem->write32(addr + thread_off::STACK_END, stack - size);
     if (size >= 4) mem->write32(stack - size, 0xDEADBABE);  // the SDK's stack overflow marker
 
+    if (thread_trace()) std::fprintf(stderr, "[thread] 0x%08X creates 0x%08X entry 0x%08X prio %d lr 0x%08X\n", s.cur->addr, addr, ctx->r[4], prio, ctx->lr);
     auto t = std::make_shared<GThread>();
     t->addr = addr;
     t->func = ctx->r[4];
@@ -804,6 +915,7 @@ void os_join_thread(PPCContext* ctx, Memory* mem) {
 // OSResumeThread(thread): returns the previous suspend count.
 void os_resume_thread(PPCContext* ctx, Memory* mem) {
     Op op(ctx, mem);
+    if (thread_trace()) std::fprintf(stderr, "[thread] 0x%08X resumes 0x%08X (count %d) lr 0x%08X\n", S().cur->addr, ctx->r[3], int32_t(mem->read32(ctx->r[3] + thread_off::SUSPEND_COUNT)), ctx->lr);
     uint32_t a = ctx->r[3];
     int32_t old = (int32_t)mem->read32(a + thread_off::SUSPEND_COUNT);
     GThread* t = find(a);
@@ -818,11 +930,21 @@ void os_resume_thread(PPCContext* ctx, Memory* mem) {
 // OSSuspendThread(thread): returns the previous suspend count.
 void os_suspend_thread(PPCContext* ctx, Memory* mem) {
     Op op(ctx, mem);
+    if (thread_trace()) std::fprintf(stderr, "[thread] 0x%08X suspends 0x%08X lr 0x%08X\n", S().cur->addr, ctx->r[3], ctx->lr);
     uint32_t a = ctx->r[3];
     int32_t old = (int32_t)mem->read32(a + thread_off::SUSPEND_COUNT);
     mem->write32(a + thread_off::SUSPEND_COUNT, (uint32_t)(old + 1));
     ctx->r[3] = (uint32_t)old;
     reschedule(op.lk);
+}
+
+// GCRECOMP_SLEEP_TRACE=0xQUEUE: log every OSSleepThread / OSWakeupThread on that thread queue.
+bool sleep_trace(uint32_t queue) {
+    static const uint32_t q = [] {
+        const char* e = std::getenv("GCRECOMP_SLEEP_TRACE");
+        return e && *e ? uint32_t(std::strtoul(e, nullptr, 0)) : 0u;
+    }();
+    return q && q == queue;
 }
 
 // OSSleepThread(queue)
@@ -840,6 +962,7 @@ void os_sleep_thread(PPCContext* ctx, Memory* mem) {
         caller = frame ? mem->read32(frame + 4) : 0;
     }
     Op op(ctx, mem);
+    if (sleep_trace(queue)) std::fprintf(stderr, "[sleep] thread 0x%08X sleeps on 0x%08X lr 0x%08X irq_depth %d\n", S().cur->addr, queue, ctx->lr, S().irq_depth);
     sleep_on(op.lk, queue);
     if (timed) bench::frames::sleep_hook(queue, caller, from, bench::now_ns());
 }
@@ -847,6 +970,9 @@ void os_sleep_thread(PPCContext* ctx, Memory* mem) {
 // OSWakeupThread(queue): every sleeper of the queue becomes ready.
 void os_wakeup_thread(PPCContext* ctx, Memory* mem) {
     Op op(ctx, mem);
+    if (sleep_trace(ctx->r[3]))
+        std::fprintf(stderr, "[sleep] thread 0x%08X wakes queue 0x%08X (sleepers: 0x%08X) lr 0x%08X irq_depth %d\n", S().cur->addr, ctx->r[3],
+                     mem->read32(ctx->r[3]), ctx->lr, S().irq_depth);
     wake_all(ctx->r[3]);
     reschedule(op.lk);
 }
@@ -1066,21 +1192,22 @@ void os_create_alarm(PPCContext* ctx, Memory* mem) {
     mem->write32(ctx->r[3] + alarm_off::TAG, 0);
 }
 
-// OSSetAlarm(alarm, tick, handler): `tick` (r4:r5) is relative to now.
+// OSSetAlarm(alarm, tick, handler): a 64-bit argument takes an odd-even register pair (EABI), so r4 is skipped:
+// `tick` (r5:r6) is relative to now, the handler is r7.
 void os_set_alarm(PPCContext* ctx, Memory* mem) {
     Op op(ctx, mem);
-    uint64_t tick = reg64(ctx, 4);
+    uint64_t tick = reg64(ctx, 5);
     if ((int64_t)tick < 0) tick = 0;
-    arm_alarm(mem, ctx->r[3], timebase_now() + tick, 0, 0, ctx->r[6]);
+    arm_alarm(mem, ctx->r[3], timebase_now() + tick, 0, 0, ctx->r[7]);
 }
 
-// OSSetPeriodicAlarm(alarm, start, period, handler): `start` (r4:r5) is an absolute time.
+// OSSetPeriodicAlarm(alarm, start, period, handler): `start` (r5:r6) is an absolute time, `period` is r7:r8, the handler r9.
 void os_set_periodic_alarm(PPCContext* ctx, Memory* mem) {
     Op op(ctx, mem);
-    uint64_t start = reg64(ctx, 4), period = reg64(ctx, 6), now = timebase_now();
+    uint64_t start = reg64(ctx, 5), period = reg64(ctx, 7), now = timebase_now();
     uint64_t fire = start;
     if (period && start < now) fire = start + period * ((now - start) / period + 1);
-    arm_alarm(mem, ctx->r[3], fire, period, start, ctx->r[8]);
+    arm_alarm(mem, ctx->r[3], fire, period, start, ctx->r[9]);
 }
 
 void os_cancel_alarm(PPCContext* ctx, Memory* mem) {

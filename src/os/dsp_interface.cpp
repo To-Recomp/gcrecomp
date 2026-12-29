@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <optional>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "gcrecomp/interrupts.h"
@@ -54,7 +55,7 @@ DspInterface g_dsp;
 
 namespace {
 
-// GCRECOMP_AX_TRACE=1: the first running voices (parameter block address, source format and addresses,
+// GCRECOMP_AX_TRACE=1: every sound a voice starts (parameter block address, source format and addresses,
 // resampling ratio, mixer control) and, once a second, what the command lists contained.
 bool ax_trace_enabled() {
     static const bool on = env_flag("GCRECOMP_AX_TRACE");
@@ -62,9 +63,15 @@ bool ax_trace_enabled() {
 }
 
 void trace_voice(uint32_t pb_addr, const uint16_t* pb) {
-    static std::unordered_set<uint32_t> seen;
-    if (seen.size() >= 64 || !seen.insert(pb_addr).second) return;
+    // A parameter block is reused for every sound the game starts on that voice: print when its source changes.
+    static std::unordered_map<uint32_t, uint64_t> last;
+    static unsigned printed = 0;
     auto hilo = [&](int i) { return uint32_t(pb[i]) << 16 | pb[i + 1]; };
+    const uint64_t source = uint64_t(hilo(57)) << 32 | hilo(59);
+    auto it = last.find(pb_addr);
+    if (it != last.end() && it->second == source) return;
+    last[pb_addr] = source;
+    if (printed++ >= 2000) return;
     std::fprintf(stderr,
                  "[AX] voice pb %08X: format %04X (srctype %u) start %08X end %08X cur %08X ratio %08X mixctl %04X "
                  "loop %u vol %04X\n",
@@ -249,7 +256,7 @@ void DspInterface::mail_from_cpu(uint32_t mail, uint8_t* ram, size_t ram_size) {
 uint32_t DspInterface::boot_ucode_crc(const uint8_t* ram, size_t ram_size) const {
     uint32_t address = 0, length = 0;
     for (const BootField& f : boot_fields_) {
-        if (f.tag == kBootCodeAddress) address = f.data & 0x03FFFFFF;
+        if (f.tag == kBootCodeAddress) address = f.data & 0x1FFFFFFF;
         if (f.tag == kBootCodeLength) length = f.data & 0xFFFF;
     }
     if (!ram || address >= ram_size || length > ram_size - address) return 0;
@@ -286,7 +293,7 @@ void DspInterface::axucode_mail(uint32_t mail, uint8_t* ram, size_t ram_size) {
 }
 
 void DspInterface::aram_dma(uint8_t* ram, size_t ram_size) {
-    const uint32_t main_addr = raw_read(kArDmaMain, 4) & 0x03FFFFFF;
+    const uint32_t main_addr = raw_read(kArDmaMain, 4) & 0x1FFFFFFF;
     const uint32_t aram_addr = raw_read(kArDmaAram, 4) & uint32_t(kAramSize - 1);
     const uint32_t cnt = raw_read(kArDmaCount, 4);
     const size_t len = cnt & 0x7FFFFFFF;
@@ -341,6 +348,12 @@ void dsp_poll(PPCContext* ctx, Memory* mem) {
         }
         return;
     }
+    dsp_deliver_pending(ctx, mem);
+}
+
+void dsp_deliver_pending(PPCContext* ctx, Memory* mem) {
+    if (g_in_dsp_handler || !ctx || !mem) return;
+    if (!g_dsp.dsp_interrupt_pending() && !g_dsp.aram_interrupt_pending()) return;
     if (g_dsp.tracing())
         std::fprintf(stderr, "[dsp] deliver interrupt (cr %04X) to %08X\n", g_dsp.control(),
                      g_interrupts.handlers[kOsIntrDspDsp]);

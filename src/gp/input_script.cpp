@@ -251,6 +251,10 @@ bool parse_command(const std::vector<std::string>& w, const std::string& src, st
         c.count = 1;
         if (args.size() > 1 || (args.size() == 1 && !number_arg(v))) return fail("trace-frame takes an optional frame offset (1 = the frame in progress)");
         if (args.size() == 1) c.count = std::max(1, int(v));
+    } else if (verb == "speed") {
+        c.kind = CmdKind::Speed;
+        if (args.size() != 1 || !number_arg(v) || v < 0.05 || v > 16) return fail("speed takes a factor from 0.05 to 16");
+        c.threshold = v;
     } else if (verb == "shot") {
         c.kind = CmdKind::Shot;
         if (!need_args(1)) return fail("shot takes a file name (written as NAME.ppm in the screenshot directory)");
@@ -267,6 +271,13 @@ bool parse_command(const std::vector<std::string>& w, const std::string& src, st
 }
 
 }  // namespace
+
+bool Script::append(const char* text, std::string& error) {
+    Script more;
+    if (!more.parse(text, error)) return false;
+    cmds_.insert(cmds_.end(), more.cmds_.begin(), more.cmds_.end());
+    return true;
+}
 
 bool Script::parse(const char* text, std::string& error) {
     cmds_.clear();
@@ -406,6 +417,7 @@ uint16_t Script::step(const Observation& o) {
             }
             case CmdKind::Press:
             case CmdKind::Stick:
+            case CmdKind::Speed:
             case CmdKind::TraceFrame:
             case CmdKind::Diag:
             case CmdKind::Shot: break;
@@ -417,6 +429,7 @@ uint16_t Script::step(const Observation& o) {
         if (!done) break;
         if (c.kind == CmdKind::Press) holds_.push_back({c.mask, o.frame + c.count});
         if (c.kind == CmdKind::Stick) holds_.push_back({0, o.frame + c.count, c.sx, c.sy, true, c.sub});
+        if (c.kind == CmdKind::Speed) speed_ = c.threshold;
         if (c.kind == CmdKind::Shot) shots_.push_back(c.text);
         if (c.kind == CmdKind::Diag) diags_.push_back(c.text);
         if (c.kind == CmdKind::TraceFrame) traces_.push_back(c.count);

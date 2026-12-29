@@ -152,6 +152,7 @@ struct Harness {
               }) {
         sink.open(32000);
         ai.set_lead_ms(20);  // 640 frames at 32 kHz = four blocks of 160 frames
+        ai.set_prime_ms(0);
     }
 
     // Fills `frames` stereo frames at `address` with left = tag, right = -tag (big-endian, the AI
@@ -196,6 +197,29 @@ static void test_dma_idle_until_started() {
     h.sink.consume(640);
     CHECK(h.ai.poll() == 0);
     CHECK(h.interrupts == 5);
+}
+
+static void test_sink_priming() {
+    // 40 ms of silence go in first and the game is asked for the 20 ms lead on top of it, not for 60 ms: the game runs ahead of
+    // the time it is played by the lead only, the sink holds the reserve.
+    Harness h;
+    h.ai.set_prime_ms(40);
+    h.fill(0x1000, 160, 7);
+    h.ai.init_dma(0x1000, 640);
+    h.ai.start_dma();
+    CHECK(h.ai.poll() == 4);  // the 20 ms lead: four blocks of 160 frames
+    CHECK(h.interrupts == 4);
+    CHECK(h.sink.queued_frames() == 1280 + 640);
+    const auto& rec = h.sink.recorded();
+    CHECK(rec.size() == (1280 + 640) * 2);
+    CHECK(rec[0] == 0 && rec[1279 * 2] == 0 && rec[1279 * 2 + 1] == 0);  // the silence
+    CHECK(rec[1280 * 2] == 7 && rec[1280 * 2 + 1] == -7);                 // then the first block of the game
+    // The silence is played first; nothing is asked of the game until the sink is below prime + lead again, and no second priming.
+    CHECK(h.ai.poll() == 0);
+    h.sink.consume(160);
+    CHECK(h.ai.poll() == 1);
+    CHECK(h.sink.queued_frames() == 1280 + 640);
+    CHECK(h.sink.recorded().size() == (1280 + 640 + 160) * 2);
 }
 
 static void test_handler_programs_next_block() {
@@ -335,6 +359,7 @@ int main() {
     test_adpcm_clamps();
     test_dma_register_limits();
     test_dma_idle_until_started();
+    test_sink_priming();
     test_handler_programs_next_block();
     test_unprogrammed_block_repeats();
     test_poll_is_not_reentrant();

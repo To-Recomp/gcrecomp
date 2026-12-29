@@ -14,8 +14,9 @@ Switches and tools for finding out why a frame looks wrong. Nothing here needs a
 | `GP_TRACE_STATE=n[,m...]` | With `GP_TRACE_FRAME`: dumps the full TEV, texgen, texture-map and raster state at those draws. |
 | `GP_CULL=none` | Disables face culling (a quick test for geometry that vanishes). |
 | `GP_DUMP_TEX=dir` | Writes the textures the game uses as PPM files (`tex_NN_fmtF_WxH_ADDR.ppm`, alpha shown over grey). Each (address, format, size) is written once. |
-| `GP_DUMP_TEX_MAX=n` | How many textures `GP_DUMP_TEX` writes (default 24). |
+| `GP_DUMP_TEX_MAX=n` | How many textures `GP_DUMP_TEX` writes (default 60). |
 | `GP_DUMP_TEX_AFTER=n` | Skip textures used before frame `n` (a movie, an earlier scene). |
+| `GP_FRAME_HASH=1` | One `[framehash] <n> <hash>` line per presented frame (FNV-1a of the window's pixels; costs a read-back of every frame): tells whether two builds draw the same pictures without keeping screenshots. |
 | `GP_SHOT_EVERY=n` | Screenshot (PPM, window size) every `n` presented frames, into the screenshot directory of the host program. A frame is 3 to 4 MB: at 60 a second that is 200 MB a second. The player build (`tos_game`) writes none of these unless `GP_SHOT_EVERY` is set (`Config::max_screenshots` < 0): `TOS_SCREENSHOT_DIR` alone only receives the `shot` commands of a script. |
 | `GP_XHIST=1` | Histogram of XF register writes at exit. |
 | `GP_TEX_VALIDATE=always` | Re-reads every texture's guest bytes on every use, as the renderer did before the write stamps (docs/BENCHMARK.md): a texture that looks stale with the default and right with this has a writer into guest RAM that does not call `Memory::mark_written`. Without it a texture is re-read when a store touched its pages, and in any case every 120 presented frames. |
@@ -218,8 +219,13 @@ Environment switches:
 
 | Variable | Effect |
 | --- | --- |
-| `GCRECOMP_DUMP_AUDIO=file.wav` | Everything played, as a 16-bit stereo WAV (valid after every block). |
+| `GCRECOMP_DUMP_AUDIO=file.wav` | Everything played, as a 16-bit stereo WAV. A thread of its own writes it every 100 ms (the header too), so a killed process leaves a playable file that lacks at most the last 100 ms. Written by the guest thread at every block, the dump put holes in the sound it recorded: see "Audio" below. A scripted run (`TOS_SCRIPT`) logs the dump's clock with the frame counter, `[dump] frame N: S s` every 300 frames; `tools/dump-clock.py LOG FRAME...` (or `--opened REGEX`) places a frame, or the files the game opened, on the dump: the frame counter and the dump agree only when the run keeps pace at speed 1 (at `speed 4` a frame is a quarter of the audio), so an event is placed by this clock, not by frame / 59.94. |
+| `GCRECOMP_AUDIO_STATS=1` | Only the once-a-second line of `GCRECOMP_AUDIO_TRACE` (below), without that variable's other output. |
 | `GCRECOMP_AUDIO_TRACE=1` | Once a second: DMA blocks started, all-zero blocks, underruns, sink stalls, longest gap between polls, block size, rate, sink queue. |
+| `GCRECOMP_AI_LEAD_MS=n` | How far ahead of its sound the AI DMA asks the game to produce, in ms of audio (default 15). The scheduler advances the DMA on its own timer, so the longest gap between polls stays near 3 ms; the real AI has no lead. The game produces each block that far before it is due, so a larger lead leaves its decoders less time. Effect measured, not explained: on a Windows i7-6700K the Japanese movies of Tales of Symphonia: Dawn of the New World had 3 to 4 silent gaps of 0.25 to 1.3 ms in 36 s with a total of 60 ms (lead 60, no priming; none of about 6 runs clean) and, with lead 15 plus prime 45, 5 clean runs of 14 (the rest the same kind of gap); USA and EU 100 % in every run. The gaps come at the same seconds of the movie, where the guest is 76-89 % busy: the lead gives a little margin, the speed of the guest is what is short. |
+| `GCRECOMP_AI_PRIME_MS=n` | Silence queued in the sink before the first block (default 45): the sink's reserve against a late host, so that the lead can stay small. The queue the AI keeps is prime + lead (60 ms), the sound is heard that much after the game produced it. A sink that runs dry shows as `underruns` in `GCRECOMP_AUDIO_STATS`: raise the prime on a host where it does. |
+| `GCRECOMP_DI_SLOW_MS=n` | Wii `/dev/di`: logs `[di] slow read: ... took X ms` for each disc read that takes n ms or more (the file is opened on every read). |
+| `GCRECOMP_LATE_TRACE=ms` | `[late]` lines for an idle wake later than `ms` after its deadline, and for a `GXDrawDone` that waited longer than `ms` for the renderer. For hunting stalls of the guest. |
 | `GCRECOMP_AX_TRACE=1` | The first running AX voices (parameter block, format, addresses, ratio) and, once a second, the command histogram, voice slices and the RMS at stages of the mix (upload L/R/S, surround buffer in, output L/R/S): shows at which stage a channel dies. |
 | `GCRECOMP_SOUND_MODE=mono` | The console sound setting `OSGetSoundMode` reports (default stereo, as a console and Dolphin; the SDK's own code would read the never-loaded SRAM as mono). Games choose a stereo or mono mix / movie audio track by it. |
 | `DSP_TRACE=1` | DSP mails, control writes, every 500th AX list. |
@@ -227,6 +233,26 @@ Environment switches:
 A sink that holds a full lead and does not drain for 250 ms (device suspended or lost) is detected: the DMA then keeps
 its real-time pace on the host clock and discards the audio, so the game does not freeze (`[AI] the audio device
 stopped consuming`).
+
+On a slow host, or after any stall of the guest thread, one poll starts several DMA blocks at once. The SDK starts an AX frame from
+the AI callback only when the previous frame's DSP interrupt has been handled, so the DSP interrupt is delivered right after
+every AI callback (`run_callback`), not once after the poll. Measured on the Windows i7-6700K (USA, 125 s of title-menu script, with
+the dump written at every block, see below): 25 157 AX frames ran for about 41 700 blocks (125 s of 3 ms) before the change, and
+41 540 for 41 724 blocks after. Compare `[AX] lists` with `[AI] blocks` in a run's log (`GCRECOMP_AX_TRACE=1`,
+`GCRECOMP_AUDIO_TRACE=1`): they should differ by a few.
+
+**A dump must not stall what it records.** The WAV dump used to seek, write, seek, write the header and flush at every 3 ms block,
+on the guest thread. On a Windows machine with real-time protection that stalled the guest, often enough to put silence into the
+opening movie's sound (the mechanism, the flushes themselves or a file system filter, was not pinned down; stalls of milliseconds are inferred, not timed): against the movie's own audio track (`tools/audio-match.py`, 1 s windows) no run of
+about 40 with the synchronous dump and no per-block print matched more than 66 % of them (in a third of them not even the
+loudest window matched), and the three runs with the writer thread matched 89 %, 97 % and 100 %. Any print to stderr at every block (`GCRECOMP_AUDIO_TRACE`, `GCRECOMP_AI_BLOCKLOG`) also made the sound
+right, by whatever it does to the I/O timing; that is what led here. Delays, yields, thread priority, processor affinity, a 1 ms ticker
+thread, the CPU clock (105 % during the movie) and compile flags had no effect. When a measurement of the sound is wrong, check what
+the measuring does to the guest thread first.
+
+Windows 11 stops honouring `timeBeginPeriod(1)` for a process whose window is minimised or hidden (`tools/win_timer_probe.cpp`: a
+1 ms sleep takes 15.8 ms then, 2.0 ms otherwise). `src/os/threads.cpp` opts out with
+`PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION`, so the AI and DSP polls keep their pace with a minimised window.
 
 The AX model follows the version of the microcode the game uploaded, identified by Dolphin's HashEctor over its code
 (`GCRECOMP_AX_TRACE=1` prints `[dsp] ucode (crc XXXXXXXX) starts`). `4E8A8B21`, the first GameCube AX (Tales of
@@ -244,6 +270,17 @@ Tools:
 * `tools/wav-compare.py A.wav [B.wav] [--align] [--a-from/--a-to/--b-from/--b-to S]`: non-zero ratio, RMS and peak per
   second, energy per band, and for two files envelope correlation, band-share distance and the time offset. Works on our
   dump and on Dolphin's `Dump/Audio/*dspdump.wav`; `--require-nonzero` makes it a check.
+* `tools/audio-match.py capture.wav reference.(thp|wav|...) [--require-match 0.9]`: sample-level check of a dump or a
+  recording against a reference track decoded by ffmpeg (a game's own movie, say). Finds where the capture starts in the
+  reference, follows every 1 s window within a shift search, and reports shift changes (audio missing or repeated) and
+  windows that differ (`--from S` / `--to S` restrict the capture to a stretch; a window past the end of the reference is reported as outside it). Verified on the Wii port's `op.thp` (normalised correlation 0.9999 over most of the movie).
+* `tools/brsar-match.py capture.wav archive.brsar [--from S --to S] [--require-score 0.7]`: finds which sounds of an NW4R sound
+  archive a capture contains. It decodes every mono wave of the archive (PCM, DSP-ADPCM; stereo waves are skipped and counted)
+  and slides each over the capture window, reporting the normalised correlation, the time and the gain of the best match.
+  Music mixed over the effect lowers the score (0.89 for a clean play of an effect under the Tales of Symphonia title
+  music). With `GCRECOMP_AX_TRACE=1` the log also lists every sound a voice starts (`voice pb ...`), to see which voices play.
+* `GCRECOMP_AI_BLOCKLOG=1` prints one `[blk] n address frames q=queued` line per AI block the DMA starts (what address was
+  played, in which order): a block played twice, skipped or interleaved with another stream shows up in it.
 * `tools/dolphin-run.sh --iso game.iso --user DIR --dump-audio -- wait:20 press:A ...`: Dolphin reference run with
   scripted input (ported from fepor-recomp).
 * `tools/audio-capture.sh --out cap.wav -- program args...`: records what the program really sends to the host audio

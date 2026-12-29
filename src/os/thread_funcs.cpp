@@ -12,6 +12,15 @@ namespace gcrecomp {
 
 namespace {
 
+// The SDK's own scheduler entry points, which SDK code outside the thread API reaches directly (the Wii's DVD and IPC code
+// calls SelectThread and __OSReschedule): they would switch contexts by loading registers from an OSContext, which this
+// scheduler never does. SelectThread(yield): a yield switches to an equal-priority thread; otherwise a thread that became
+// ready is picked up at the scheduler's own switch points, so there is nothing to do.
+void select_thread(PPCContext* ctx, Memory* mem) {
+    if (ctx->r[3]) sched::os_yield_thread(ctx, mem);
+}
+void reschedule_noop(PPCContext*, Memory*) {}
+
 struct Entry {
     const char* name;
     RecompiledFunc func;
@@ -28,6 +37,8 @@ const Entry kTable[] = {
     {"OSSleepThread", sched::os_sleep_thread},
     {"OSWakeupThread", sched::os_wakeup_thread},
     {"OSYieldThread", sched::os_yield_thread},
+    {"SelectThread", select_thread},
+    {"__OSReschedule", reschedule_noop},
     {"OSSetThreadPriority", sched::os_set_thread_priority},
     {"OSGetThreadPriority", sched::os_get_thread_priority},
     {"OSGetCurrentThread", sched::os_get_current_thread},
