@@ -2,11 +2,16 @@
 # SPDX-License-Identifier: MIT
 """brsar-match: the DSP-ADPCM decoder gives the textbook samples (a coefficient set that predicts nothing makes each
 sample nibble * 2^scale, with the second prediction coefficient and the previous samples feeding back otherwise), and a
-wave hidden in a capture is found at its offset while a silent stretch cannot score. Usage: brsar_match_test.py brsar-match.py"""
+wave hidden in a capture is found at its offset while a silent stretch cannot score. Usage: brsar_match_test.py brsar-match.py
+Exit 77 (skipped by ctest) without numpy: the build job of CI installs no Python packages."""
 import importlib.util
 import sys
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:
+    print("brsar_match_test: numpy not installed, skipped")
+    sys.exit(77)
 
 spec = importlib.util.spec_from_file_location("brsar_match", sys.argv[1])
 m = importlib.util.module_from_spec(spec)

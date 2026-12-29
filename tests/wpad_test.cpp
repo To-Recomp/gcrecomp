@@ -11,6 +11,12 @@ RecompiledFunc lookup_wpad_func(const char* name);
 }
 using namespace gcrecomp;
 
+#ifdef _WIN32
+static void set_env(const char* name, const char* value) { _putenv_s(name, value); }
+#else
+static void set_env(const char* name, const char* value) { setenv(name, value, 1); }
+#endif
+
 static int g_failures = 0;
 #define CHECK(c)                                                              \
     do {                                                                      \
@@ -36,7 +42,7 @@ int main(int argc, char** argv) {
 
     g_pad[0].connected = true;
     if (argc > 1) {  // `none`: GCRECOMP_WII_EXTENSION is read once, on the first KPADRead, so it gets a process of its own
-        setenv("GCRECOMP_WII_EXTENSION", argv[1], 1);
+        set_env("GCRECOMP_WII_EXTENSION", argv[1]);
         CHECK(read_remote(m, out) == 1);
         CHECK(m.read8(out + 0x5C) == 0);  // the Wii Remote alone
         if (g_failures == 0) std::printf("wpad_test %s: ok\n", argv[1]);
