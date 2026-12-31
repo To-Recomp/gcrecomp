@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <deque>
 #include <mutex>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -32,8 +33,14 @@ std::vector<uint32_t> g_tex, g_copy;  // per page: registrations (textures; copy
 uint32_t g_guarded = 0;               // pages with a registration of either kind
 std::vector<Pages> g_cur;             // the open batch of textures
 std::deque<std::pair<uint64_t, std::vector<Pages>>> g_sealed;
+// Textures of the last released batches, still counted, oldest first. A game closes several batches per frame (one per GXDrawDone) and
+// draws the same textures the next frame: keeping them for two frames' worth of releases walks no block for those. A store that meets
+// one drops it at once (store_hook).
+constexpr size_t kRetiredBatches = 8;
+std::deque<std::vector<Pages>> g_retired;
 uint64_t g_next_id = 1;
 std::unordered_set<uint64_t> g_seen;  // (address, size) of the textures of the open batch
+std::unordered_map<uint64_t, uint32_t> g_tex_ranges;  // (first, last block) -> batch entries that hold it
 std::atomic<uint64_t> g_hits{0};
 
 bool pages_of(uint32_t addr, uint32_t bytes, Pages* out) {
@@ -61,8 +68,31 @@ void bump(std::vector<uint32_t>& mine, const std::vector<uint32_t>& other, const
     }
 }
 
-void bump_all(std::vector<uint32_t>& mine, const std::vector<uint32_t>& other, const std::vector<Pages>& v, int delta) {
-    for (const Pages& r : v) bump(mine, other, r, delta);
+uint64_t range_key(const Pages& r) { return (uint64_t(r.first) << 32) | r.last; }
+
+// Textures come back every frame while earlier batches still hold them: only the first holder of a range and the last one walk its blocks.
+void hold_texture(const Pages& r) {
+    if (++g_tex_ranges[range_key(r)] == 1) bump(g_tex, g_copy, r, +1);
+}
+
+void drop_textures(const std::vector<Pages>& v) {
+    for (const Pages& r : v) {
+        const auto it = g_tex_ranges.find(range_key(r));
+        if (it == g_tex_ranges.end() || --it->second) continue;
+        g_tex_ranges.erase(it);
+        bump(g_tex, g_copy, r, -1);
+    }
+}
+
+// The released textures a store to `r` meets, dropped now (the others stay).
+void drop_retired(const Pages& r) {
+    std::vector<Pages> met;
+    for (std::vector<Pages>& batch : g_retired) {
+        const auto first_met = std::partition(batch.begin(), batch.end(), [&](const Pages& p) { return p.last < r.first || r.last < p.first; });
+        met.insert(met.end(), first_met, batch.end());
+        batch.erase(first_met, batch.end());
+    }
+    drop_textures(met);
 }
 
 }  // namespace
@@ -81,7 +111,9 @@ void enable(bool on) {
         g_guarded = 0;
         g_cur.clear();
         g_sealed.clear();
+        g_retired.clear();
         g_seen.clear();
+        g_tex_ranges.clear();
         g_tex.clear();
         g_copy.clear();
         g_mem.sguard_init(false);
@@ -97,7 +129,7 @@ void add_texture(uint32_t addr, uint32_t bytes) {
     Pages r;
     if (!pages_of(addr, bytes, &r)) return;
     g_cur.push_back(r);
-    bump(g_tex, g_copy, r, +1);
+    hold_texture(r);
     publish();
 }
 
@@ -123,8 +155,12 @@ void release_batch(uint64_t id) {
     std::lock_guard<std::mutex> lock(g_mu);
     if (!g_on) return;
     while (!g_sealed.empty() && g_sealed.front().first <= id) {
-        bump_all(g_tex, g_copy, g_sealed.front().second, -1);
+        g_retired.push_back(std::move(g_sealed.front().second));
         g_sealed.pop_front();
+    }
+    while (g_retired.size() > kRetiredBatches) {
+        drop_textures(g_retired.front());
+        g_retired.pop_front();
     }
     g_released = std::max(g_released, id);
     publish();
@@ -140,7 +176,6 @@ void release_copy(uint32_t addr, uint32_t bytes) {
 }
 
 void store_hook(uint32_t off, uint32_t len) {
-    g_hits.fetch_add(1, std::memory_order_relaxed);
     static const int trace = std::getenv("GCRECOMP_SGUARD_TRACE") ? std::max(1, std::atoi(std::getenv("GCRECOMP_SGUARD_TRACE"))) : 0;   // the stores that wait: how many to print (address, size, what holds the block, the guest's LR)
     Pages r;
     const bool have = pages_of(off, len, &r);
@@ -152,6 +187,8 @@ void store_hook(uint32_t off, uint32_t len) {
         std::unique_lock<std::mutex> lock(g_mu);
         if (!g_on) return;
         if (have) {
+            drop_retired(r);
+            publish();
             auto overlaps = [&](const Pages& p) { return p.first <= r.last && r.first <= p.last; };
             for (const Pages& p : g_cur) open_hold = open_hold || overlaps(p);
             for (auto& b : g_sealed)
@@ -164,6 +201,8 @@ void store_hook(uint32_t off, uint32_t len) {
             if (printed++ < trace)
                 std::fprintf(stderr, "[sguard] store 0x%06X+%u sealed_batch=%llu open=%d copy=%d lr=0x%08X\n", off, len, (unsigned long long)need, open_hold, copy_hold, g_ctx.lr);
         }
+        if (have && !open_hold && !copy_hold && !need) return;  // only released textures were there
+        g_hits.fetch_add(1, std::memory_order_relaxed);
         if (!open_hold && !copy_hold && need) {
             // Only textures of batches that are sealed (the frames the GL thread has yet to draw): wait until it has drawn up to that one. It does not
             // have to finish what it was given after it (the presentation of that frame, which waits for the display's refresh).
@@ -179,8 +218,8 @@ void store_hook(uint32_t off, uint32_t len) {
     std::lock_guard<std::mutex> lock(g_mu);
     if (!g_on) return;
     // No draw is left to read a texture: drop them all. A copy whose release did not come (it should not happen) must not hold the range for good.
-    for (Pages& p : g_cur) bump(g_tex, g_copy, p, -1);
-    for (auto& b : g_sealed) bump_all(g_tex, g_copy, b.second, -1);
+    drop_textures(g_cur);
+    for (auto& b : g_sealed) drop_textures(b.second);
     g_cur.clear();
     g_sealed.clear();
     g_seen.clear();
