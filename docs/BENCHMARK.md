@@ -716,3 +716,14 @@ the bundle names):
 | `texdec` high in every second of the scene | a texture is rewritten every frame (a movie, an EFB copy) or sampled with palettes beyond the 16 kept (`GP_TRACE_TEX=1` says which) |
 
 (`blended=`, `tevstages=` and `clock=` and the extra bundle counts exist from the release after rc.12.)
+
+## Store guard: keeping released textures (#80)
+
+The store guard counts registrations per 32-byte block, so registering and releasing a texture walks all of its blocks. A game closes about
+four batches per frame (one per `GXDrawDone`; Tales of Symphonia, late-game battle) and draws the same textures the next frame: released at
+once, they were walked again every frame (866 million blocks in a 140 s run of that battle). The guard now keeps the textures of the last 8
+released batches: 131 million blocks, no store waited for it. A store that meets one of them drops it at once and waits for nothing.
+
+Replay of the battle (`GP_RECORD`, 40 frames, 10 572 draws a frame; 9800X3D pinned to 2 cores / 4 threads, Raphael iGPU), four alternated
+runs each: parse 2.1-2.5 ms -> 1.7-1.8 ms a frame, wall 2.3-2.7 -> 2.0-2.1 ms, same vertex hash and pictures. The live game on that
+machine holds 60 images/s before and after and its `parse_ms` does not show the difference; a slower CPU was not measured.
