@@ -15,6 +15,7 @@
 
 #include "diag.h"
 #include "gcrecomp/runtime.h"
+#include "gp_guard.h"
 #include "gp_internal.h"
 #include "gp_record.h"
 #include "test_env.h"
@@ -1120,6 +1121,38 @@ static void test_record_request() {
     std::filesystem::remove(path, ec);
 }
 
+// A released batch keeps its textures for some releases (the next frames take them over without walking their blocks); a store that
+// meets only such a texture drops it, leaves the others and goes on without waiting for anything.
+static void test_store_guard_release() {
+    const auto pages = [] { return g_mem.sguard_count.load(); };
+    const auto release = [] { sguard::release_batch(sguard::seal_batch()); };
+    const auto releases_until_clear = [&] {
+        int n = 0;
+        while (pages() && n < 100) release(), ++n;
+        return n;
+    };
+    sguard::enable(true);
+    sguard::add_texture(0x10000, 64);  // two 32-byte blocks
+    release();
+    CHECK_EQ(pages(), 2);
+    const int kept = releases_until_clear();  // nothing took it over
+    CHECK(kept >= 4 && kept < 100);           // more than the batches of one frame, and not for good
+
+    sguard::add_texture(0x10000, 64);
+    sguard::add_texture(0x20000, 64);
+    release();
+    sguard::add_texture(0x10000, 64);  // taken over, then released again
+    release();
+    CHECK_EQ(pages(), 4);
+    const auto start = std::chrono::steady_clock::now();
+    sguard::store_hook(0x10000, 4);
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(1));
+    CHECK_EQ(pages(), 2);
+    releases_until_clear();
+    CHECK_EQ(pages(), 0);
+    sguard::enable(false);
+}
+
 int main() {
     g_gpu_light = false, g_gpu_xform = false;  // the CPU path is what this test pins (the GPU modes are the renderer's default, set by its init, which a fake renderer does not run)
     CHECK(g_mem.init());
@@ -1146,6 +1179,7 @@ int main() {
     test_normals();
     test_display_list_call();
     test_wgp_write_paths();
+    test_store_guard_release();
     test_wgp_store_sizes();
     test_diag_bundle();
     if (g_failures) {
