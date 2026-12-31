@@ -726,4 +726,7 @@ released batches: 131 million blocks, no store waited for it. A store that meets
 
 Replay of the battle (`GP_RECORD`, 40 frames, 10 572 draws a frame; 9800X3D pinned to 2 cores / 4 threads, Raphael iGPU), four alternated
 runs each: parse 2.1-2.5 ms -> 1.7-1.8 ms a frame, wall 2.3-2.7 -> 2.0-2.1 ms, same vertex hash and pictures. The live game on that
-machine holds 60 images/s before and after and its `parse_ms` does not show the difference; a slower CPU was not measured.
+machine holds 60 images/s before and after and its `parse_ms` does not show the difference.
+
+Same battle live on Windows (i7-6700K, GeForce GTX 980, about 182 s of heavy seconds a run, two alternated runs each): 59.9 images/s
+(median and 10th percentile) before and after, `parse_ms` 183-184 -> 170-171 per second, no store waited. A laptop CPU was not measured.
